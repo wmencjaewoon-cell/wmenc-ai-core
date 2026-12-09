@@ -66,10 +66,17 @@ class Settings(BaseModel):
     supabase_publishable_key: SecretStr | None = Field(default=None, validation_alias="SUPABASE_PUBLISHABLE_KEY")
     supabase_anon_key: SecretStr | None = Field(default=None, validation_alias="SUPABASE_ANON_KEY")
     supabase_timeout: float = Field(default=10, gt=0, allow_inf_nan=False, validation_alias="SUPABASE_TIMEOUT")
+    as_backend_secret: SecretStr | None = Field(default=None, validation_alias="AI_BACKEND_SECRET")
+    as_callback_url: HttpUrl | None = Field(default=None, validation_alias="AS_AI_CALLBACK_URL")
+    as_callback_secret: SecretStr | None = Field(default=None, validation_alias="AS_AI_CALLBACK_SECRET")
+    as_pending_jobs: int = Field(default=2, ge=1, le=8, validation_alias="AS_AI_MAX_PENDING_JOBS")
 
-    @field_validator("supabase_url", "supabase_publishable_key", "supabase_anon_key", mode="before")
+    @field_validator(
+        "supabase_url", "supabase_publishable_key", "supabase_anon_key", "as_backend_secret",
+        "as_callback_url", "as_callback_secret", mode="before",
+    )
     @classmethod
-    def blank_supabase_setting(cls, value: object) -> object:
+    def blank_optional_setting(cls, value: object) -> object:
         return (value.strip() or None) if isinstance(value, str) else value
 
     @field_validator("ollama_model")

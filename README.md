@@ -1,6 +1,6 @@
 # WM AI Core
 
-우명건축의 텍스트 대화, 웹 검색, 이미지 검색용 개발 API입니다. FastAPI는 개발 컴퓨터의 `127.0.0.1:8100`에서 실행되고, Windows의 Ollama가 대화를 생성합니다. 웹·이미지 검색은 Windows의 SearXNG에서 처리합니다.
+우명건축의 AI API입니다. FastAPI는 `127.0.0.1:8100`에서 실행되고, Windows Ollama로 대화와 전문 A/S 분석을 처리합니다. 웹·이미지·온라인 상품 검색은 SearXNG를 사용합니다.
 
 ## 실행 방법
 
@@ -26,13 +26,15 @@ if [ ! -f .env ]; then cp .env.example .env; fi
 ### Windows PowerShell
 
 ```powershell
-py -3 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-.venv\Scripts\python.exe -m app
+.\.venv\Scripts\python.exe -m app --port 8100
 ```
 
-FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.env`의 `OLLAMA_BASE_URL`을 `http://127.0.0.1:11434`, `SEARXNG_BASE_URL`을 `http://127.0.0.1:8888`로 설정할 수 있습니다. API 명세와 테스트 화면은 [로컬 Swagger UI](http://127.0.0.1:8100/docs)에서 확인하세요.
+FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.env`의 `OLLAMA_BASE_URL`을 `http://127.0.0.1:11434`, `SEARXNG_BASE_URL`을 `http://127.0.0.1:8888`로 설정할 수 있습니다. 영상 분석을 실행하는 Core 호스트의 `PATH`에는 `ffmpeg`와 `ffprobe`가 필요합니다. API 명세와 테스트 화면은 [로컬 Swagger UI](http://127.0.0.1:8100/docs)에서 확인하세요.
+
+기존 A/S 서버와 함께 실행할 때는 환경변수 비교와 HTTPS·콜백 사전 점검이 포함된 [Windows A/S 전환 절차](docs/windows-as-cutover.md)를 사용하세요.
 
 ## 환경 설정
 
@@ -45,8 +47,8 @@ FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.
 | `OLLAMA_CONNECT_TIMEOUT_SECONDS` | `5` | Ollama 연결 제한 시간(초) |
 | `OLLAMA_METADATA_TIMEOUT_SECONDS` | `5` | Ollama 상태 및 모델 목록 조회 제한 시간(초) |
 | `OLLAMA_CHAT_TIMEOUT_SECONDS` | `180` | 모델 로딩과 생성을 포함한 대화 제한 시간(초) |
-| `WM_AI_MAX_CONCURRENT_CHATS` | `1` | FastAPI 프로세스당 동시 대화 생성 수 |
-| `OLLAMA_NUM_CTX` | `4096` | Ollama에 요청하는 컨텍스트 길이(토큰) |
+| `WM_AI_MAX_CONCURRENT_CHATS` | `1` | FastAPI 프로세스당 대화·A/S를 합친 동시 생성 수 |
+| `OLLAMA_NUM_CTX` | `4096` | 공통 Ollama 컨텍스트 기준값(토큰) |
 | `SEARXNG_BASE_URL` | `http://192.168.0.198:8888` | SearXNG 기본 주소. 설정이 없으면 웹·이미지 검색을 비활성화합니다. |
 | `SEARXNG_LANGUAGE` | `ko-KR` | SearXNG 검색 언어 |
 | `SEARXNG_TIMEOUT` | `20` | SearXNG 검색 제한 시간(초) |
@@ -62,8 +64,12 @@ FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.
 | `SUPABASE_PUBLISHABLE_KEY` | 빈 값 | 프로젝트 공개 키. 설정된 경우 우선 사용합니다. |
 | `SUPABASE_ANON_KEY` | 빈 값 | publishable key가 비어 있을 때 사용하는 기존 `anon` 키 |
 | `SUPABASE_TIMEOUT` | `10` | Auth 및 각 Data API 요청의 제한 시간(초) |
+| `AI_BACKEND_SECRET` | 빈 값 | 인테리어마켓 `AS_AI_BACKEND_SECRET`과 일치하는 서버 간 비밀값 |
+| `AS_AI_CALLBACK_URL` | 빈 값 | 같은 Supabase 프로젝트의 `/functions/v1/complete-as-ai-analysis` HTTPS 주소 |
+| `AS_AI_CALLBACK_SECRET` | 빈 값 | 완료 Edge Function에서 사용하는 콜백 비밀값 |
+| `AS_AI_MAX_PENDING_JOBS` | `2` | 다운로드, 대기, 생성과 콜백을 포함한 동시 비동기 작업 수 |
 
-RTX 5060 Ti 8GB 환경을 기준으로 동시 생성은 1건, 컨텍스트는 4,096토큰으로 설정했습니다. 시스템 프롬프트와 대화 이력이 컨텍스트를 사용하므로, 긴 대화에서는 모델이 앞부분을 생략할 수 있습니다. [Ollama 컨텍스트 길이 문서](https://docs.ollama.com/context-length)
+RTX 5060 Ti 8GB 환경은 Core 프로세스 1개, 동시 생성 1건을 기준으로 합니다. 생성 슬롯이 사용 중이면 일반 채팅은 기존처럼 `429`를 반환하고, 이미 접수된 마켓 분석은 제한된 시간 동안 슬롯을 기다립니다. 시각 입력이 2~4개면 최소 8,192토큰, 5~6개면 12,288토큰, 7~8개면 16,384토큰을 사용합니다. 생성 제한은 Core 프로세스 안에서 공유합니다. 기존 워커를 같은 Ollama에 연결한 상태에서 병행 검증할 때는 동시에 부하를 보내는 일을 피하세요. [Ollama 컨텍스트 길이 문서](https://docs.ollama.com/context-length)
 
 ## API 테스트
 
@@ -274,6 +280,36 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 }
 ```
 
+### 인테리어마켓 전문 A/S 분석
+
+`analyze-as-issue`가 `POST /analyze-supabase/start`에 `X-WMENC-AI-SECRET`을 보내면 Core가 `202`와 `{ "accepted": true, "analysis_id": "…", "status": "processing" }`를 반환합니다. 접수 후 서명 파일을 받고 A/S를 분석합니다. 같은 `analysis_id`, `user_id`, `lease_id`로 반복 접수되면 진행 중인 작업이나 기존 콜백 결과를 재사용합니다.
+
+요청은 기존 `description`, `categories`, `symptoms`, `clarification_answer`와 `media` 형식을 받습니다. 파일은 설정한 Supabase 프로젝트의 비공개 `as-analysis-media` 버킷에 있는 해당 사용자·분석 경로에서 받습니다. 사진 5장과 영상 1개까지 받을 수 있으며 사진 10MB, 영상 30MB·60초 제한을 적용합니다. 실제 영상 길이를 검사하고 대표 프레임을 시간순으로 사용합니다. 사진과 영상 프레임을 합쳐 모델 입력은 최대 8개입니다. [Ollama 이미지 입력](https://docs.ollama.com/capabilities/vision)
+
+마켓 경로는 한 번 진단한 뒤 추가 질문, 즉시 안전 안내, 상세 안내 중 필요한 응답을 만듭니다. 상세 안내는 앞선 진단을 사용하며 검증 실패 시 한 번 보완합니다. 작업 조건을 확인하지 못한 시각 분석은 검증된 판단 범위와 전문가 안내를 반환합니다. 채팅의 텍스트 A/S는 기존 `repair_result`를 유지하고 같은 모델 실행 슬롯으로 필요한 구조화 응답을 생성합니다. 마켓이 보내는 `model`은 수용하며 실제 모델은 Core의 `OLLAMA_MODEL` 설정에서 선택합니다.
+
+콜백에는 같은 `analysis_id`, `user_id`, `lease_id`와 `status`, `raw_result`·`model` 또는 `error_message`를 넣습니다. 수신 Edge Function이 소유자, 현재 lease, 최종 안전 정책을 검사한 후 저장합니다. 만료 전에 전송될 수 있도록 분석 전체 제한은 480초이며 콜백은 최대 3회 시도합니다. 실행 중인 작업과 재전송 상태는 프로세스 메모리에 유지됩니다.
+
+주변 업체 검색은 마켓 앱의 기존 `nearby-as-places` 호출을 사용합니다. Edge Function이 본인 분석과 분석에 연결된 `user_homes`의 소유권을 확인한 뒤, 최종 허용된 `purchase_search`·`service_search`를 기존 Kakao 검색으로 전달합니다. 주소·좌표와 Kakao 키는 Supabase 함수에서 처리합니다.
+
+| 이전 용도 | Core 경로 |
+| --- | --- |
+| 마켓 비동기 접수와 콜백 | `POST /analyze-supabase/start` |
+| 비공개 파일을 읽는 서버 간 동기 분석 | `POST /analyze-supabase` |
+| 로컬 폼·사진 테스트 | `POST /analyze-text`, `POST /analyze-image`, `POST /analyze` |
+| 상태와 모델 확인 | `GET /health`, `GET /api/v1/models` |
+
+```bash
+curl -sS http://127.0.0.1:8100/analyze-text \
+  --form 'description=서랍 손잡이가 흔들려요.'
+```
+
+#### 서버 전환과 복구
+
+기존 워커를 운영한 채로 Core를 별도 루프백 포트에 띄웁니다. 전환 전에 신규 HTTPS 접수 경로와 콜백을 점검하고 기존 `AS_AI_BACKEND_URL`을 확보합니다. 장애 시 같은 값을 기존 HTTPS 주소로 되돌립니다. [Windows 실행·전환·복구 절차](docs/windows-as-cutover.md)
+
+운영자 확인 결과 2026년 12월 9일 기준 실제 운영 DB의 결과 제약과 완료 RPC는 v1·v2·v3을 허용합니다. 완료된 분석은 각각 7건, 49건, 62건입니다. 작업 유효시간은 10분이고, 현재 일일 한도는 개발 테스트용 100회입니다. [Market 소스와 실제 운영 값 비교](docs/windows-as-cutover.md#7-github-sql과-운영-db의-차이)
+
 ### 공구와 부품의 온라인 구매 검색
 
 `GET /api/v1/search/products`는 `query`와 선택적인 `limit`을 받습니다. 기본 한도는 5개이며 설정 범위 안에서 최대 10개를 요청할 수 있습니다. 지원하는 공구·부품 명칭과 공개 브랜드·규격만 검색어로 선별합니다. 인식하지 못한 상품 범위는 직접 호출에서 `400 invalid_product_query`를 반환합니다.
@@ -336,6 +372,12 @@ curl -sS -N http://127.0.0.1:8100/api/v1/chat \
 
 모의 SearXNG와 Ollama로 검색·채팅 호환성, 선택지와 대화 이력 검증, 위험 수리 차단, 잘린 A/S 응답 처리를 검사합니다. 스트리밍 테스트는 일반 채팅의 조기 전송, A/S 검증 전 출력 차단, 최종 답변과 `delta` 결합 결과의 일치를 확인합니다.
 
+마켓 `1b7ddbd`의 완료·주변 검색 Edge Function도 로컬에서 실행할 수 있습니다. Node.js 22.13 이상과 지정된 커밋이 있는 로컬 마켓 작업본을 사용합니다. 검사는 모의 DB·Kakao와 합성 입력을 사용합니다.
+
+```bash
+node --disable-warning=ExperimentalWarning tests/check_market_edge_contract.mjs ../market/interior-market
+```
+
 ### 실제 연동 테스트
 
 로컬 8100 서버를 실행한 상태에서 다음 명령을 실행하면 Swagger, SearXNG 검색, 일반 대화, 검색 기반 답변과 스트리밍을 확인합니다.
@@ -354,6 +396,7 @@ curl -sS -N http://127.0.0.1:8100/api/v1/chat \
 | `app/__main__.py` | 루프백 주소와 포트 8100을 사용하는 실행 진입점 |
 | `app/main.py` | FastAPI 앱, Ollama·SearXNG 클라이언트 수명 주기, 공통 오류 응답 |
 | `app/api.py` | 상태, 모델 목록, 대화 및 웹·이미지 검색 API, 스트리밍 이벤트 |
+| `app/as_analysis/` | 마켓 A/S 요청과 콜백, 두 단계 분석, 채팅 수리 분석, 미디어·안전 검증 |
 | `app/ollama.py` | Ollama 통신, 타임아웃, 대화 동시 실행 제한 |
 | `app/searxng.py` | SearXNG 검색 요청, 이미지 캐시 및 업스트림 오류 처리 |
 | `app/chat_intent.py` | 질문과 대화 이력을 바탕으로 한 응답·검색 판단 |

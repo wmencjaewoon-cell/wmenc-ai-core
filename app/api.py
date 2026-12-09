@@ -7,6 +7,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
+from app.as_analysis.analysis_pipeline import AnalysisPipeline
+from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
 from app.chat_intent import analyze_question
 from app.errors import ApiError
 from app.grounded_answer import GroundedAnswer
@@ -24,9 +26,6 @@ from app.prompts import (
     WEB_SEARCH_NO_EVIDENCE_PROMPT,
     WM_AI_SYSTEM_PROMPT,
     WORK_UNCERTAINTY_PROMPT,
-)
-from app.repair_analysis import (
-    RepairCompletion, RepairContext, complete_repair, is_repair_question, repair_context, safety_prefix,
 )
 from app.repair_followup import read_selection
 from app.repair_schema import RepairResult
@@ -65,9 +64,14 @@ async def get_products(request: Request) -> ProductSearchService:
     return request.app.state.products
 
 
+async def get_analysis(request: Request) -> AnalysisPipeline:
+    return request.app.state.analysis
+
+
 Ollama = Annotated[OllamaClient, Depends(get_ollama)]
 Search = Annotated[SearXNGClient, Depends(get_search)]
 Products = Annotated[ProductSearchService, Depends(get_products)]
+SpecializedAnalysis = Annotated[AnalysisPipeline, Depends(get_analysis)]
 OLLAMA_ERROR_RESPONSES = {
     502: {"model": ErrorResponse, "description": "Ollama 응답 오류"},
     503: {"model": ErrorResponse, "description": "Ollama 서버 사용 불가"},
@@ -105,14 +109,14 @@ class PreparedChat(PreparedResponse):
 
 @dataclass(slots=True)
 class PreparedRepair(PreparedResponse):
-    ollama: OllamaClient
+    analysis: AnalysisPipeline
     context: RepairContext
     evidence: str
     excerpts: dict[int, str]
     products: ProductSearchService
 
     async def complete(self) -> RepairCompletion:
-        return await complete_repair(self.ollama, self.context, self.search, self.images, self.evidence, self.excerpts)
+        return await self.analysis.for_chat(self.context, self.search, self.images, self.evidence, self.excerpts)
 
     async def find_products(self, report: RepairResult) -> ProductSearchMetadata:
         return await self.products.for_chat(
@@ -190,6 +194,7 @@ async def search_products(
 
 async def open_chat(
     body: ChatRequest, ollama: Ollama, search: Search, products: Products, user: OptionalUserSession,
+    analysis: SpecializedAnalysis,
 ) -> AsyncIterator[PreparedChat | PreparedRepair | PreparedText]:
     question = analyze_question(body.messages)
     selection = None
@@ -236,7 +241,7 @@ async def open_chat(
     if metadata.search_used and not excerpts:
         metadata = metadata.model_copy(update={"search_used": False})
     if repair:
-        yield PreparedRepair(body.stream, metadata, images, ollama, repair, evidence, excerpts, products)
+        yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products)
         return
 
     user_turns = [message.content for message in body.messages if message.role == "user"]

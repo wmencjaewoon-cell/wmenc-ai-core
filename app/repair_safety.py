@@ -155,6 +155,12 @@ def protect_water_steps(guide: GuideDraft) -> GuideDraft:
     return guide.model_copy(update={"steps": [preparation, *work, verification]})
 
 
+def valid_supply_sequence(preparation: str, pre_verify: list[str], verification: str) -> bool:
+    return bool(_FLOW_OFF.search(preparation) and _FLOW_STOPPED.search(preparation)
+                and not any(_instruction(text, _FLOW_ON) for text in pre_verify)
+                and _FLOW_ON.search(verification) and _LEAK_TEST.search(verification))
+
+
 def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -> bool:
     target = guide.target
     if not eligible_scope(guide, report):
@@ -205,12 +211,8 @@ def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -
     if _instruction(steps[-1].description, _VERIFY_REWORK):
         return False
     if _WATER.search(target):
-        if not all(pattern.search(before_work) for pattern in (_FLOW_OFF, _FLOW_STOPPED)):
-            return False
-        if any(_instruction(text, _FLOW_ON) for step in steps[:-1]
-               for text in (step.description, step.precautions, step.completion_check)):
-            return False
-        if _instruction(repair_text, _OVER_TIGHTEN) or not _FLOW_ON.search(final_check) or not _LEAK_TEST.search(final_check):
+        pre_verify = [text for step in steps[:-1] for text in (step.description, step.precautions, step.completion_check)]
+        if _instruction(repair_text, _OVER_TIGHTEN) or not valid_supply_sequence(before_work, pre_verify, final_check):
             return False
         work = " ".join(step.description for step in steps if step.phase in {"remove", "repair"})
         if guide.operation == "replace" and not _REMOVE_EXISTING.search(work):

@@ -141,16 +141,36 @@ class OllamaClient:
         num_predict: int | None = None,
         output_format: dict | None = None,
         repeat_penalty: float | None = None,
+        images: tuple[str, ...] = (),
+        queue_timeout: float | None = None,
+        think: bool | None = None,
+        num_ctx: int | None = None,
     ) -> AsyncIterator[OllamaChat]:
-        messages = [{"role": "system", "content": system_prompt}]
+        messages: list[dict[str, object]] = [{"role": "system", "content": system_prompt}]
         messages.extend(message.model_dump() for message in chat.messages)
         if evidence:
-            messages[-1]["content"] += "\n\n" + evidence
+            messages[-1]["content"] = chat.messages[-1].content + "\n\n" + evidence
+        if images:
+            messages[-1]["images"] = list(images)
         async with self._open_generation(
             messages, stream=chat.stream and output_format is None, temperature=temperature,
             num_predict=num_predict, output_format=output_format, repeat_penalty=repeat_penalty,
+            queue_timeout=queue_timeout, think=think, num_ctx=num_ctx,
         ) as result:
             yield result
+
+    async def structured(
+        self, chat: ChatRequest, *, system_prompt: str, output_format: dict, num_predict: int,
+        images: tuple[str, ...] = (), temperature: float = 0.0, repeat_penalty: float | None = None,
+        queue_timeout: float | None = None, think: bool | None = None,
+        num_ctx: int | None = None,
+    ) -> ChatCompletion:
+        async with self.open_chat(
+            chat, system_prompt=system_prompt, output_format=output_format, num_predict=num_predict,
+            images=images, temperature=temperature, repeat_penalty=repeat_penalty,
+            queue_timeout=queue_timeout, think=think, num_ctx=num_ctx,
+        ) as generation:
+            return await generation.complete()
 
     async def needs_web_search(self, question: str) -> bool:
         messages = [
@@ -168,7 +188,7 @@ class OllamaClient:
     @asynccontextmanager
     async def _open_generation(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, object]],
         *,
         stream: bool,
         temperature: float | None = None,
@@ -176,15 +196,22 @@ class OllamaClient:
         num_predict: int | None = None,
         timeout: float | None = None,
         repeat_penalty: float | None = None,
+        queue_timeout: float | None = None,
+        think: bool | None = None,
+        num_ctx: int | None = None,
     ) -> AsyncIterator[OllamaChat]:
         try:
-            self._chat_slots.acquire_nowait()
-        except anyio.WouldBlock as exc:
+            if queue_timeout is None:
+                self._chat_slots.acquire_nowait()
+            else:
+                async with asyncio.timeout(queue_timeout):
+                    await self._chat_slots.acquire()
+        except (anyio.WouldBlock, TimeoutError) as exc:
             raise ApiError(429, "chat_busy", "대화 생성 중입니다. 잠시 후 다시 요청하세요.") from exc
 
         response = None
         try:
-            options: dict[str, int | float] = {"num_ctx": self.settings.ollama_num_ctx}
+            options: dict[str, int | float] = {"num_ctx": num_ctx or self.settings.ollama_num_ctx}
             if temperature is not None:
                 options["temperature"] = temperature
             if num_predict is not None:
@@ -202,6 +229,8 @@ class OllamaClient:
             timeout = timeout or self.settings.ollama_chat_timeout
             if output_format is not None:
                 payload["format"] = output_format
+            if think is not None:
+                payload["think"] = think
             request = self._http.build_request("POST", "api/chat", json=payload)
             deadline = asyncio.get_running_loop().time() + timeout
             with _handle_ollama_errors(chat=True):

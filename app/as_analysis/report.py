@@ -1,0 +1,1229 @@
+"""Validate model output and build the Market result contract."""
+
+import json
+import re
+from typing import Any, get_args
+
+from pydantic import ValidationError
+
+from app.as_analysis.analysis_schema import (
+    MANUAL_ADAPTERS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
+)
+from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
+from app.as_analysis.repair_validation import (
+    BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, REPAIR_ACTIONS, ManualValidationError,
+    RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
+    validate_self_repair, validate_specifications, validate_store_types,
+)
+from app.as_analysis.rules import detect_domain
+
+
+ALLOWED_HAZARDS = set(get_args(Hazard))
+
+
+ALLOWED_RISK_LEVELS = {
+    "low",
+    "medium",
+    "high",
+    "unknown",
+}
+
+
+ALLOWED_ACTIONS = {
+    "self_repair",
+    "complex",
+    "expert_required",
+    "needs_more_info",
+    "emergency",
+}
+
+
+ALLOWED_REPAIRABILITY = {
+    "repair_possible",
+    "replacement_possible",
+    "unknown",
+}
+
+
+ALLOWED_GUIDE_KEYS = set(get_args(GuideKey))
+
+
+def parse_json(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+
+    if cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+
+    cleaned = cleaned.strip()
+
+    try:
+        result = json.loads(cleaned)
+
+        if isinstance(result, dict):
+            return result
+
+    except json.JSONDecodeError:
+        pass
+
+    return {
+    "issue_area":
+        "확인 필요",
+
+    "problem_summary":
+        "AI 분석 결과를 구조화하지 못했습니다.",
+
+    "observations":
+        [],
+
+    "possible_causes":
+        [],
+
+    "hazards":
+        [],
+
+    "safety_uncertain":
+        True,
+
+    "risk_level":
+        "unknown",
+
+    "recommended_action":
+        "needs_more_info",
+
+    "repairability":
+        "unknown",
+
+    "reason":
+        "분석 결과의 형식을 확인하지 못했습니다.",
+
+    "follow_up_questions":
+        [],
+
+    "clarification":
+        None,
+
+    "limitations": [
+        "AI 분석 결과를 정상적으로 구조화하지 못했습니다."
+    ],
+
+    "tools":
+        [],
+
+    "parts":
+        [],
+
+    "repair_steps":
+        [],
+
+    "stop_conditions":
+        [],
+
+    "safe_checks": [],
+    "professional_checks": [],
+    "likely_parts": [],
+
+    "professional_tools": [],
+    "repair_overview": [],
+    "purchase_search": [],
+    "service_search": [],
+
+    "guide_key": None,
+}
+
+
+def clean_text(
+    value: Any,
+    default: str = "",
+    max_length: int = 600,
+) -> str:
+    if not isinstance(value, str):
+        return default
+
+    value = value.strip()
+
+    if not value:
+        return default
+
+    return value[:max_length]
+
+
+def clean_list(
+    value: Any,
+    max_items: int = 8,
+    max_length: int = 600,
+) -> list[str]:
+
+    # 모델이 배열 대신 문자열 하나를 반환한 경우도
+    # 안전하게 배열로 변환
+    if isinstance(value, str):
+        value = [value]
+
+    if not isinstance(value, list):
+        return []
+
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for item in value:
+        if not isinstance(item, str):
+            continue
+
+        cleaned = item.strip()
+
+        if not cleaned:
+            continue
+
+        cleaned = cleaned[:max_length]
+
+        key = cleaned.lower()
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        result.append(cleaned)
+
+        if len(result) >= max_items:
+            break
+
+    return result
+
+
+def normalize_search_terms(
+    value: Any,
+    max_items: int = 4,
+) -> list[str]:
+    # 검색어는 짧은 업종명/유통점 명칭만 사용합니다.
+    # 물품별 판매점 매핑을 하드코딩하지 않습니다.
+    if not isinstance(value, list):
+        return []
+
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for term in value:
+        if not isinstance(term, str):
+            continue
+
+        term = term.strip()
+
+        if not re.fullmatch(
+            r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9 ·&()\-]{0,39}",
+            term,
+        ) or not re.search(r"[가-힣A-Za-z]", term):
+            continue
+
+        term = re.sub(r" +", " ", term)
+        key = term.casefold()
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        result.append(term)
+
+        if len(result) >= max_items:
+            break
+
+    return result
+
+
+def normalize_purchase_search(
+    value: Any,
+) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+
+        item = clean_text(
+            entry.get("item"),
+            max_length=160,
+        )
+
+        store_types = normalize_search_terms(
+            entry.get("store_types"),
+            max_items=4,
+        )
+
+        key = item.casefold()
+
+        if not item or not store_types or key in seen:
+            continue
+
+        seen.add(key)
+        result.append({
+            "item": item,
+            "store_types": store_types,
+        })
+
+        if len(result) >= 6:
+            break
+
+    return result
+
+
+def clean_choice(
+    value: Any,
+    allowed: set[str],
+    default: str,
+) -> str:
+    if not isinstance(value, str):
+        return default
+
+    value = value.strip()
+
+    if value in allowed:
+        return value
+
+    return default
+
+
+def clean_bool(
+    value: Any,
+    default: bool,
+) -> bool:
+    if isinstance(value, bool):
+        return value
+
+    return default
+
+
+def sanitize_user_facing_text(
+    value: str,
+) -> str:
+    if not isinstance(value, str):
+        return value
+
+    replacements = [
+        # -------------------------------------------------
+        # 긴 문장부터 먼저 치환
+        # -------------------------------------------------
+        (
+            "self_repair로 판단함",
+            "셀프 수리가 가능한 상태로 판단됩니다.",
+        ),
+        (
+            "self_repair로 판단",
+            "셀프 수리가 가능한 상태로 판단됩니다",
+        ),
+        (
+            "expert_required로 판단함",
+            "전문가의 점검이 필요한 상태로 판단됩니다.",
+        ),
+        (
+            "expert_required로 판단",
+            "전문가의 점검이 필요한 상태로 판단됩니다",
+        ),
+        (
+            "needs_more_info로 판단함",
+            "추가 확인이 필요한 상태로 판단됩니다.",
+        ),
+        (
+            "needs_more_info로 판단",
+            "추가 확인이 필요한 상태로 판단됩니다",
+        ),
+        (
+            "complex로 판단함",
+            "직접 작업하기에는 다소 복잡한 상태로 판단됩니다.",
+        ),
+        (
+            "complex로 판단합니다",
+            "직접 작업하기에는 다소 복잡한 상태로 판단됩니다",
+        ),
+        (
+            "complex로 판단",
+            "직접 작업하기에는 다소 복잡한 상태로 판단됩니다",
+        ),
+        (
+            "emergency로 판단함",
+            "즉시 안전 확보가 필요한 상태로 판단됩니다.",
+        ),
+        (
+            "emergency로 판단",
+            "즉시 안전 확보가 필요한 상태로 판단됩니다",
+        ),
+
+        # -------------------------------------------------
+        # complex + 조사 조합
+        # generic complex 치환보다 반드시 위에 있어야 함
+        # -------------------------------------------------
+        (
+            "complex를 권장합니다.",
+            "직접 수리보다는 전문가 점검이 필요한 상태입니다.",
+        ),
+        (
+            "complex를",
+            "복잡한 작업을",
+        ),
+        (
+            "complex로",
+            "복잡한 작업으로",
+        ),
+        (
+            "complex가",
+            "복잡한 작업이",
+        ),
+        (
+            "complex은",
+            "복잡한 작업은",
+        ),
+        (
+            "complex는",
+            "복잡한 작업은",
+        ),
+
+        # -------------------------------------------------
+        # 코드명 자체 치환
+        # -------------------------------------------------
+        (
+            "self_repair",
+            "셀프 수리",
+        ),
+        (
+            "expert_required",
+            "전문가 점검",
+        ),
+        (
+            "needs_more_info",
+            "추가 확인 필요",
+        ),
+        (
+            "complex",
+            "복잡한 작업",
+        ),
+        (
+            "emergency",
+            "긴급 대응",
+        ),
+    ]
+
+    result = value
+
+    for source, target in replacements:
+        result = result.replace(
+            source,
+            target,
+        )
+
+    while ".." in result:
+        result = result.replace(
+            "..",
+            ".",
+        )
+
+    return result
+
+
+def apply_user_facing_text_rules(
+    report: dict[str, Any],
+) -> dict[str, Any]:
+
+    report["problem_summary"] = (
+        sanitize_user_facing_text(
+            report["problem_summary"]
+        )
+    )
+
+    report["reason"] = (
+        sanitize_user_facing_text(
+            report["reason"]
+        )
+    )
+
+    report["follow_up_questions"] = [
+        sanitize_user_facing_text(item)
+        for item in report["follow_up_questions"]
+    ]
+
+    clarification = report.get(
+        "clarification"
+    )
+
+    if clarification is not None:
+
+        clarification["question"] = (
+            sanitize_user_facing_text(
+                clarification["question"]
+            )
+        )
+
+        clarification["options"] = [
+            {
+                "value": option["value"],
+                "label":
+                    sanitize_user_facing_text(
+                        option["label"]
+                    ),
+            }
+            for option
+            in clarification["options"]
+        ]
+
+    report["limitations"] = [
+        sanitize_user_facing_text(item)
+        for item in report["limitations"]
+    ]
+
+    report["safe_checks"] = [
+        sanitize_user_facing_text(item)
+        for item in report["safe_checks"]
+    ]
+
+    report["professional_checks"] = [
+        sanitize_user_facing_text(item)
+        for item in report["professional_checks"]
+    ]
+
+    report["likely_parts"] = [
+        sanitize_user_facing_text(item)
+        for item in report["likely_parts"]
+    ]
+    report["professional_tools"] = [
+        sanitize_user_facing_text(item)
+        for item in report["professional_tools"]
+    ]
+
+    report["repair_overview"] = [
+        sanitize_user_facing_text(item)
+        for item in report["repair_overview"]
+    ]
+
+    return report
+
+
+def normalize_hazards(
+    value: Any,
+) -> list[str]:
+    items = clean_list(
+        value,
+        max_items=7,
+        max_length=40,
+    )
+
+    result: list[str] = []
+
+    for item in items:
+        if item in ALLOWED_HAZARDS:
+            result.append(item)
+
+    return result
+
+
+def normalize_guide_key(
+    value: Any,
+) -> str | None:
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        return None
+
+    value = value.strip()
+
+    if value in ALLOWED_GUIDE_KEYS:
+        return value
+
+    return None
+
+
+def normalize_clarification(
+    value: Any,
+) -> dict[str, Any] | None:
+
+    if value is None:
+        return None
+
+    if not isinstance(value, dict):
+        return None
+
+    question = clean_text(
+        value.get("question"),
+        default="",
+        max_length=200,
+    )
+
+    if not question:
+        return None
+
+    raw_options = value.get("options")
+
+    if not isinstance(raw_options, list):
+        return None
+
+    options: list[dict[str, str]] = []
+    seen_values: set[str] = set()
+    seen_labels: set[str] = set()
+
+    for item in raw_options[:4]:
+
+        if not isinstance(item, dict):
+            continue
+
+        option_value = clean_text(
+            item.get("value"),
+            default="",
+            max_length=80,
+        )
+
+        label = clean_text(
+            item.get("label"),
+            default="",
+            max_length=120,
+        )
+
+        if not option_value or not label:
+            continue
+
+        # value는 영문 snake_case 형태만 허용합니다.
+        if not re.fullmatch(
+            r"[a-z0-9]+(?:_[a-z0-9]+)*",
+            option_value,
+        ):
+            continue
+
+        label_key = compact(label)
+        if option_value in seen_values or label_key in seen_labels:
+            continue
+
+        seen_values.add(option_value)
+        seen_labels.add(label_key)
+
+        options.append({
+            "value": option_value,
+            "label": label,
+        })
+
+    # 버튼은 최소 2개가 있어야 의미가 있습니다.
+    if len(options) < 2:
+        return None
+
+    return {
+        "question": question,
+        "options": options,
+    }
+
+
+def normalize_report(
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    normalized = {
+        "issue_area":
+            clean_text(
+                report.get("issue_area"),
+                default="확인 필요",
+                max_length=150,
+            ),
+
+        "problem_summary":
+            clean_text(
+                report.get("problem_summary"),
+                default="증상에 대한 추가 확인이 필요합니다.",
+            ),
+
+        "observations":
+            clean_list(
+                report.get("observations"),
+                max_items=8,
+            ),
+
+        "possible_causes":
+            clean_list(
+                report.get("possible_causes"),
+                max_items=8,
+            ),
+
+        "hazards":
+            normalize_hazards(
+                report.get("hazards")
+            ),
+
+        "safety_uncertain":
+            clean_bool(
+                report.get("safety_uncertain"),
+                default=True,
+            ),
+
+        "risk_level":
+            clean_choice(
+                report.get("risk_level"),
+                ALLOWED_RISK_LEVELS,
+                "unknown",
+            ),
+
+        "recommended_action":
+            clean_choice(
+                report.get("recommended_action"),
+                ALLOWED_ACTIONS,
+                "needs_more_info",
+            ),
+
+        "repairability":
+            clean_choice(
+                report.get("repairability"),
+                ALLOWED_REPAIRABILITY,
+                "unknown",
+            ),
+
+        "reason":
+            clean_text(
+                report.get("reason"),
+                default="현재 정보만으로는 추가 확인이 필요합니다.",
+            ),
+
+        "follow_up_questions":
+            clean_list(
+                report.get("follow_up_questions"),
+                max_items=5,
+            ),
+
+        "clarification":
+            normalize_clarification(
+                report.get("clarification")
+            ),
+
+        "limitations":
+    clean_list(
+        report.get("limitations"),
+        max_items=8,
+    ),
+
+"tools":
+    clean_list(
+        report.get("tools"),
+        max_items=10,
+        max_length=120,
+    ),
+
+"parts":
+    clean_list(
+        report.get("parts"),
+        max_items=10,
+        max_length=160,
+    ),
+
+"repair_steps":
+    clean_list(
+        report.get("repair_steps"),
+        max_items=10,
+        max_length=600,
+    ),
+
+"stop_conditions":
+    clean_list(
+        report.get("stop_conditions"),
+        max_items=8,
+        max_length=600,
+    ),
+
+"safe_checks":
+    clean_list(
+        report.get("safe_checks"),
+        max_items=6,
+        max_length=300,
+    ),
+
+"professional_checks":
+    clean_list(
+        report.get("professional_checks"),
+        max_items=8,
+        max_length=300,
+    ),
+
+"likely_parts":
+    clean_list(
+        report.get("likely_parts"),
+        max_items=8,
+        max_length=160,
+    ),
+
+"professional_tools":
+    clean_list(
+        report.get("professional_tools"),
+        max_items=8,
+        max_length=160,
+    ),
+
+"repair_overview":
+    clean_list(
+        report.get("repair_overview"),
+        max_items=5,
+        max_length=500,
+    ),
+
+    "purchase_search":
+        normalize_purchase_search(
+            report.get("purchase_search")
+        ),
+
+    "service_search":
+        normalize_search_terms(
+            report.get("service_search"),
+            max_items=4,
+        ),
+
+"guide_key":
+    normalize_guide_key(
+        report.get("guide_key")
+    ),
+    }
+        # 화면에서 번호를 붙이므로 AI가 생성한 번호는 제거
+    for field, max_items in (("repair_steps", 10), ("safe_checks", 6), ("repair_overview", 5)):
+        normalized[field] = clean_list([
+            re.sub(
+                r"^\s*(?:\d{1,2}[.)]\s+)+",
+                "",
+                step,
+            ).strip()
+            for step in normalized[field]
+        ], max_items=max_items)
+
+    return normalized
+
+
+def apply_no_image_rules(
+    report: dict[str, Any],
+    has_image: bool,
+) -> dict[str, Any]:
+
+    if has_image:
+        no_image_phrases = (
+            "사진/영상이 없어",
+            "사진·영상이 없어",
+            "사진이 없어",
+            "영상이 없어",
+            "사진/영상 없이",
+            "사진·영상 없이",
+        )
+
+        report["limitations"] = [
+            item
+            for item in report["limitations"]
+            if not any(
+                phrase in item
+                for phrase in no_image_phrases
+            )
+        ]
+
+        return report
+
+
+    # 사진이 없는데 모델이 실제로 보았다고
+    # 표현하지 못하도록 관찰 항목은 비웁니다.
+    report["observations"] = []
+
+
+    limitation = (
+        "사진·영상 없이 사용자가 작성한 "
+        "증상만으로 추정했습니다. "
+        "실제 상태가 설명과 다르면 작업을 시작하지 말고 "
+        "문의해 주세요."
+    )
+
+
+    filtered_limitations: list[str] = []
+
+    for item in report["limitations"]:
+        normalized_item = item.replace(" ", "")
+
+        is_no_image_limitation = (
+            "사진없이" in normalized_item
+            or "사진/영상없이" in normalized_item
+            or "사진·영상없이" in normalized_item
+            or "사진이없어" in normalized_item
+            or "영상없이" in normalized_item
+            or "이미지없이" in normalized_item
+        )
+
+        if is_no_image_limitation:
+            continue
+
+        filtered_limitations.append(item)
+
+    report["limitations"] = [
+        limitation,
+        *filtered_limitations,
+]
+
+
+    # 사진이 없어도 설명만으로 명확한 저위험 문제라면
+    # self_repair / low / safety_uncertain=false를 유지합니다.
+    #
+    # 예:
+    # - 일반 방문 경첩 고정 나사 풀림
+    # - 가구 손잡이 흔들림
+    # - 일반 교체형 전구 문제
+    # - 수도꼭지 에어레이터 표면 막힘
+    #
+    # 원인이 불명확하면 모델이 needs_more_info를
+    # 반환하도록 프롬프트에서 제한합니다.
+
+    return report
+
+
+def apply_hazard_rules(
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    hazards = report["hazards"]
+
+    if not hazards:
+        return report
+
+    report["safety_uncertain"] = True
+
+    if report["risk_level"] != "high":
+        report["risk_level"] = "high"
+
+    if report["recommended_action"] not in {
+        "emergency",
+        "expert_required",
+    }:
+        report["recommended_action"] = "expert_required"
+
+    report["guide_key"] = None
+
+    return report
+
+
+def apply_guide_rules(
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    guide_key = report["guide_key"]
+
+    if guide_key is None:
+        return report
+
+    # 현재 검수 가이드는 두 종류뿐
+    if guide_key not in ALLOWED_GUIDE_KEYS:
+        report["guide_key"] = None
+        return report
+
+    # 가이드는 저위험 셀프수리일 때만 허용
+    if (
+        report["recommended_action"] != "self_repair"
+        or report["risk_level"] != "low"
+        or report["safety_uncertain"]
+    ):
+        report["guide_key"] = None
+
+    return report
+
+
+DIAGNOSIS_ASSESSMENTS = {
+    "self_repair": ("self_repair", "low", False, "repair_possible"),
+    "self_replace": ("self_repair", "low", False, "replacement_possible"),
+    "complex": ("complex", "medium", False, "unknown"),
+    "expert_required": ("expert_required", "medium", False, "unknown"),
+    "safety_uncertain": ("expert_required", "unknown", True, "unknown"),
+    "clarify_diagnosis": ("needs_more_info", "low", False, "unknown"),
+    "clarify_safety": ("needs_more_info", "unknown", True, "unknown"),
+    "emergency": ("emergency", "high", True, "unknown"),
+}
+
+
+MANUAL_ACTIONS = {"self_repair", "complex", "expert_required"}
+
+
+LIGHT_NOT_TURNING_ON = re.compile(r"안(?:켜|들어[와오옵옴])|(?:켜지지|들어오지|점등되지)않|점등(?:안됨|불량)")
+
+
+LIGHT_SCOPE_REPORTED = re.compile(
+    r"(?:전등|조명|전구)(?:하나|한개|한곳)?만(?:불이)?(?:안켜|켜지지않|안들어|작동하지않)|"
+    r"(?:다른|나머지|주변)(?:전등|조명|전구|콘센트|기기|곳|방)[^.!?]{0,18}"
+    r"(?:정상|켜져|켜집|켜지|작동해|작동돼|작동합|작동하지|안켜|안들어|안돼|안되|모르)|"
+    r"(?:콘센트|기기)(?:도|까지)(?:같이|함께)?(?:안켜|안들어|안돼|안되|작동하지)|"
+    r"(?:여러|모든)(?:전등|조명|콘센트)[^.!?]{0,16}(?:안|않|불량)"
+)
+
+
+LIGHT_SCOPE_QUERY = re.compile(
+    r"어디까지|범위|(?:다른|나머지)(?:전등|조명|전구|콘센트|기기)|콘센트(?:가|도|는)?(?:작동하지|안돼|안되)"
+)
+
+
+ELECTRICAL_SAFETY_QUERY = re.compile(r"스파크|불꽃|연기|과열|탄냄새|타는냄새|반복차단")
+
+
+def _safe_clarification(raw: dict | None, *, safety_question: bool) -> dict | None:
+    card = normalize_clarification(raw)
+    if card is None:
+        return None
+    question = card["question"]
+    prohibited_action = MANIPULATION if safety_question else INVASIVE_CHECK
+    if question.count("?") > 1 or prohibited_action.search(question):
+        return None
+    if any(contains_unsafe_work(text) for text in [question, *(option["label"] for option in card["options"])]):
+        return None
+    return card
+
+
+def _initial_clarification(raw: dict | None, assessment: str, description: str, observations: list[str]) -> dict | None:
+    card = _safe_clarification(raw, safety_question=assessment in {"clarify_safety", "safety_uncertain"})
+    primary_description = compact(description.split("사용자 설명:", 1)[-1])
+    if (
+        assessment == "clarify_safety"
+        or detect_domain(description) != "light"
+        or not LIGHT_NOT_TURNING_ON.search(primary_description)
+    ):
+        return card
+
+    if card is not None:
+        options = card["options"]
+        question_texts = [card["question"], *(option["label"] for option in options)]
+        if any(HAZARDOUS_TARGET.search(text) or ELECTRICAL_SAFETY_QUERY.search(compact(text)) for text in question_texts):
+            return card
+
+    scope_reported = any(LIGHT_SCOPE_REPORTED.search(text) for text in [primary_description, *map(compact, observations)])
+    if not scope_reported and (card is not None or assessment == "clarify_diagnosis"):
+        return normalize_clarification(LIGHT_FAILURE_SCOPE_CARD)
+    if card is not None:
+        scope_question = any(option["value"] in {"single_light_failure", "multiple_power_failure"} for option in options)
+        if scope_question or any(LIGHT_SCOPE_QUERY.search(compact(text)) for text in question_texts):
+            return None
+    return card
+
+
+def process_diagnosis(
+    raw_text: str,
+    description: str,
+    has_image: bool,
+    *,
+    final_answer: bool = False,
+    clarification_answer: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    raw = parse_json(raw_text)
+    hazards = normalize_hazards(raw.get("hazards"))
+    emergency = raw.get("assessment") == "emergency" or raw.get("recommended_action") == "emergency"
+
+    try:
+        output = DiagnosisOutput.model_validate(raw)
+    except ValidationError:
+        output = None
+
+    grounded_safety_evidence = False
+    unsafe_basis = False
+    if output is None:
+        assessment = "safety_uncertain"
+        safety_basis = "AI의 안전 판단 응답을 검증하지 못했습니다."
+        seed = {"limitations": [safety_basis]}
+        allowed_scope = []
+        preconditions = []
+    else:
+        assessment = output.assessment
+        safety_basis = output.safety_basis
+        seed = output.model_dump(exclude={"assessment", "safety_basis", "safety_evidence", "allowed_scope", "preconditions"})
+        allowed_scope = [permission.model_dump() for permission in output.allowed_scope]
+        preconditions = output.preconditions
+        for field in ("observations", "possible_causes", "limitations"):
+            seed[field] = [text for text in seed[field] if not contains_unsafe_work(text)]
+        for field in ("issue_area", "problem_summary", "reason"):
+            if contains_unsafe_work(seed[field]):
+                seed.pop(field)
+        unsafe_basis = contains_unsafe_work(safety_basis)
+        if unsafe_basis:
+            safety_basis = "안전하게 작업할 수 있는 조건을 확인하지 못했습니다."
+
+        sources = [description.split("사용자 설명:", 1)[-1], (clarification_answer or {}).get("label", "")]
+        if has_image:
+            sources.extend(seed["observations"])
+        sources = [compact(source) for source in sources]
+        for quote in output.safety_evidence:
+            excerpt = compact(quote.strip('\"\'“”‘’'))
+            if len(excerpt) >= 4 and any(excerpt in source for source in sources):
+                grounded_safety_evidence = True
+                break
+
+    unsafe_scope = any(HAZARDOUS_TARGET.search(item["target"]) for item in allowed_scope) or any(
+        INVASIVE_CHECK.search(condition) or contains_unsafe_work(condition) for condition in preconditions
+    )
+    clarification = None
+    if not final_answer and clarification_answer is None:
+        clarification = _initial_clarification(
+            seed.get("clarification"), assessment, description, seed.get("observations", []) if has_image else [],
+        )
+    if emergency:
+        assessment = "emergency"
+        reason = seed.get("reason", "") if output is not None else ""
+        if not re.search(r"대피|119|긴급\s*(?:대응|신고|연락)|안전한\s*곳", reason) or any(
+            pattern.search(reason) for pattern in REPAIR_ACTIONS.values()
+        ):
+            seed["reason"] = "즉시 안전한 곳으로 이동하고 긴급 대응을 요청해 주세요."
+    elif hazards:
+        assessment = "safety_uncertain"
+        seed["reason"] = "확인된 위험 징후가 있어 직접 작업을 중단하고 전문가에게 점검을 요청해 주세요."
+    elif unsafe_scope or unsafe_basis:
+        assessment = "safety_uncertain"
+        seed["reason"] = "제안된 작업 범위의 안전을 확인하지 못했습니다. 전문가 점검을 권장합니다."
+    elif grounded_safety_evidence and assessment != "clarify_safety":
+        assessment = "safety_uncertain"
+        seed["reason"] = "안전하게 작업할 수 있는 조건을 확인하지 못했습니다. 전문가 점검을 권장합니다."
+    elif clarification is not None:
+        if assessment == "safety_uncertain":
+            assessment = "clarify_safety"
+            seed["reason"] = "안내 가능한 작업 범위를 정하려면 현재 보이는 상태를 한 가지 확인해야 합니다."
+        elif assessment not in {"clarify_safety", "clarify_diagnosis"}:
+            assessment = "clarify_diagnosis"
+            seed["reason"] = "상태에 맞는 점검과 수리 방법을 안내하려면 한 가지 확인이 필요합니다."
+        if clarification == LIGHT_FAILURE_SCOPE_CARD:
+            seed["reason"] = "해당 전등에만 문제가 있는지 확인하면 점검 범위를 좁힐 수 있습니다."
+    elif assessment in {"safety_uncertain", "clarify_safety"}:
+        assessment = "safety_uncertain"
+        seed["reason"] = "안전하게 작업할 수 있는 조건을 확인하지 못했습니다. 전문가 점검을 권장합니다."
+    elif assessment == "clarify_diagnosis":
+        assessment = "complex"
+        seed["reason"] = "현재 정보로는 정확한 수리 방법을 정하기 어려워 외부 상태 확인과 전문가 점검을 권장합니다."
+    elif assessment in {"self_repair", "self_replace"}:
+        has_replacement_scope = any(item["operation"] == "replace" for item in allowed_scope)
+        uses_choice_code = any(re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", item["target"]) for item in allowed_scope)
+        if (
+            not allowed_scope or not preconditions or not seed["possible_causes"] or uses_choice_code
+            or (assessment == "self_replace" and not has_replacement_scope)
+        ):
+            assessment = "complex"
+            seed["reason"] = "현재 확인된 내용으로는 직접 해결할 수 있는 작업을 정하기 어려워 전문가 점검을 권장합니다."
+        elif has_replacement_scope:
+            assessment = "self_replace"
+
+    action, risk, uncertain, repairability = DIAGNOSIS_ASSESSMENTS[assessment]
+    if action != "self_repair":
+        allowed_scope = []
+        preconditions = []
+    report = normalize_report({
+        **seed,
+        "hazards": hazards,
+        "recommended_action": action,
+        "risk_level": risk,
+        "safety_uncertain": uncertain,
+        "repairability": repairability,
+        "clarification": clarification if action == "needs_more_info" else None,
+    })
+    report = apply_no_image_rules(report, has_image)
+    report = apply_hazard_rules(report)
+    report = apply_guide_rules(report)
+    report = apply_user_facing_text_rules(report)
+    return {
+        "model_assessment": output.assessment if output is not None else "invalid",
+        "assessment": assessment,
+        "safety_basis": safety_basis,
+        "allowed_scope": allowed_scope,
+        "preconditions": preconditions,
+        "manual_required": action in MANUAL_ACTIONS,
+        "report": report,
+    }
+
+
+def complete_diagnosis_report(
+    diagnosis: dict[str, Any],
+    raw_manual_text: str | None,
+    description: str,
+    has_image: bool,
+    *,
+    clarification_answer: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """검증된 안내만 기존 report에 합친다. 실패하면 호출자가 한 번 재생성할 수 있다."""
+    report = normalize_report(diagnosis["report"])
+    action = report["recommended_action"]
+    if action not in MANUAL_ACTIONS:
+        return report
+    if action == "self_repair" and (
+        report["risk_level"] != "low" or report["safety_uncertain"] or report["hazards"]
+        or report["repairability"] not in {"repair_possible", "replacement_possible"}
+    ):
+        raise ManualValidationError("1차 진단에서 안전한 직접 수리 범위를 확인해야 합니다.")
+
+    kind = get_manual_kind(report)
+    try:
+        manual = MANUAL_ADAPTERS[kind].validate_json(raw_manual_text or "")
+    except ValidationError as error:
+        raise ManualValidationError(
+            "판정에 해당하는 JSON의 필수 필드와 배열의 최소 개수 및 문자열 길이를 지키세요."
+        ) from error
+    if isinstance(manual, ManualUnavailable):
+        message = "허용 범위에서 근거 있는 안내를 작성할 수 있는지 다시 판단하세요."
+        if action == "self_repair":
+            raise RepairMethodError(message, [])
+        raise ManualValidationError(message)
+    if isinstance(manual, SelfRepairManual):
+        tools = [tool for tool in manual.tools if compact(tool) not in BARE_HANDS]
+        manual = manual.model_copy(update={"tools": tools})
+        fields = manual.model_dump(exclude={"status"})
+    else:
+        fields = validate_professional_advice(manual)
+
+    manual_limits = fields.pop("limitations")
+    instructions = list(manual_limits)
+    for field, items in fields.items():
+        if field not in {"purchase_search", "repair_steps"}:
+            instructions.extend(items)
+    required_purchases = set()
+    if isinstance(manual, SelfRepairManual):
+        instructions += [f"{step.title}. {step.detail}" for step in manual.repair_steps]
+    if any(contains_unsafe_work(item) for item in instructions):
+        raise ManualValidationError("사용자에게 위험 설비의 조작·분해·수리 방법을 제공하지 마세요.")
+    validate_specifications(
+        "\n".join(instructions),
+        "\n".join([description, (clarification_answer or {}).get("label", ""), *report["observations"]]),
+    )
+
+    if isinstance(manual, SelfRepairManual):
+        validate_self_repair(manual, diagnosis["allowed_scope"], replacement=kind == "self_replace")
+        required_purchases.update(manual.parts)
+        conditions = " ".join(diagnosis["preconditions"])
+        fields["repair_steps"] = [
+            f"작업 가능 조건 확인: {conditions} 조건을 확인할 수 없으면 작업을 시작하지 마세요.",
+            *(f"{step.title}: {step.detail}" for step in manual.repair_steps),
+        ]
+
+    result = normalize_report({
+        **report,
+        **fields,
+        "limitations": [*report["limitations"], *manual_limits],
+    })
+    if any(
+        len(result[field]) != len(items)
+        for field, items in fields.items()
+        if field not in {"safe_checks", "professional_tools"}
+    ):
+        raise ManualValidationError("목록의 빈 문구, 중복 항목, 잘못된 검색어를 정리하세요.")
+
+    result["service_search"] = filter_service_search(result["service_search"])
+    if not result["service_search"]:
+        raise ManualValidationError("service_search에 증상을 실제로 수리하는 전문 업종을 넣으세요.")
+    allowed_items = set(result["tools"] + result["parts"] if action == "self_repair" else result["likely_parts"])
+    for original, purchase in zip(fields.get("purchase_search", []), result["purchase_search"], strict=True):
+        if purchase["item"] not in allowed_items or len(purchase["store_types"]) != len(original["store_types"]):
+            raise ManualValidationError("구매처는 물품 목록의 정확한 이름과 유효한 판매 업종으로 작성하세요.")
+        validate_store_types(purchase["store_types"])
+    if not required_purchases.issubset({purchase["item"] for purchase in result["purchase_search"]}):
+        raise ManualValidationError("교체품과 수리 자재마다 국내에서 취급할 가능성이 높은 판매 업종을 입력하세요.")
+
+    result = apply_no_image_rules(result, has_image)
+    return apply_user_facing_text_rules(result)
+
+
+def build_repair_referral_report(diagnosis: dict[str, Any], service_search: list[str]) -> dict[str, Any]:
+    """직접 수리 절차를 확인하지 못하면 1차 진단으로 점검 안내를 작성한다."""
+    report = diagnosis["report"]
+    targets = ", ".join(dict.fromkeys(item["target"] for item in diagnosis["allowed_scope"]))
+    return normalize_report({
+        **report,
+        "recommended_action": "expert_required",
+        "repairability": "unknown",
+        "guide_key": None,
+        "reason": "이 증상에 맞는 셀프수리 절차를 확인하기 어려워 전문가 점검을 권장합니다.",
+        "professional_checks": [
+            f"전문가가 {targets}의 상태와 실제 고장 원인을 확인하고 조정이나 교체가 필요한지 판단합니다."
+        ],
+        "service_search": filter_service_search(normalize_search_terms(service_search)),
+    })

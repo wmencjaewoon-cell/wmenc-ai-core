@@ -201,12 +201,11 @@ async def _generate_draft(
             "마지막은 추가 조작 없이 결과를 확인하며 이상이 있으면 사용을 중단하도록 하세요. "
             "숫자, 교체 주기, 시간을 적지 마세요. 비워도 되는 필드는 생략하세요."
         )
-    async with ollama.open_chat(
+    response = await ollama.structured(
         _repair_messages(context, evidence), system_prompt=prompt, temperature=0.15 if correction else 0.0,
         repeat_penalty=1.13, output_format=_RETRY_SCHEMA if correction else _response_schema(context),
         num_predict=850 if context.hazards else 1750 if context.question.intent == "repair" else 1200,
-    ) as generation:
-        response = await generation.complete()
+    )
     if response.done_reason in {"length", "max_tokens"}:
         raise ApiError(502, "repair_analysis_truncated", "A/S 분석이 생성 상한에서 중단됐습니다.")
     try:

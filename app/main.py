@@ -1,12 +1,19 @@
+import logging
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api import router
+from app.as_analysis.analysis_job import AnalysisJobs
+from app.as_analysis.analysis_pipeline import AnalysisPipeline
+from app.as_analysis.api import router as as_router
+from app.as_analysis.callback_client import CallbackClient
+from app.as_analysis.market import MEDIA_PREFIX, MarketProject, MediaStorage
 from app.config import load_settings
 from app.errors import ApiError
 from app.ollama import OllamaClient
@@ -17,6 +24,12 @@ from app.supabase import SupabaseClient
 from app.user_api import router as user_router
 
 
+def _without_signed_media(record: logging.LogRecord) -> bool:
+    return not isinstance(record.args, tuple) or not any(
+        isinstance(arg, httpx.URL) and arg.path.startswith(MEDIA_PREFIX) for arg in record.args
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = load_settings()
@@ -24,11 +37,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         aclosing(OllamaClient(settings)) as ollama,
         aclosing(SearXNGClient(settings)) as searxng,
         aclosing(ProductSearchService(settings, SearXNGProductProvider(searxng))) as products,
+        AsyncExitStack() as stack,
     ):
+        pipeline = AnalysisPipeline(ollama)
+        project = MarketProject.from_settings(settings)
+        storage = callback = None
+        if project.origin and settings.as_backend_secret:
+            http_logger = logging.getLogger("httpx")
+            http_logger.addFilter(_without_signed_media)
+            stack.callback(http_logger.removeFilter, _without_signed_media)
+            http = await stack.enter_async_context(httpx.AsyncClient(
+                base_url=project.origin, timeout=httpx.Timeout(60, connect=5), follow_redirects=False, trust_env=False,
+            ))
+            storage = MediaStorage(http)
+            if project.callback_url and settings.as_callback_secret:
+                callback = CallbackClient(http, project.callback_url, settings.as_callback_secret)
+        jobs = await stack.enter_async_context(aclosing(AnalysisJobs(
+            pipeline, project, storage, callback, settings.as_pending_jobs,
+        )))
         app.state.ollama = ollama
         app.state.searxng = searxng
         app.state.products = products
         app.state.supabase = SupabaseClient(settings)
+        app.state.analysis = pipeline
+        app.state.analysis_jobs = jobs
         yield
 
 
@@ -36,6 +68,7 @@ app = FastAPI(title="WM AI Core", version="0.1.0", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 app.include_router(router)
 app.include_router(user_router)
+app.include_router(as_router)
 
 
 @app.exception_handler(ApiError)
