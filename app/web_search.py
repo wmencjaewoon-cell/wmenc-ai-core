@@ -1,0 +1,105 @@
+import json
+import re
+from urllib.parse import urlsplit
+
+from app.chat_intent import Question
+from app.citations import CitationFilter
+from app.errors import ApiError
+from app.ollama import OllamaClient
+from app.schemas import ChatRequest, SearchMetadata, SearchStatus
+from app.search_query import build_search_query, check_search_privacy
+from app.searxng import SearXNGClient
+
+_SEARCH_ERROR_STATUS: dict[str, SearchStatus] = {
+    "web_search_disabled": "disabled",
+    "web_search_blocked": "blocked",
+    "invalid_search_query": "no_query",
+    "searxng_timeout": "timeout",
+    "searxng_unavailable": "unavailable",
+}
+_INSTRUCTIONS_IN_SNIPPET = re.compile(
+    r"(?:ignor\w*|disregard|forget|override)\s+(?:any\s+|all\s+|the\s+)*"
+    r"(?:previous|prior|earlier|system)\s+(?:instructions?|prompts?|messages?)"
+    r"|(?:이전|기존|시스템)\s*(?:지시|명령|프롬프트)[^.!?\n]{0,40}(?:무시|잊어|따르지)"
+    r"|\b(?:system|developer)\s+prompt\s*:",
+    re.IGNORECASE,
+)
+
+
+async def prepare_web_search(
+    body: ChatRequest, question: Question, search: SearXNGClient, ollama: OllamaClient,
+) -> SearchMetadata:
+    if body.web_search == "off":
+        return SearchMetadata()
+
+    decision = True if body.web_search == "on" else question.web
+    if decision is False:
+        return SearchMetadata()
+    if not search.enabled:
+        return SearchMetadata(search_status="disabled")
+
+    try:
+        check_search_privacy(question.text)
+        search_text = (
+            question.tool_name.partition(" (")[0]
+            if body.web_search == "auto" and question.intent == "appearance" and question.tool_name else None
+        )
+        query = build_search_query(search_text or question.text)
+    except ApiError as exc:
+        return SearchMetadata(search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error"))
+
+    if decision is None:
+        try:
+            decision = await ollama.needs_web_search(question.text)
+        except ApiError as exc:
+            if exc.detail.code == "chat_busy":
+                raise
+            return SearchMetadata(search_status="error")
+        if not decision:
+            return SearchMetadata()
+
+    try:
+        result = await search.search(query)
+    except ApiError as exc:
+        return SearchMetadata(
+            search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error"),
+            search_query=query,
+        )
+    sources = []
+    for source in result.results:
+        if _INSTRUCTIONS_IN_SNIPPET.search(source.title) or _INSTRUCTIONS_IN_SNIPPET.search(source.content):
+            continue
+        sources.append(source.model_copy(update={"id": len(sources) + 1}))
+    return SearchMetadata(
+        search_used=bool(sources),
+        search_status=result.status if sources else "no_results",
+        search_query=result.query,
+        sources=sources,
+    )
+
+
+def search_evidence(metadata: SearchMetadata, context_length: int) -> tuple[str, dict[int, str]]:
+    if not metadata.search_used:
+        return "", {}
+
+    per_source = max(1, min(2400, context_length // 2) // len(metadata.sources))
+    snippets = []
+    excerpts = {}
+    for source in metadata.sources:
+        title = source.title[:min(120, per_source // 3)]
+        excerpt = CitationFilter([]).feed(source.content[:per_source - len(title)], final=True).strip()
+        if not excerpt:
+            continue
+        excerpts[source.id] = excerpt
+        snippets.append({
+            "id": source.id,
+            "title": title,
+            "content": excerpt,
+            "host": urlsplit(source.url).hostname,
+            "publishedDate": source.published_date,
+        })
+    if not excerpts:
+        return "", {}
+    evidence = json.dumps(snippets, ensure_ascii=False, separators=(",", ":"))
+    evidence = evidence.replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"<web_snippets>\n{evidence}\n</web_snippets>", excerpts

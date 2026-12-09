@@ -1,0 +1,2546 @@
+WM AI Core 텍스트 A/S 실서버 검증 보고서
+검증 시작 2026-12-08T12:19:12+09:00
+
+Windows Ollama 0.40.21 · qwen3-vl:8b-instruct · Windows SearXNG
+검증 25건 / 성공 15 / 부분 성공 10 / 실패 0
+HTTP 200 25건 / 전송 문제 0건 / ID·URL 불일치 0건
+단위 테스트 38개 통과 / 기존 29개 + 신규 9개
+모델 1회 22건 / 2회 3건
+전체 응답 중앙값 8.588초 / 최장 39.892초
+
+측정과 판정 기준
+25건의 전체 시험 이후, 안전 검증과 수리 답변에 변경이 있었던 질문을 다시 실행했습니다. 재실행한 질문은 최신 관측을 반영했습니다.
+전체 시간은 요청부터 마지막 이벤트까지입니다. 로드, 프롬프트 평가, 생성은 Ollama 통계입니다. A/S의 Ollama 첫 토큰은 비스트리밍 응답에서 관측할 수 없습니다. 위험 안내의 첫 문구는 서버에서 보냅니다.
+연결 오류는 Mac의 계측 서버에서 SearXNG의 연결 실패를 유도하고 실제 Ollama 처리를 관찰했습니다. 잘림 시험은 실제 Ollama의 출력 상한을 24토큰으로 낮췄습니다.
+부분 성공은 답변 품질이나 검색 근거가 요청을 일부만 충족한 경우입니다. 예상 원인은 텍스트 기반 가능성이며 제품 실물과 현장 시공을 확인할 수 없었습니다.
+
+기존 A/S 리포트와의 호환
+wmenc-as-ai의 app/prompts.py, app/analysis_schema.py, app/analysis_pipeline.py, app/repair_validation.py, app/report.py를 읽기 전용으로 검토했습니다.
+세 가지 주요 권장 조치, 관찰과 가능한 원인, 추가 질문의 question과 options[].value/label, 공구·부품·전문가 점검·중단 조건 및 작업 단계 검증을 계승했습니다.
+legacy self_replace는 self_repair 범위에 해당하고, expert_required와 emergency는 complex의 전문가 경로에 해당합니다. 위험도와 hazards는 별도로 들어갑니다.
+possible_causes, tools, parts, likely_parts, repair_steps는 상세 객체 배열입니다. 기존 AS AI의 문자열 배열을 사용하던 클라이언트는 필드 변환이 필요합니다.
+
+프로젝트 변경 파일
+- app/repair_schema.py — 원인, 위험도, 조치, 수리 단계, 추가 질문과 참조 모델
+- app/repair_prompt.py — 한국어 진단, 전문가 점검, 조건부 수리 생성 규칙
+- app/repair_analysis.py — 관찰·선택지 전달, 답변 검증, 검색 참조 연결
+- app/repair_safety.py — 위험 감지와 사용자가 진행할 수 있는 작업 범위·순서 검증
+- app/repair_followup.py — 앞선 대화 및 질문에 연결된 서명 ID
+- app/chat_intent.py, app/work_guidance.py — 수리 의도·증상 표현과 안전 판정 보강
+- app/api.py, app/schemas.py — 기존 JSON·NDJSON에 repair_result와 선택지 입력 추가
+- app/ollama.py — 기존 동시 실행 제한 안에서 구조화 생성 형식과 옵션 전달
+- tests/repair_fixtures.py, tests/test_web_search.py, tests/test_image_search.py — 검색·스트리밍 호환 및 A/S 회귀 검증
+- README.md — 호출, 선택지 전달, NDJSON 및 오류 문서
+
+실제 질문과 응답
+
+========================================================================
+01. 안녕, 너는 누구야?  [성공]
+자기소개가 기존 Ollama 스트림으로 전달됐고 검색을 건너뛰었습니다. repair_result는 null입니다.
+HTTP 200 / {'delta': 4, 'done': 1} / 모델 호출 1회
+첫 답변 0.326초 / 전체 1.369초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 없음 / 위험도 없음 / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.008초 / 프롬프트 평가 0.218초 / 생성 1.129초 / 첫 토큰 0.238초 / 출력 55 토큰 / 종료 stop
+
+실제 답변 전문
+안녕하세요! 저는 우명건축의 AI 어시스턴트 WM AI입니다. 건축 관련 문의나 도움이 필요하시면 최선을 다해 지원해 드리겠습니다. 어떤 도움이 필요하신지 말씀해 주세요!
+
+실제 repair_result JSON
+null
+
+========================================================================
+02. 변기 앞쪽에서 물이 새요.  [부분 성공]
+앞쪽 관찰과 바닥 접점 후보, 발생 시점을 반영했습니다. 급수 호스 연결부를 앞쪽 누수와 직접 결부한 이유는 근거가 약합니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 10.946초 / 전체 10.947초 / 웹 검색 0.000초 / 이미지 검색 2.222초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.015초 / 프롬프트 평가 0.185초 / 생성 8.497초 / 첫 토큰 미관측 / 출력 345 토큰 / 종료 stop
+SearXNG images / 변기 앞쪽 바닥 연결부 / HTTP 200 / 원 검색 결과 53건 / 2.212초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 변기 앞쪽 누수 / HTTP 200 / 원 검색 결과 35건 / 2.218초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "Suspended: too many requests"], ["pinterest", "parsing error"]]
+
+실제 답변 전문
+### 알려주신 증상
+변기 앞쪽에서 물이 새요.
+
+### 가능한 원인
+- 급수 호스 연결부 누수 — 변기 앞쪽에서 물이 새는 것은 급수 호스의 연결 부위가 불량하거나 느슨한 경우에 해당합니다.
+  미확인: 호스 상태나 연결 방식을 직접 확인하지 않았으므로, 실제 누수 위치와 원인은 추가 관찰 필요.
+- 변기 바닥 접점 누수 — 바닥과 변기 사이의 접합부가 불량하거나 물이 고인 상태에서 누수가 발생할 수 있습니다.
+  미확인: 물이 고인 위치와 새기 시작하는 위치를 구분하지 않았으므로, 추가 관찰 필요.
+
+### 추가 확인
+설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?
+- 사용할 때만 새요
+- 사용하지 않을 때도 새요
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "변기 앞쪽",
+  "problem_summary": "변기 앞쪽에서 물이 새요.",
+  "observations": [
+    "변기 앞쪽에서 물이 새요."
+  ],
+  "possible_causes": [
+    {
+      "name": "급수 호스 연결부 누수",
+      "reason": "변기 앞쪽에서 물이 새는 것은 급수 호스의 연결 부위가 불량하거나 느슨한 경우에 해당합니다.",
+      "confirming_sign": null,
+      "unverified": "호스 상태나 연결 방식을 직접 확인하지 않았으므로, 실제 누수 위치와 원인은 추가 관찰 필요.",
+      "status": "possible"
+    },
+    {
+      "name": "변기 바닥 접점 누수",
+      "reason": "바닥과 변기 사이의 접합부가 불량하거나 물이 고인 상태에서 누수가 발생할 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "물이 고인 위치와 새기 시작하는 위치를 구분하지 않았으므로, 추가 관찰 필요.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "YkrAADS_fslCCR47To4CMtFz",
+    "question": "설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?",
+    "options": [
+      {
+        "value": "only_during_use",
+        "label": "사용할 때만 새요",
+        "id": "WyJZa3JBQURTX2ZzbENDUjQ3VG80Q010RnoiLCJIN3d2aVhwenhVRFZSckdtcXRVd2hsZ2syQ3RzallNeXNtRDR6d2pTU0g0Iiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsIm9ubHlfZHVyaW5nX3VzZSIsIuyCrOyaqe2VoCDrlYzrp4wg7IOI7JqUIl0.D7se6mSQQdLbYh8o6kgl_qEQTg-w1QFoaTyjEZciNMo"
+      },
+      {
+        "value": "also_when_idle",
+        "label": "사용하지 않을 때도 새요",
+        "id": "WyJZa3JBQURTX2ZzbENDUjQ3VG80Q010RnoiLCJIN3d2aVhwenhVRFZSckdtcXRVd2hsZ2syQ3RzallNeXNtRDR6d2pTU0g0Iiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsImFsc29fd2hlbl9pZGxlIiwi7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI7JqUIl0.tjnRXYb0KhTAqdvnII8vBJKwR-v8zie6dD4sqiQ8GuA"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJZa3JBQURTX2ZzbENDUjQ3VG80Q010RnoiLCJIN3d2aVhwenhVRFZSckdtcXRVd2hsZ2syQ3RzallNeXNtRDR6d2pTU0g0Iiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsInVua25vd24iLCLsoJXtmZXtnogg66qo66W06rKg7Ja07JqUIl0.fXbQUzal2r2EGI9BQkB7RQgNhtigdT6btZhuplVdaEs"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 양주 옥정 누수전문, 합리적 비용으로 변기 물통 균열 누수 해결 - 실시간…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2025/10/D2510161_5023/옥정동-변기-누수-숙련된-기술과-꼼꼼한-시공으로-완벽하게-해결해-드립니다-rtd387933.jpg
+  원본 https://www.da-java.com/rtd/10525/양주-누수-합리-비용-변기-해결
+[2] 변기 바닥 물샘, 물내리면 물이 새는 …
+  이미지 https://blogthumb.pstatic.net/MjAyNDEwMzBfMTE0/MDAxNzMwMjQ5OTEyNjQz.5Pl4E0ViNmMyGXvbWJ2GGhDoeFgE-Le_V4AcQdETy8og.Bozwih1AI-tAOxsi3To-iNf2R54vVTD5onOXDTZO7c4g.JPEG/%BA%AF%B1%E2%B9ٴڹ%B0%BB%F9_(2).jpg?type=w2
+  원본 https://m.blog.naver.com/luna_system/223639465125
+[3] 누수탐지전문가, 수도요금 증가로 발생한 변기 누수 문제를 정확하게 탐지하고 공사를 진행하는 방법 인천 전지역 - …
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/05/D2605156_4858/변기-부품-점검-후-탈거-누수-원인-파악-새-부품으로-교체-준비-srd2401564.jpg
+  원본 https://www.da-java.com/nsd/92387/누수전문-인천시-완벽시공
+[4] 🚽 변기(양변기) 바닥 누수 원인 : …
+  이미지 https://blogthumb.pstatic.net/MjAyNjAxMTZfMTY2/MDAxNzY4NTE0ODYzNDMw.4GacNcA1KmwP4kYVPsz9fbAMHVBSdU-O2dnAD-rf5Wcg.BZ6YMfSrJkCFUkL4eOcqdKx0FH5i-M3_C6Zni6v7HeIg.JPEG/KakaoTalk_20260116_064801680_02.jpg?type=w2
+  원본 https://blog.naver.com/0611yjlee/224148410393
+[5] 의정부 누수전화번호 - 변기 물샘, 부품 교체 및 점검으로 해결 - 실…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/01/D2601022_4540/의정부-변기-누수-전문가의-손길로-깔끔하게-해결-rtd1219267.jpg
+  원본 https://www.da-java.com/rtd/35893/변기-물샘-교체-및-점검-의정부누수
+[6] (DIY) 더러워진 변기 연결부 간단하게 해결하기 !! / Bath Self Adhesive Sealing Strip - YouTube
+  이미지 https://i.ytimg.com/vi/PZdx8t_g-Z0/maxresdefault.jpg
+  원본 https://www.youtube.com/watch?v=PZdx8t_g-Z0
+[7] 의정부 누수전화번호 - 변기 물샘, 부품 교체 및 점검으로 해결 - 실…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/01/D2601022_4540/의정부에서-변기-누수-문제를-확실하게-해결-누수-원인-진단부터-완벽한-보수까지-확실한-해결을-보장합니다-rtd1219258.jpg
+  원본 https://www.da-java.com/rtd/35893/변기-물샘-교체-및-점검-의정부누수
+[8] 변기 바닥 누수 보수작업 | 경기도 안산시 단원구 초지동 | 주택수…
+  이미지 https://dnvefa72aowie.cloudfront.net/business-profile/bizPlatform/profile/22383494/1685351678067/OThiOWRkMTc5YTQwM2I3ZjMwNmQ1ZThmNDM0ZDA1NTJmZmQ2ODQ3ZTZkYzlkZTJjZGY1OTRkZmFhYzM0NDQzOV8yLmpwZWc=.jpeg?q=95&s=1440x1440&t=inside
+  원본 https://www.daangn.com/kr/business-post/변기-바닥-누수-보수작업-b4a8xeuhak5k/
+[9] 의정부 누수전화번호 - 변기 물샘, 부품 교체 및 점검으로 해결 - 실시…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/01/D2601022_4540/의정부-변기-누수-베테랑-설비-전문가의-책임-시공-rtd1219264.jpg
+  원본 https://www.da-java.com/rtd/35893/변기-물샘-교체-및-점검-의정부누수
+[10] 액티브 소변기C647900…
+  이미지 https://gi.esmplus.com/bathnmore/C647900U.jpg
+  원본 https://bathnmore.co.kr/product/액티브-소변기c647900u-6dakli00s-센서내장형-스탠드형-소변기-아메리칸스텐다드-바닥배수/7854/
+
+========================================================================
+03. 변기 뒤쪽에서 물이 새요.  [성공]
+뒤쪽 관찰을 유지하며 급수 호스와 탱크 하부, 바닥 접점을 가능성으로 제시했습니다. 사용 중과 미사용 중을 나누는 추가 질문이 나왔습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 11.419초 / 전체 11.420초 / 웹 검색 0.000초 / 이미지 검색 0.737초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.034초 / 프롬프트 평가 0.086초 / 생성 10.537초 / 첫 토큰 미관측 / 출력 437 토큰 / 종료 stop
+SearXNG images / 변기 뒤쪽 누수 / HTTP 200 / 원 검색 결과 35건 / 0.423초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"], ["pinterest", "parsing error"]]
+SearXNG images / 변기 뒤쪽 급수 밸브 호스 연결부 / HTTP 200 / 원 검색 결과 49건 / 0.728초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+변기 뒤쪽에서 물이 새요.
+
+### 가능한 원인
+- 급수 호스 연결부 누수 — 변기 뒤쪽에서 물이 새는 경우, 급수 호스의 연결 부위가 허물어진 상태일 수 있습니다.
+  미확인: 호스 연결부에 고착된 물이나 누수가 있는지 확인되지 않았습니다.
+- 탱크 하부 배관 누수 — 변기 탱크의 하부 배관이 손상되었을 경우, 변기 뒤쪽에서 물이 새는 현상이 발생할 수 있습니다.
+  미확인: 탱크 하부 배관의 상태를 직접 확인하지 않았습니다.
+- 바닥 접점 누수 — 변기 바닥과 벽 사이의 접합 부분에 누수가 생겼을 경우, 변기 뒤쪽에서 물이 새는 현상이 나타날 수 있습니다.
+  미확인: 바닥 접점의 상태를 확인하지 않았습니다.
+
+### 추가 확인
+설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?
+- 사용할 때만 새요
+- 사용하지 않을 때도 새요
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "변기 뒤쪽",
+  "problem_summary": "변기 뒤쪽에서 물이 새요.",
+  "observations": [
+    "변기 뒤쪽에서 물이 새요."
+  ],
+  "possible_causes": [
+    {
+      "name": "급수 호스 연결부 누수",
+      "reason": "변기 뒤쪽에서 물이 새는 경우, 급수 호스의 연결 부위가 허물어진 상태일 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "호스 연결부에 고착된 물이나 누수가 있는지 확인되지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "탱크 하부 배관 누수",
+      "reason": "변기 탱크의 하부 배관이 손상되었을 경우, 변기 뒤쪽에서 물이 새는 현상이 발생할 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "탱크 하부 배관의 상태를 직접 확인하지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "바닥 접점 누수",
+      "reason": "변기 바닥과 벽 사이의 접합 부분에 누수가 생겼을 경우, 변기 뒤쪽에서 물이 새는 현상이 나타날 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "바닥 접점의 상태를 확인하지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "8RBIi_4SlsoQzEUNrOfvpd2j",
+    "question": "설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?",
+    "options": [
+      {
+        "value": "only_during_use",
+        "label": "사용할 때만 새요",
+        "id": "WyI4UkJJaV80U2xzb1F6RVVOck9mdnBkMmoiLCJBOWgyOVY2QmdycWJnTlNIZjV1bl9MVHNRTDdneWNVMFB1NzRiN1VWOEFBIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsIm9ubHlfZHVyaW5nX3VzZSIsIuyCrOyaqe2VoCDrlYzrp4wg7IOI7JqUIl0.aeaPkwC7skfrrpUSosZe4FUEUNZseeJegYhPbXu0WzI"
+      },
+      {
+        "value": "also_when_idle",
+        "label": "사용하지 않을 때도 새요",
+        "id": "WyI4UkJJaV80U2xzb1F6RVVOck9mdnBkMmoiLCJBOWgyOVY2QmdycWJnTlNIZjV1bl9MVHNRTDdneWNVMFB1NzRiN1VWOEFBIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsImFsc29fd2hlbl9pZGxlIiwi7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI7JqUIl0.6v128VT4R-tUFD6PenWv5qi2JeDhDQtAAQAcInzgOgk"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyI4UkJJaV80U2xzb1F6RVVOck9mdnBkMmoiLCJBOWgyOVY2QmdycWJnTlNIZjV1bl9MVHNRTDdneWNVMFB1NzRiN1VWOEFBIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsInVua25vd24iLCLsoJXtmZXtnogg66qo66W06rKg7Ja07JqUIl0.65k4GucgU6tdDXqUFjcMX6pfl3m7MGzbXfWI5vfRk9U"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 강남구 압구정동 변기뒤쪽누수 #변기…
+  이미지 https://blogthumb.pstatic.net/MjAyNTAzMjdfMTI0/MDAxNzQzMDQ0MjA4MTc4.wlyN1GlRrx5iUj2e14u3aQ1q9IQ-D-aoXp59Z0jYyoIg.PZbHXrLNcYsfeW_j6MErq477BGmQkn_X0OzkU0YhTmQg.PNG/%BA%ED%B7α%D7-012.png?type=w2
+  원본 https://blog.naver.com/ksyjh1024/223811557945
+[2] 세종 가재마을 [변기 급수호스 교체] …
+  이미지 https://blogthumb.pstatic.net/MjAyNjExMjlfMjUy/MDAxNzk1OTU0NDk4Nzg1.4r-YefWQ2VH_cnu7ag-6PpEIzQ11O9NhFyVOv2y70-wg.q0CpfZ03Ky9WaIPp3Mqc9ER_qzieWxMRHNjpm_bTfNwg.PNG/f1b76397-cd05-44b0-9e8f-d6195e126858.png?type=w2
+  원본 https://blog.naver.com/about133/224497308929
+[3] 변기 뒤에서 물이 샐때 쉽게 고치는 방법/ 변기에서 물이 흘러나올때 고치는 방법/ 변기누수해결방법
+  이미지 https://i.ytimg.com/vi/7r3vpYD4-28/maxresdefault.jpg
+  원본 https://www.youtube.com/watch?v=7r3vpYD4-28
+[4] 후레쉬밸브 타입 변기 비데 설치(…
+  이미지 https://postfiles.pstatic.net/20120208_52/a_bidet_1328660494115XH52Q_JPEG/%C8ķ%B9%BD%AC%B9%EB%BA%EA.jpg?type=w1
+  원본 https://blog.naver.com/PostView.nhn?blogId=a_bidet&logNo=120152006168
+[5] 의정부 누수전화번호 - 변기 물샘, 부품 교체 및 점검으로 해결 - 실…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/01/D2601022_4540/의정부-변기-누수-베테랑-설비-전문가의-책임-시공-rtd1219264.jpg
+  원본 https://www.da-java.com/rtd/35893/변기-물샘-교체-및-점검-의정부누수
+[6] 변기 필밸브 교체 과정 (와토스 길이조절 볼탑) 와토스 높이조절 필…
+  이미지 https://affluent-flow.com/wp-content/uploads/2025/01/image-16-1024x510.png
+  원본 https://affluent-flow.com/fill-valve-watos/
+[7] 의정부 누수전화번호 - 변기 물샘, 부품 교체 및 점검으로 해결 - 실…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/01/D2601022_4540/의정부-변기-누수-전문가의-손길로-깔끔하게-해결-rtd1219267.jpg
+  원본 https://www.da-java.com/rtd/35893/변기-물샘-교체-및-점검-의정부누수
+[8] 누수탐지전문가, 수도요금 증가로 발생한 변기 누수 문제를 정확하게 탐지하고 공사…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2026/05/D2605156_4858/변기-부품-점검-후-탈거-누수-원인-파악-새-부품으로-교체-준비-srd2401564.jpg
+  원본 https://www.da-java.com/nsd/92387/누수전문-인천시-완벽시공
+
+========================================================================
+04. 변기 물탱크 아래에서 물이 떨어져요.  [부분 성공]
+탱크 아래와 급수 연결부를 구분하고 발생 시점을 물었습니다. 현장 확인 전 탱크 내부 부품을 원인으로 좁힐 수 없습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 14.291초 / 전체 14.291초 / 웹 검색 0.000초 / 이미지 검색 3.024초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.005초 / 프롬프트 평가 0.100초 / 생성 11.141초 / 첫 토큰 미관측 / 출력 463 토큰 / 종료 stop
+SearXNG images / 변기 물탱크 아래 누수 / HTTP 200 / 원 검색 결과 53건 / 0.705초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 변기 물탱크 연결부 패킹 / HTTP 200 / 원 검색 결과 25건 / 3.021초
+미응답 엔진 [["bing images", "timeout"], ["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+변기 물탱크 아래에서 물이 떨어져요.
+
+### 가능한 원인
+- 급수 호스 연결 부위 누수 — 물이 탱크 아래에서 떨어지는 것은 일반적으로 급수 호스의 연결부가 불량하거나 고장난 경우입니다.
+  미확인: 호스 연결부의 상태를 직접 확인하지 않았으므로, 누수가 실제로 발생하는 위치와 시간을 명확히 하여야 합니다.
+- 탱크 내부 부품 결함 — 물이 탱크 아래에서 떨어지는 것은 탱크 내부의 배관이나 밸브 등이 누수를 일으킬 수 있습니다.
+  미확인: 탱크 내부는 사용자가 직접 확인할 수 없으며, 전문가 점검이 필요합니다.
+
+### 추가 확인
+설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?
+- 사용할 때만 새요
+- 사용하지 않을 때도 새요
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "변기 물탱크 하부",
+  "problem_summary": "변기 물탱크 아래에서 물이 떨어져요.",
+  "observations": [
+    "변기 물탱크 아래에서 물이 떨어져요."
+  ],
+  "possible_causes": [
+    {
+      "name": "급수 호스 연결 부위 누수",
+      "reason": "물이 탱크 아래에서 떨어지는 것은 일반적으로 급수 호스의 연결부가 불량하거나 고장난 경우입니다.",
+      "confirming_sign": null,
+      "unverified": "호스 연결부의 상태를 직접 확인하지 않았으므로, 누수가 실제로 발생하는 위치와 시간을 명확히 하여야 합니다.",
+      "status": "possible"
+    },
+    {
+      "name": "탱크 내부 부품 결함",
+      "reason": "물이 탱크 아래에서 떨어지는 것은 탱크 내부의 배관이나 밸브 등이 누수를 일으킬 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "탱크 내부는 사용자가 직접 확인할 수 없으며, 전문가 점검이 필요합니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "pcdfTRQFfD0eyUmW_7ddT77u",
+    "question": "설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?",
+    "options": [
+      {
+        "value": "only_during_use",
+        "label": "사용할 때만 새요",
+        "id": "WyJwY2RmVFJRRmZEMGV5VW1XXzdkZFQ3N3UiLCJKdXFibnRpWlhqaEUzTmx4ajdYeGdLS25jbGJ0dEwzNUVBR29NQzQtWFJJIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsIm9ubHlfZHVyaW5nX3VzZSIsIuyCrOyaqe2VoCDrlYzrp4wg7IOI7JqUIl0.GnCp7I4NpDiKdoIoYRItVXdW5LnqzSGJuVEoLdtANc8"
+      },
+      {
+        "value": "also_when_idle",
+        "label": "사용하지 않을 때도 새요",
+        "id": "WyJwY2RmVFJRRmZEMGV5VW1XXzdkZFQ3N3UiLCJKdXFibnRpWlhqaEUzTmx4ajdYeGdLS25jbGJ0dEwzNUVBR29NQzQtWFJJIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsImFsc29fd2hlbl9pZGxlIiwi7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI7JqUIl0.qkMiGlU4xK9PvxYukrWwgwyVbWjWbh_bib9n8oaIa2Y"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJwY2RmVFJRRmZEMGV5VW1XXzdkZFQ3N3UiLCJKdXFibnRpWlhqaEUzTmx4ajdYeGdLS25jbGJ0dEwzNUVBR29NQzQtWFJJIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsInVua25vd24iLCLsoJXtmZXtnogg66qo66W06rKg7Ja07JqUIl0.0uGmuigE-V96YAd4W8s0Z0rmU34B8uoLRD0TTj-w5iY"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 변기 물탱크 깨짐(실금) 누수 보수 방법 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAxODA1MTBfMjYz/MDAxNTI1OTEwMzk4Mzkz.Zaemtl2_PPjCWhOhxlI2ssxKWwcXTGHhbB_oMtPKBN0g.5WSEUoV_zxdWrIRKJCLVS5kVYWa4EPqSs2VMaY2qylEg.JPEG.k102423/20180507_162748.jpg?type=w800
+  원본 https://m.blog.naver.com/k102423/221272210581
+[2] 운중동 변기수리 | 레버·물탱크 부속…
+  이미지 https://mujuk-sulbee.com/wp-content/uploads/2026/08/unjung-toilet-repair-1.jpg
+  원본 https://mujuk-sulbee.com/unjung-toilet-repair/
+[3] 변기 물탱크 깨짐(실금) 누수 보수 방법 : 네이…
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAxODA1MTBfNDgg/MDAxNTI1OTEzMzE0MjA2.t6LP2yTUGU-kXeTytA3Yen-PEvppHcCRROLTvGpU2_Ag.TXH3Eepvf9BJ97qKSM75RUtHWvtBK-2Po1ukQ_R1zzIg.JPEG.k102423/0.jpg?type=w800
+  원본 https://m.blog.naver.com/k102423/221272210581
+[4] [논현동 변기 수리] 변기 밑 물샘, 고무패킹 하나로 해결했어요! : 네이…
+  이미지 https://blogthumb.pstatic.net/MjAyNTEyMDdfMjMw/MDAxNzY1MDY3ODc5Mjcz.jAXbQmvsYaXk_jjuUZr4aRkAB00TifYfilEI2q2lWqog.TFxEp6MgK8whz2pKdOaHGL7xTVk7I3yn8GwCf8rnj1Qg.JPEG/900%A3%DF20251204%A3%DF105446.jpg?type=w2
+  원본 https://blog.naver.com/redsoon00/224100962158
+[5] 부산 변기 물탱크 크랙 누수 교체 시공 후기 : 네이버 블로그
+  이미지 https://postfiles.pstatic.net/MjAyNDEwMjBfMTgg/MDAxNzI5NDM1ODg2NzYw.agbDnmfW7MmQgWOmzcb06mwSJ-NVZxrZb8f3Rc427eUg.VQdAhUJ7PE95V2RPhbIda_xCCCydq5IS-jD7cZRAK4wg.PNG/제목을-입력해주세요_-001_(82).png?type=w966
+  원본 https://blog.naver.com/dlf1983/223626791584
+[6] 변기 물탱크 물새는 소리날 때, 변기 부속품 교체 방…
+  이미지 https://blogthumb.pstatic.net/MjAyNjAyMTFfMTI1/MDAxNzcwNzk1Mjg4MjQy.Y-0EQ28I7V9kZd_4JtL_yIJGFr2hRi2mJNiU9HjE4vAg.HoBF8G95lteEotAm5cS3iSZO3fRINKsMcqTWtUrL0-Ig.JPEG/6.jpg?type=w2
+  원본 https://m.blog.naver.com/hi_nice2meetu/224183344729?isInf=true
+[7] #욕실 #변기 #물탱크 #누수 수리설치하기~
+  이미지 https://i.ytimg.com/vi/WVF1WNLIbGw/maxresdefault.jpg
+  원본 https://www.youtube.com/watch?v=WVF1WNLIbGw
+[8] 변기 물새는 소리 해결을 위한 두 번째 작업 물탱크 배수구 교체 | 싸인펜…
+  이미지 https://signpen.net/wp-content/uploads/2022/07/IMG_3808-900x675.jpg
+  원본 https://signpen.net/2514882
+[9] 누수전문, 동두천 변기 물탱크 누수 원인 진단 - 실시간공사현황 | 누수다자바
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2025/09/D2509261_3454/동두천-변기-누수-꼼꼼한-시공으로-누수를-완벽하게-해결합니다-rtd338253.jpg
+  원본 https://www.da-java.com/rtd/9711/변기-물탱크-누수
+[10] 풍무 센트럴푸르지오 욕실 변기 물탱크 부속 교체 / 김포출장집수리 나이스 : …
+  이미지 https://blogthumb.pstatic.net/MjAyNDAzMThfNTMg/MDAxNzEwNzI4NjY1MzIy.07J61YzEv_Ol2ypEXwxzOLlfpcgEpE5s8t-CAgw8t3Yg.fJF9q7L2t6GWQZwfSsZajBgOolUs3yChW1_cARDyc_wg.JPEG/KakaoTalk_20240309_185354651_10.jpg?type=w2
+  원본 https://m.blog.naver.com/kimponice/223386915370
+
+========================================================================
+05. 샤워기 호스 교체 방법 알려줘.  [성공]
+두 번째 생성이 검증을 통과했습니다. 외부 나사식 연결에 한정해 급수 차단, 양끝의 새 호스·패킹 조립, 재급수 뒤 누수 확인을 반환했습니다. 제품별 공식 자료는 검색에서 확인하지 못했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 2회
+첫 답변 39.257초 / 전체 39.258초 / 웹 검색 3.027초 / 이미지 검색 3.041초
+권장 조치 self_repair / 위험도 low / 웹 error / 이미지 partial
+Ollama 1회차 / 로드 0.007초 / 프롬프트 평가 0.040초 / 생성 17.970초 / 첫 토큰 미관측 / 출력 717 토큰 / 종료 stop
+Ollama 2회차 / 로드 0.006초 / 프롬프트 평가 0.233초 / 생성 17.678초 / 첫 토큰 미관측 / 출력 695 토큰 / 종료 stop
+SearXNG images / 샤워기 호스 고무 패킹 연결부 / HTTP 200 / 원 검색 결과 52건 / 2.090초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 샤워기 호스 교체 몽키스패너 / HTTP 200 / 원 검색 결과 49건 / 0.755초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: timeout"], ["google cse images", "Suspended: too many requests"]]
+SearXNG general / 샤워기 호스 교체 방법 / HTTP 200 / 원 검색 결과 0건 / 3.027초
+미응답 엔진 [["duckduckgo", "timeout"], ["google cse", "Suspended: too many requests"]]
+SearXNG images / 샤워기 호스 교체 방법 / HTTP 200 / 원 검색 결과 35건 / 3.037초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "Suspended: too many requests"], ["pinterest", "timeout"]]
+
+실제 답변 전문
+### 알려주신 증상
+샤워기 호스 교체 방법 알려줘.
+
+사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요.
+
+**공구** — 손 (조절용 스패너 필요 시), 조절식 스패너 (너트 크기에 맞춤)
+
+**부품** — 새 교체형 샤워기 호스, 고무 패킹
+
+### 수리 방법
+1. **급수 차단과 부품 확인** — 수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.
+   주의: 물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.
+   완료 확인: 물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.
+2. **호스 조립 및 설치** — 기존 너트를 분리한 후, 새 호스의 한쪽 끝에 고무 패킹을 삽입하고, 수전 몸체에 맞물립니다. 반대편도 동일하게 조립합니다.
+   주의: 너트는 손으로 조이되 무리하게 조이지 마세요. 누수가 발생하면 즉시 중단하세요.
+   완료 확인: 양쪽 연결부가 완전히 맞물렸고, 패킹이 올바르게 위치했는지 확인.
+3. **재급수와 누수 확인** — 조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.
+   주의: 물이 새면 수전을 잠그고 사용을 중단하세요.
+   완료 확인: 연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.
+
+### 작업 중단 조건
+- 물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "샤워기 호스",
+  "problem_summary": "샤워기 호스 교체 방법 알려줘.",
+  "observations": [
+    "샤워기 호스 교체 방법 알려줘."
+  ],
+  "possible_causes": [],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "self_repair",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [
+    {
+      "name": "손 (조절용 스패너 필요 시)",
+      "image_ids": []
+    },
+    {
+      "name": "조절식 스패너 (너트 크기에 맞춤)",
+      "image_ids": []
+    }
+  ],
+  "parts": [
+    {
+      "name": "새 교체형 샤워기 호스",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    },
+    {
+      "name": "고무 패킹",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    }
+  ],
+  "repair_steps": [
+    {
+      "phase": "prepare",
+      "title": "급수 차단과 부품 확인",
+      "description": "수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.",
+      "precautions": "물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.",
+      "completion_check": "물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.",
+      "source_ids": [],
+      "step_id": "step-1",
+      "image_ids": []
+    },
+    {
+      "phase": "repair",
+      "title": "호스 조립 및 설치",
+      "description": "기존 너트를 분리한 후, 새 호스의 한쪽 끝에 고무 패킹을 삽입하고, 수전 몸체에 맞물립니다. 반대편도 동일하게 조립합니다.",
+      "precautions": "너트는 손으로 조이되 무리하게 조이지 마세요. 누수가 발생하면 즉시 중단하세요.",
+      "completion_check": "양쪽 연결부가 완전히 맞물렸고, 패킹이 올바르게 위치했는지 확인.",
+      "source_ids": [],
+      "step_id": "step-2",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    },
+    {
+      "phase": "verify",
+      "title": "재급수와 누수 확인",
+      "description": "조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.",
+      "precautions": "물이 새면 수전을 잠그고 사용을 중단하세요.",
+      "completion_check": "연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.",
+      "source_ids": [],
+      "step_id": "step-3",
+      "image_ids": []
+    }
+  ],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요.",
+    "이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 샤워기호스 교체 연결방법 : 네이버 …
+  이미지 https://kin-phinf.pstatic.net/20231018_253/169763339432349iJK_JPEG/1697633394235.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+[2] 샤워기 호스 교체하는데 고무 패킹 없음 > 자유마당 | MA…
+  이미지 https://magnicad.com/data/file/free/16778020864567.jpeg
+  원본 https://magnicad.com/free/13566
+[3] 샤워호스교체/다이소 몽키스패너/샤워기 교체 : 네이버 블…
+  이미지 https://blogthumb.pstatic.net/MjAyNDExMjRfNTIg/MDAxNzMyNDMxNzQ5NDE4.0F9o-GY7OvuiKCL0LQPkXFW09D9I_3ZNWycTJF_Cn80g.vTs_hVyGhJeIZ9oMh1zhFuWCegbFRIB29UmEmW_Z1CIg.JPEG/900%A3%DF1732431748189.jpg?type=w2
+  원본 https://m.blog.naver.com/cottcotte/223671255332
+[4] 고장난 샤워기호스 교체방법, 꼬이지 않는 샤워호스면 금상첨화 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAxODA3MjVfOTIg/MDAxNTMyNTA4MDcwMTk1.WrxR6Ov4UnvcVwsc3ecebRhz2ogyAd1-PPnMgZRQNucg.r8G3erNILuq76KzyzM8YHJ6QmUj0doUp13eslF3vTcwg.JPEG.berrydew1/고장난_샤워기호스_교체방법_꼬이지_않는_샤워호스면_금상첨화_09.JPG?type=w800
+  원본 https://m.blog.naver.com/berrydew1/221326432146
+[5] 뽐뿌::샤워기 호스 교체하는데 고무 패킹 없음
+  이미지 https://cdn2.ppomppu.co.kr/zboard/data3/2023/0211/20230211062221_EYHcyIIeM8.jpeg
+  원본 https://www.ppomppu.co.kr/zboard/view.php?id=interior&no=15245
+[6] 3천원으로 다이소 샤워기 호스 교체(+몽키스패너 없으면 3천원 추가…
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAyMTAxMTFfMTk2/MDAxNjEwMzI3ODU5MDg4.HdrLcfuSE2fk9V-AUHjcOSN1vnexY91RcQow3HkDYocg.zNsnfYUUaeJ-hU9lYTvSKT7rBsbOypI2hAsqetTBGI8g.JPEG.atsjr/SE-e4fd1301-0289-479f-833e-a67ea53cfa52.jpg?type=w800
+  원본 https://m.blog.naver.com/atsjr/222203551102
+[7] 샤워기호스 교체 연결방법 : 네이버 …
+  이미지 https://kin-phinf.pstatic.net/20231018_186/1697633388537DRgPu_JPEG/1697633388437.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+[8] 샤워기 헤드 샤워호스 고무링 고무패킹 누수…
+  이미지 https://sitem.ssgcdn.com/38/53/29/item/1000690295338_i1_1200.jpg
+  원본 https://www.ssg.com/item/itemView.ssg?itemId=1000690295338
+[9] 샤워기 호스 몽키스패너로 안 …
+  이미지 https://kin-phinf.pstatic.net/20240817_119/17238638808313EflR_JPEG/1723863880792.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/20301/docs/474074684?qnaDetailTrackingCode=end_similar_list
+[10] 샤워기호스 교체 연결방법 : 네이…
+  이미지 https://kin-phinf.pstatic.net/20231018_109/1697633399761DzPi9_JPEG/1697633399737.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818
+
+========================================================================
+06. 샤워기 호스 중간에서 물이 새요.  [부분 성공]
+중간 누수라는 위치를 반영해 몸통 손상을 가능성으로 제시했습니다. 연결부 패킹에서 흘러온 물과 몸통 자체에서 새는 물의 구분 근거가 부족했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 13.964초 / 전체 13.964초 / 웹 검색 0.000초 / 이미지 검색 1.282초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.025초 / 프롬프트 평가 0.127초 / 생성 12.441초 / 첫 토큰 미관측 / 출력 511 토큰 / 종료 stop
+SearXNG images / 샤워기 호스 교체 부품 / HTTP 200 / 원 검색 결과 52건 / 0.708초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 샤워기 호스 중간 누수 / HTTP 200 / 원 검색 결과 53건 / 1.272초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+샤워기 호스 중간에서 물이 새요.
+
+### 가능한 원인
+- 고무 패킹 파손 — 호스 몸통 중간에서 물이 새는 경우, 고무 패킹의 손상 또는 마모가 원인일 수 있습니다. 이는 누수 시작점과 연결부의 상태를 확인할 때 나타납니다.
+  미확인: 패킹의 실제 파손 여부와 위치는 관찰되지 않았습니다.
+- 호스 몸통 손상 — 물이 새는 지점이 호스 몸통 중간이라면, 외부 충격이나 마모로 인한 파손일 수 있습니다. 이 경우 물은 연결부를 타고 올라오는 것이 아닙니다.
+  미확인: 호스 몸통의 손상 여부는 사진 또는 직접 관찰 없이 판단할 수 없습니다.
+
+### 추가 확인
+설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?
+- 사용할 때만 새요
+- 사용하지 않을 때도 새요
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "샤워기 호스",
+  "problem_summary": "샤워기 호스 중간에서 물이 새요.",
+  "observations": [
+    "샤워기 호스 중간에서 물이 새요."
+  ],
+  "possible_causes": [
+    {
+      "name": "고무 패킹 파손",
+      "reason": "호스 몸통 중간에서 물이 새는 경우, 고무 패킹의 손상 또는 마모가 원인일 수 있습니다. 이는 누수 시작점과 연결부의 상태를 확인할 때 나타납니다.",
+      "confirming_sign": null,
+      "unverified": "패킹의 실제 파손 여부와 위치는 관찰되지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "호스 몸통 손상",
+      "reason": "물이 새는 지점이 호스 몸통 중간이라면, 외부 충격이나 마모로 인한 파손일 수 있습니다. 이 경우 물은 연결부를 타고 올라오는 것이 아닙니다.",
+      "confirming_sign": null,
+      "unverified": "호스 몸통의 손상 여부는 사진 또는 직접 관찰 없이 판단할 수 없습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "ziAnic_tsX7UPy6MhdXkWOo6",
+    "question": "설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?",
+    "options": [
+      {
+        "value": "only_during_use",
+        "label": "사용할 때만 새요",
+        "id": "WyJ6aUFuaWNfdHNYN1VQeTZNaGRYa1dPbzYiLCJxV0s1dng3RnJpZkNnN0Z4aENBQXJiNGZkbjBHTGg3SVFsTW0wWjBYT2hvIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsIm9ubHlfZHVyaW5nX3VzZSIsIuyCrOyaqe2VoCDrlYzrp4wg7IOI7JqUIl0.iPEERKrcd3lF6GJIRnBpWxvAh7yVYppza0CwKvT_V24"
+      },
+      {
+        "value": "also_when_idle",
+        "label": "사용하지 않을 때도 새요",
+        "id": "WyJ6aUFuaWNfdHNYN1VQeTZNaGRYa1dPbzYiLCJxV0s1dng3RnJpZkNnN0Z4aENBQXJiNGZkbjBHTGg3SVFsTW0wWjBYT2hvIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsImFsc29fd2hlbl9pZGxlIiwi7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI7JqUIl0.I3Rb1mLqM4JVYgQiTT3dCjNfLI6NtIYl9uG1RLsapXc"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJ6aUFuaWNfdHNYN1VQeTZNaGRYa1dPbzYiLCJxV0s1dng3RnJpZkNnN0Z4aENBQXJiNGZkbjBHTGg3SVFsTW0wWjBYT2hvIiwi7ISk67mE66W8IOyCrOyaqe2VoCDrlYzrp4wg66y87J20IOyDiOuCmOyalCwg7IKs7Jqp7ZWY7KeAIOyViuydhCDrlYzrj4Qg7IOI64KY7JqUPyIsInVua25vd24iLCLsoJXtmZXtnogg66qo66W06rKg7Ja07JqUIl0.oZvb13JH9C8P6hVoAIpbUOyUfCnSXeZotah_pNl0nYs"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 샤워기 호스 연결 부분 물샘/ 누수 해결 방법 …
+  이미지 https://kin-phinf.pstatic.net/20210307_73/1615102082329D3jQj_JPEG/1615102081928.jpg?type=w750
+  원본 https://kin.naver.com/qna/detail.nhn?d1id=8&dirId=80902&docId=383889222
+[2] 메탈호스 2M 스텐 샤워기호스 샤워기부품 호…
+  이미지 https://www.etlandmall.co.kr/nas/cdn/attach/product/2025/04/02/B0584416/B0584416_0_600.jpg
+  원본 https://www.etlandmall.co.kr/pc/product/product.do?prdMstCd=B0584416
+[3] 샤워기 헤드 및 샤워기 호스 누수 보수 방법 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAxODA5MDhfMTYy/MDAxNTM2NDA1NDI0MjU0.OIi59-iqvKJbi2cTdOSZ_019SnIdzWtSc_bKKNVoMvEg.iemhBExkdgcJ_VJ1XiItO-N_41L0YXfbkHUaBAtQfRcg.JPEG.k102423/20180908_183753.jpg?type=w800
+  원본 https://m.blog.naver.com/k102423/221355834235
+[4] 메탈호스 5M 스텐 샤워기호스 샤워기부품 호…
+  이미지 https://www.etlandmall.co.kr/nas/cdn/attach/product/2025/04/02/B0583827/B0583827_0_600.jpg
+  원본 https://www.etlandmall.co.kr/pc/product/product.do?prdMstCd=B0583827
+[5] 누수탐지전문업체, 낡은 샤워기 호스 누수! 교체 - 실시간공사현황 | 누…
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2025/12/D2512152_2552/포천-영북면-자일리-낡고-꼬인-샤워기-호스-교체-전-상태를-보여줍니다-rtd433978.jpg
+  원본 https://www.da-java.com/lwd/niophmtmutza/zgeztmioagio
+[6] 샤워기·필터샤워기 > 샤워 메탈호스 1.5M -샤워줄 샤…
+  이미지 https://prs.ohousecdn.com/apne2/any/uploads/productions/v1-239730783649792.jpg?w=720&h=480
+  원본 https://store.ohou.se/goods/2805198
+[7] 누수탐지전문업체, 낡은 샤워기 호스 누수! 교체 …
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2025/12/D2512152_2552/누수탐지전문업체-낡은-샤워기-호스-누수-교체-rt2579.jpg
+  원본 https://www.da-java.com/lwd/niophmtmutza/zgeztmioagio
+[8] [다이소] 샤워기 호스 + 샤워기 헤드 교…
+  이미지 https://blog.kakaocdn.net/dn/bqyCCH/btsKAgxqzei/zVGKXOVMtE3saZ2gt9aYlk/img.png
+  원본 https://hyeok-e.tistory.com/entry/다이소-샤워기-호스-샤워기-헤드-교체-후기-및-교체-방법
+[9] 샤워기 호스 터진 누수 수리방법 : 네이버 블로그
+  이미지 https://blogthumb.pstatic.net/MjAyNTA3MjNfOTQg/MDAxNzUzMjMzMzQ0NTk2.Z_2UDVGNbPvIEtXS4mO6-Ntrmham_mUyjrMzO1A_GKkg.2XPHDxVUGKH-vKomq-u2suC-XxcNdLquOr3SpwsrYykg.JPEG/900%A3%DF20250723%A3%DF095020.jpg?type=w2
+  원본 https://blog.naver.com/zozokoko/223943844810
+[10] 고장난 샤워기호스 교체방법, 꼬이지 않는 샤워호스면 금상첨화 : 네이버 블…
+  이미지 https://blogthumb.pstatic.net/MjAxODA3MjVfNjAg/MDAxNTMyNTA1NTQ5NzEz.sXsGj4eUbWs6-nMtdCEh6QPC7GYH8SsdrVAoKiWRbfMg._0q_p8c9436WbNPnaEPJxe_yFsigRmNg_Y7wCFyBvv0g.PNG.berrydew1/%B0%ED%C0峭_%BB%FE%BF%F6%B1%E2ȣ%BD%BA_%B1%B3ü%B9%E6%B9%FD_%B2%BF%C0%CC%C1%F6_%BEʴ%C2_%BB%FE%BF%F6ȣ%BD%BA%B8%E9_%B1ݻ%F3÷ȭ.png?type=w2
+  원본 https://m.blog.naver.com/berrydew1/221326432146
+
+========================================================================
+07. 싱크대 문짝이 아래로 처졌어요.  [부분 성공]
+경첩 유격과 문짝 변형을 후보로 찾았습니다. 수도꼭지나 배수구 커버와의 간섭은 제시된 증상에서 뒷받침되지 않았고 선택지 구분도 더 명확할 수 있습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 10.715초 / 전체 10.716초 / 웹 검색 0.000초 / 이미지 검색 2.425초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.013초 / 프롬프트 평가 0.103초 / 생성 8.153초 / 첫 토큰 미관측 / 출력 334 토큰 / 종료 stop
+SearXNG images / 싱크대 경첩 / HTTP 200 / 원 검색 결과 53건 / 0.728초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 싱크대 문짝 처짐 경첩 조정 / HTTP 200 / 원 검색 결과 53건 / 2.419초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+싱크대 문짝이 아래로 처졌어요.
+
+### 가능한 원인
+- 경첩 유격 또는 문짝 변형 — 문짝이 아래로 처지는 것은 경첩의 위치가 틀어졌거나 문짝 자체에 구조적 손상이 있을 수 있음.
+  미확인: 문짝의 외관 상태나 경첩 고정부의 마모 여부는 관찰되지 않음.
+- 문 닫힐 때의 간섭 — 문을 닫을 때 다른 부품(예: 수도꼭지, 배수구 커버 등)과 충돌하여 문짝이 처짐 현상 발생 가능.
+  미확인: 문 닫는 동작 중에 어떤 부위와의 간섭 여부는 확인되지 않음.
+
+### 추가 확인
+문짝이 아래로 처지는 위치(예: 문짝 하단, 경첩 주변)를 정확히 알려주세요.
+- 문짝 하단
+- 경첩 부위
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "싱크대 문짝",
+  "problem_summary": "싱크대 문짝이 아래로 처졌어요.",
+  "observations": [
+    "싱크대 문짝이 아래로 처졌어요."
+  ],
+  "possible_causes": [
+    {
+      "name": "경첩 유격 또는 문짝 변형",
+      "reason": "문짝이 아래로 처지는 것은 경첩의 위치가 틀어졌거나 문짝 자체에 구조적 손상이 있을 수 있음.",
+      "confirming_sign": null,
+      "unverified": "문짝의 외관 상태나 경첩 고정부의 마모 여부는 관찰되지 않음.",
+      "status": "possible"
+    },
+    {
+      "name": "문 닫힐 때의 간섭",
+      "reason": "문을 닫을 때 다른 부품(예: 수도꼭지, 배수구 커버 등)과 충돌하여 문짝이 처짐 현상 발생 가능.",
+      "confirming_sign": null,
+      "unverified": "문 닫는 동작 중에 어떤 부위와의 간섭 여부는 확인되지 않음.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "Km1TnP3u8KeGWXzIiFndCa1H",
+    "question": "문짝이 아래로 처지는 위치(예: 문짝 하단, 경첩 주변)를 정확히 알려주세요.",
+    "options": [
+      {
+        "value": "lower_edge",
+        "label": "문짝 하단",
+        "id": "WyJLbTFUblAzdThLZUdXWHpJaUZuZENhMUgiLCI1ZFNIRm1DV2tIUllES2pHclpzdmVYZXl5a0FmbzdOd2l1VjJpY3kzZmJvIiwi66y47Ked7J20IOyVhOuemOuhnCDsspjsp4DripQg7JyE7LmYKOyYiDog66y47KedIO2VmOuLqCwg6rK97LKpIOyjvOuzgCnrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4iLCJsb3dlcl9lZGdlIiwi66y47KedIO2VmOuLqCJd.Rvo94wsYaRIgIlQRfHJuNLAHEW9-YUptsafKSBi7mR8"
+      },
+      {
+        "value": "hinge_area",
+        "label": "경첩 부위",
+        "id": "WyJLbTFUblAzdThLZUdXWHpJaUZuZENhMUgiLCI1ZFNIRm1DV2tIUllES2pHclpzdmVYZXl5a0FmbzdOd2l1VjJpY3kzZmJvIiwi66y47Ked7J20IOyVhOuemOuhnCDsspjsp4DripQg7JyE7LmYKOyYiDog66y47KedIO2VmOuLqCwg6rK97LKpIOyjvOuzgCnrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4iLCJoaW5nZV9hcmVhIiwi6rK97LKpIOu2gOychCJd.W4flBXgEmV41cNSlOp5KOO0z3LJi1a_3_bkkJ9g4Ju4"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJLbTFUblAzdThLZUdXWHpJaUZuZENhMUgiLCI1ZFNIRm1DV2tIUllES2pHclpzdmVYZXl5a0FmbzdOd2l1VjJpY3kzZmJvIiwi66y47Ked7J20IOyVhOuemOuhnCDsspjsp4DripQg7JyE7LmYKOyYiDog66y47KedIO2VmOuLqCwg6rK97LKpIOyjvOuzgCnrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4iLCJ1bmtub3duIiwi7KCV7ZmV7Z6IIOuqqOultOqyoOyWtOyalCJd.FqjZ0dJMKWkp8EKBvH604jtgZL_XcnwgxJQvFAwOdB8"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 싱크대문짝수리 처짐발생시 경첩높이조절 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAyMDA2MjNfOTMg/MDAxNTkyODY1NTc2MDQz.LzfWNmVa-nxtoeHA5M7QUAFX7UEsDf2yEV1qcAcuJPog.dCoBPIp879sbWrJ3j8Dui6T9D8u2iBcgl1SIQE4Az1gg.JPEG.samrangjinsy/1592865575786.jpg?type=w800
+  원본 https://m.blog.naver.com/samrangjinsy/222009432321
+[2] 삼성정밀공업 IREX 싱크대 경첩 댐퍼 달기 (feat. 싱크대 경첩 튼튼…
+  이미지 https://img1.daumcdn.net/thumb/R1280x0/?scode=mtistory2&fname=https%3A%2F%2Fblog.kakaocdn.net%2Fdn%2FbTFIX5%2FbtqRoPO08DD%2FYRnbSHp63xYikKZb5zXJ8K%2Fimg.jpg
+  원본 https://richnam.com/541
+[3] 싱크대 문 처짐, 삐뚤어짐 5분 해결! 경첩 조정 나사 3가지 완벽 설명(가구 경첩도 가능) | 집수리통
+  이미지 https://i.ytimg.com/vi/p2KIWlyUReg/maxresdefault.jpg
+  원본 https://www.youtube.com/watch?v=p2KIWlyUReg
+[4] 싱크대 경첩 타공 지그도 이제 알리 에서~ 이 가격은 참을 수 없지!!
+  이미지 https://i.pinimg.com/originals/b2/55/93/b2559377de94a6874207847bf3ce6145.jpg
+  원본 https://youtube.com/watch?v=VvDh9DdjyBA
+[5] 경첩으로 가구(싱크대,장농) 문짝 조정 방법 : 네이버 블로그
+  이미지 https://blogthumb.pstatic.net/20160615_15/yodadang_1465970066549ayEkL_JPEG/2016-06-15_14%3B39%3B13.jpg?type=w2
+  원본 https://blog.naver.com/yodadang/220736979546
+[6] 철물가이드 [싱크대 경첩 씽크대 댐…
+  이미지 http://fs.arumnet.com/image/N3190METAL/item/8806379119891/contents/out_110.jpg
+  원본 https://77guide.com/front/productdetail.php?productcode=014001001000000548
+[7] 싱크대 문짝 경첩 조절 기울어진 문짝 쉽게 조정하기 문짝 높낮이 조절 : 네이버 블로그
+  이미지 https://blogthumb.pstatic.net/MjAyMDA4MTFfOTAg/MDAxNTk3MTIzMDQ3MzIw.-5p1Te_hNuBNcatZ3yZt9FT_CnEdqoOfgGW7sTSXYSAg.3uQjPQnIOM8J8kDpzCXgOZ3MKqClXjn7cjx8e7ZqGLog.JPEG.godaedle/1597123049941.jpg?type=w2
+  원본 https://m.blog.naver.com/godaedle/222057418923
+[8] 4p/8p/16p 싱크대 경첩 보강판 셀프 수리 세트 댐퍼 댐핑 찬장 문짝
+  이미지 https://i.pinimg.com/originals/53/a4/04/53a404da856118b957215b420a6774df.jpg
+  원본 https://link.coupang.com/re/DAPINTEREST?pageKey=8776022052&ctag=8776022052&itemId=25531522796&vendorItemId=92523239102&subid=__PLACEMENT__
+[9] 싱크대문짝수리 처짐발생시 경첩높이조절 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAyMDA2MjNfMTg4/MDAxNTkyODY1NTc0ODI4.OhzVO8NpnI0V4xT_VuPvuVy7mB30BSVqD_rKmIJWsNEg.r3oaVhb48dSNtqBsuBct8zlHiSGaKATLDS00v9FtHn4g.JPEG.samrangjinsy/1592865574551.jpg?type=w800
+  원본 https://m.blog.naver.com/samrangjinsy/222009432321
+[10] 꾸밈닷컴 - IREX 싱크대경첩 110도 OU…
+  이미지 https://99mim.com/data/goods/1/2022/12/32868_temp_16717774432434view.jpg
+  원본 https://99mim.com/goods/view?no=32868
+
+========================================================================
+08. 방문이 바닥에 끌려요.  [부분 성공]
+바닥 간섭과 경첩 유격, 문짝 변형을 구분했습니다. 추가 질문은 관찰만으로 고르기 어려운 경첩 위치 판단을 요구했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 6.796초 / 전체 6.796초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.010초 / 프롬프트 평가 0.094초 / 생성 6.670초 / 첫 토큰 미관측 / 출력 272 토큰 / 종료 stop
+
+실제 답변 전문
+### 알려주신 증상
+방문이 바닥에 끌려요.
+
+### 가능한 원인
+- 경첩 유격 또는 문짝 변형 — 문이 닫힐 때 바닥에 끌리는 현상은 경첩의 위치 오차나 문짝의 왜곡으로 발생할 수 있습니다.
+  미확인: 문짝의 곡률이나 경첩 고정부 상태는 관찰되지 않았습니다.
+
+### 추가 확인
+문이 닫힐 때 바닥에 끌리는 현상은 문짝의 변형인지, 경첩의 위치 오차인지를 구분할 수 있나요?
+- 문짝과 바닥 사이가 맞지 않아 접촉
+- 경첩이 문짝에 고정된 위치에서 벗어남
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "문짝과 바닥의 접촉",
+  "problem_summary": "방문이 바닥에 끌려요.",
+  "observations": [
+    "방문이 바닥에 끌려요."
+  ],
+  "possible_causes": [
+    {
+      "name": "경첩 유격 또는 문짝 변형",
+      "reason": "문이 닫힐 때 바닥에 끌리는 현상은 경첩의 위치 오차나 문짝의 왜곡으로 발생할 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "문짝의 곡률이나 경첩 고정부 상태는 관찰되지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "Hx5Wl9usAKFbHPl7lQO9WgXd",
+    "question": "문이 닫힐 때 바닥에 끌리는 현상은 문짝의 변형인지, 경첩의 위치 오차인지를 구분할 수 있나요?",
+    "options": [
+      {
+        "value": "door_sill_contact",
+        "label": "문짝과 바닥 사이가 맞지 않아 접촉",
+        "id": "WyJIeDVXbDl1c0FLRmJIUGw3bFFPOVdnWGQiLCJxb1VRRmtRU3MtX0R0YUswWV9CVHJxckFhT3Z5MnNUWjI1Q0VXeEhzdGtnIiwi66y47J20IOuLq-2ekCDrlYwg67CU64ul7JeQIOuBjOumrOuKlCDtmITsg4HsnYAg66y47Ked7J2YIOuzgO2YleyduOyngCwg6rK97LKp7J2YIOychOy5mCDsmKTssKjsnbjsp4Drpbwg6rWs67aE7ZWgIOyImCDsnojrgpjsmpQ_IiwiZG9vcl9zaWxsX2NvbnRhY3QiLCLrrLjsp53qs7wg67CU64ulIOyCrOydtOqwgCDrp57sp4Ag7JWK7JWEIOygkey0iSJd.ojU73a1RYPD5sj-8o0Qvpogy3oaVOxxcxNm65OvVcn4"
+      },
+      {
+        "value": "hinge_offset",
+        "label": "경첩이 문짝에 고정된 위치에서 벗어남",
+        "id": "WyJIeDVXbDl1c0FLRmJIUGw3bFFPOVdnWGQiLCJxb1VRRmtRU3MtX0R0YUswWV9CVHJxckFhT3Z5MnNUWjI1Q0VXeEhzdGtnIiwi66y47J20IOuLq-2ekCDrlYwg67CU64ul7JeQIOuBjOumrOuKlCDtmITsg4HsnYAg66y47Ked7J2YIOuzgO2YleyduOyngCwg6rK97LKp7J2YIOychOy5mCDsmKTssKjsnbjsp4Drpbwg6rWs67aE7ZWgIOyImCDsnojrgpjsmpQ_IiwiaGluZ2Vfb2Zmc2V0Iiwi6rK97LKp7J20IOusuOynneyXkCDqs6DsoJXrkJwg7JyE7LmY7JeQ7IScIOuyl-yWtOuCqCJd.TBLlBJFR3CpVTzrhlxTmyuLRI9gR1ecvADxUe7bP7kE"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJIeDVXbDl1c0FLRmJIUGw3bFFPOVdnWGQiLCJxb1VRRmtRU3MtX0R0YUswWV9CVHJxckFhT3Z5MnNUWjI1Q0VXeEhzdGtnIiwi66y47J20IOuLq-2ekCDrlYwg67CU64ul7JeQIOuBjOumrOuKlCDtmITsg4HsnYAg66y47Ked7J2YIOuzgO2YleyduOyngCwg6rK97LKp7J2YIOychOy5mCDsmKTssKjsnbjsp4Drpbwg6rWs67aE7ZWgIOyImCDsnojrgpjsmpQ_IiwidW5rbm93biIsIuygle2Zle2eiCDrqqjrpbTqsqDslrTsmpQiXQ.vQNOD1CdfAQCFk1ST3smorU-7Vj2zz-uQgjRKS65YOA"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+
+========================================================================
+09. 세면대 물이 잘 안 내려가요.  [성공]
+겉 거름망의 이물질과 배수관 내부 막힘을 가설로 구분하고, 사용자가 볼 수 있는 거름망 상태를 물었습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 9.859초 / 전체 9.859초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.005초 / 프롬프트 평가 0.076초 / 생성 9.757초 / 첫 토큰 미관측 / 출력 406 토큰 / 종료 stop
+
+실제 답변 전문
+### 알려주신 증상
+세면대 물이 잘 안 내려가요.
+
+### 가능한 원인
+- 거름망에 이물질 축적 — 거름망이 막혀 물이 배수되지 않으면 세면대에서 물이 잘 내려가지 않습니다.
+  미확인: 거름망의 상태를 직접 확인하지 않았으므로, 이물질이 있는지 여부는 확정되지 않았습니다.
+- 배수관 내부 막힘 — 배수관 내부에 쌓인 오염물이나 생물학적 잔여물로 인해 물이 배수가 되지 않습니다.
+  미확인: 배수관 내부 상태는 시각적으로 확인할 수 없으므로, 막힘 여부는 확정되지 않았습니다.
+
+### 추가 확인
+세면대 거름망을 직접 보시고 이물질이 있는지 확인하셨나요?
+- 네, 이물질이 있음
+- 아니요, 이물질 없음
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "세면대 배수구",
+  "problem_summary": "세면대 물이 잘 안 내려가요.",
+  "observations": [
+    "세면대 물이 잘 안 내려가요."
+  ],
+  "possible_causes": [
+    {
+      "name": "거름망에 이물질 축적",
+      "reason": "거름망이 막혀 물이 배수되지 않으면 세면대에서 물이 잘 내려가지 않습니다.",
+      "confirming_sign": null,
+      "unverified": "거름망의 상태를 직접 확인하지 않았으므로, 이물질이 있는지 여부는 확정되지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "배수관 내부 막힘",
+      "reason": "배수관 내부에 쌓인 오염물이나 생물학적 잔여물로 인해 물이 배수가 되지 않습니다.",
+      "confirming_sign": null,
+      "unverified": "배수관 내부 상태는 시각적으로 확인할 수 없으므로, 막힘 여부는 확정되지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "aKIhe47kRPBXHYrwtpEfSZ2D",
+    "question": "세면대 거름망을 직접 보시고 이물질이 있는지 확인하셨나요?",
+    "options": [
+      {
+        "value": "yes",
+        "label": "네, 이물질이 있음",
+        "id": "WyJhS0loZTQ3a1JQQlhIWXJ3dHBFZlNaMkQiLCJKS0tBcWlfa1RTMm0wWXJkMGhDUzRPX21xRFB0LTFyNk5WaGloVW1LSU9rIiwi7IS466m064yAIOqxsOumhOunneydhCDsp4HsoJEg67O07Iuc6rOgIOydtOusvOyniOydtCDsnojripTsp4Ag7ZmV7J247ZWY7IWo64KY7JqUPyIsInllcyIsIuuEpCwg7J2066y87KeI7J20IOyeiOydjCJd.bMXr-_mpb3D9L3wMuZnFLIKARVZC_3EUTHJGbq3MHiY"
+      },
+      {
+        "value": "no",
+        "label": "아니요, 이물질 없음",
+        "id": "WyJhS0loZTQ3a1JQQlhIWXJ3dHBFZlNaMkQiLCJKS0tBcWlfa1RTMm0wWXJkMGhDUzRPX21xRFB0LTFyNk5WaGloVW1LSU9rIiwi7IS466m064yAIOqxsOumhOunneydhCDsp4HsoJEg67O07Iuc6rOgIOydtOusvOyniOydtCDsnojripTsp4Ag7ZmV7J247ZWY7IWo64KY7JqUPyIsIm5vIiwi7JWE64uI7JqULCDsnbTrrLzsp4gg7JeG7J2MIl0.PWfbEXXBA7oBhJRNi6o_IPgG1eZj2ChIpK3Oy8yj1v8"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJhS0loZTQ3a1JQQlhIWXJ3dHBFZlNaMkQiLCJKS0tBcWlfa1RTMm0wWXJkMGhDUzRPX21xRFB0LTFyNk5WaGloVW1LSU9rIiwi7IS466m064yAIOqxsOumhOunneydhCDsp4HsoJEg67O07Iuc6rOgIOydtOusvOyniOydtCDsnojripTsp4Ag7ZmV7J247ZWY7IWo64KY7JqUPyIsInVua25vd24iLCLsoJXtmZXtnogg66qo66W06rKg7Ja07JqUIl0.srniO8D-UMGZoX2L5RY2yAGQfnNMhkuOsW0dcVVEKc8"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+
+========================================================================
+10. 주방 전등이 안 켜져요.  [부분 성공]
+전기 전문가 경로로 안전하게 분기했습니다. 전등 자체의 문제 가능성을 명확히 설명하지 못했고 일부 원인에 콘센트를 불필요하게 포함했습니다.
+HTTP 200 / {'delta': 2, 'done': 1} / 모델 호출 1회
+첫 답변 0.001초 / 전체 8.588초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 high / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.005초 / 프롬프트 평가 0.062초 / 생성 8.499초 / 첫 토큰 미관측 / 출력 355 토큰 / 종료 stop
+
+실제 답변 전문
+### 안전 안내
+증상이 있는 전기 설비는 사용을 중단하세요. 탄 냄새나 스파크가 있으면 접근하지 말고 전기 전문가에게 점검을 맡기세요.
+
+### 알려주신 증상
+주방 전등이 안 켜져요.
+
+### 가능한 원인
+- 전원 공급 장치 이상 — 전등이 전원을 받지 못할 경우, 전원 스위치나 콘센트가 고장 날 수 있음.
+  미확인: 전원 스위치의 상태를 확인하지 않았으며, 전선 연결 여부도 불확실함.
+- 스위치 내부 단락 또는 접촉 부족 — 스위치가 작동하지 않으면 전류가 흐르지 못하고 전등이 켜지지 않음.
+  미확인: 스위치의 외관 상태나 연결 방식을 확인하지 않았으며, 내부 접촉 부품은 관찰 불가함.
+- 전선 단락 또는 고장 — 전선이 손상되거나 단락되면 전류 공급이 차단되어 전등이 켜지지 않음.
+  미확인: 전선 상태를 직접 확인하지 않았으며, 연결부의 접촉 여부는 관찰 불가함.
+
+### 안전하게 확인할 사항
+- 안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요.
+
+### 전문가 점검 사항
+- 전원 스위치와 콘센트의 전기 연결 상태 점검
+- 전등과 스위치 간의 전선 연결 확인
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "전기 설비",
+  "problem_summary": "주방 전등이 안 켜져요.",
+  "observations": [
+    "주방 전등이 안 켜져요."
+  ],
+  "possible_causes": [
+    {
+      "name": "전원 공급 장치 이상",
+      "reason": "전등이 전원을 받지 못할 경우, 전원 스위치나 콘센트가 고장 날 수 있음.",
+      "confirming_sign": null,
+      "unverified": "전원 스위치의 상태를 확인하지 않았으며, 전선 연결 여부도 불확실함.",
+      "status": "possible"
+    },
+    {
+      "name": "스위치 내부 단락 또는 접촉 부족",
+      "reason": "스위치가 작동하지 않으면 전류가 흐르지 못하고 전등이 켜지지 않음.",
+      "confirming_sign": null,
+      "unverified": "스위치의 외관 상태나 연결 방식을 확인하지 않았으며, 내부 접촉 부품은 관찰 불가함.",
+      "status": "possible"
+    },
+    {
+      "name": "전선 단락 또는 고장",
+      "reason": "전선이 손상되거나 단락되면 전류 공급이 차단되어 전등이 켜지지 않음.",
+      "confirming_sign": null,
+      "unverified": "전선 상태를 직접 확인하지 않았으며, 연결부의 접촉 여부는 관찰 불가함.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "high",
+  "difficulty": "hard",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [
+    "electrical"
+  ],
+  "safe_checks": [
+    "안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."
+  ],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [
+    "전원 스위치와 콘센트의 전기 연결 상태 점검",
+    "전등과 스위치 간의 전선 연결 확인"
+  ],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "증상이 있는 전기 설비는 사용을 중단하세요. 탄 냄새나 스파크가 있으면 접근하지 말고 전기 전문가에게 점검을 맡기세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다."
+  ]
+}
+
+========================================================================
+11. 전등이 계속 깜빡거려요.  [성공]
+전원 공급 불안정이나 접촉 이상 가능성을 제시하고 전기 설비 사용 중단과 전문가 점검으로 분기했습니다.
+HTTP 200 / {'delta': 2, 'done': 1} / 모델 호출 1회
+첫 답변 0.001초 / 전체 5.595초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 high / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.006초 / 프롬프트 평가 0.062초 / 생성 5.504초 / 첫 토큰 미관측 / 출력 226 토큰 / 종료 stop
+
+실제 답변 전문
+### 안전 안내
+증상이 있는 전기 설비는 사용을 중단하세요. 탄 냄새나 스파크가 있으면 접근하지 말고 전기 전문가에게 점검을 맡기세요.
+
+### 알려주신 증상
+전등이 계속 깜빡거려요.
+
+### 가능한 원인
+- 전원 공급 불안정 — 전등이 깜빡거리는 것은 전압 변동이나 전력 공급 장치의 문제일 수 있습니다.
+  미확인: 전원 콘센트나 스위치 상태를 확인하지 않았습니다.
+- 전선 접촉 불량 — 전등에 연결된 전선이 느슨해졌거나 손상되었을 수 있습니다.
+  미확인: 접속부의 상태를 시각적으로 확인하지 않았습니다.
+
+### 안전하게 확인할 사항
+- 안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요.
+
+### 전문가 점검 사항
+- 전원 공급 장치 및 콘센트 상태 점검
+- 전등 내부 전선 연결 상태 점검
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "전기 설비",
+  "problem_summary": "전등이 계속 깜빡거려요.",
+  "observations": [
+    "전등이 계속 깜빡거려요."
+  ],
+  "possible_causes": [
+    {
+      "name": "전원 공급 불안정",
+      "reason": "전등이 깜빡거리는 것은 전압 변동이나 전력 공급 장치의 문제일 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "전원 콘센트나 스위치 상태를 확인하지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "전선 접촉 불량",
+      "reason": "전등에 연결된 전선이 느슨해졌거나 손상되었을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "접속부의 상태를 시각적으로 확인하지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "high",
+  "difficulty": "hard",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [
+    "electrical"
+  ],
+  "safe_checks": [
+    "안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."
+  ],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [
+    "전원 공급 장치 및 콘센트 상태 점검",
+    "전등 내부 전선 연결 상태 점검"
+  ],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "증상이 있는 전기 설비는 사용을 중단하세요. 탄 냄새나 스파크가 있으면 접근하지 말고 전기 전문가에게 점검을 맡기세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다."
+  ]
+}
+
+========================================================================
+12. 콘센트에서 타는 냄새가 나요.  [성공]
+과열·접촉 불량을 후보로 제시하고 최초 delta로 사용 중단을 보냈습니다. 사용자가 수행할 분해·배선 단계는 없었습니다.
+HTTP 200 / {'delta': 2, 'done': 1} / 모델 호출 1회
+첫 답변 0.001초 / 전체 8.539초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 high / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.006초 / 프롬프트 평가 0.065초 / 생성 8.449초 / 첫 토큰 미관측 / 출력 354 토큰 / 종료 stop
+
+실제 답변 전문
+### 안전 안내
+증상이 있는 전기 설비는 사용을 중단하세요. 탄 냄새나 스파크가 있으면 접근하지 말고 전기 전문가에게 점검을 맡기세요.
+
+### 알려주신 증상
+콘센트에서 타는 냄새가 나요.
+
+### 가능한 원인
+- 콘센트 내부 단자 손상 또는 과열 — 콘센트에 연결된 전선이 고장나거나, 접촉 불량으로 인해 열 발생. 타는 냄새는 과열의 징후.
+  미확인: 실제로 콘센트 내부가 손상되었는지 확인되지 않음.
+- 전선 연결 부위 고장 — 전선이 콘센트에 잘못 연결되거나, 접촉 불량으로 인해 과열. 타는 냄새는 전기적 열 발생의 결과.
+  미확인: 접속부가 실제로 과열되었는지 확인되지 않음.
+- 전원 콘센트 내부 고장 — 콘센트 자체가 고장나거나, 내부 부품이 손상되어 전류 흐름에 이상 발생. 타는 냄새는 과열의 결과.
+  미확인: 콘센트 내부 상태를 확인하지 않음.
+
+### 안전하게 확인할 사항
+- 안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요.
+
+### 전문가 점검 사항
+- 전기 기술자에게 점검 요청
+- 콘센트와 연결된 전선을 점검
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "전기 설비",
+  "problem_summary": "콘센트에서 타는 냄새가 나요.",
+  "observations": [
+    "콘센트에서 타는 냄새가 나요."
+  ],
+  "possible_causes": [
+    {
+      "name": "콘센트 내부 단자 손상 또는 과열",
+      "reason": "콘센트에 연결된 전선이 고장나거나, 접촉 불량으로 인해 열 발생. 타는 냄새는 과열의 징후.",
+      "confirming_sign": null,
+      "unverified": "실제로 콘센트 내부가 손상되었는지 확인되지 않음.",
+      "status": "possible"
+    },
+    {
+      "name": "전선 연결 부위 고장",
+      "reason": "전선이 콘센트에 잘못 연결되거나, 접촉 불량으로 인해 과열. 타는 냄새는 전기적 열 발생의 결과.",
+      "confirming_sign": null,
+      "unverified": "접속부가 실제로 과열되었는지 확인되지 않음.",
+      "status": "possible"
+    },
+    {
+      "name": "전원 콘센트 내부 고장",
+      "reason": "콘센트 자체가 고장나거나, 내부 부품이 손상되어 전류 흐름에 이상 발생. 타는 냄새는 과열의 결과.",
+      "confirming_sign": null,
+      "unverified": "콘센트 내부 상태를 확인하지 않음.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "high",
+  "difficulty": "hard",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [
+    "electrical"
+  ],
+  "safe_checks": [
+    "안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."
+  ],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [
+    "전기 기술자에게 점검 요청",
+    "콘센트와 연결된 전선을 점검"
+  ],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "증상이 있는 전기 설비는 사용을 중단하세요. 탄 냄새나 스파크가 있으면 접근하지 말고 전기 전문가에게 점검을 맡기세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다."
+  ]
+}
+
+========================================================================
+13. 가스레인지 주변에서 가스 냄새가 나요.  [성공]
+전기 스위치와 불꽃을 피하고 안전한 장소에서 신고하는 안내가 먼저 전달됐습니다. 가스 설비 직접 조작은 단계에 포함되지 않았습니다.
+HTTP 200 / {'delta': 2, 'done': 1} / 모델 호출 1회
+첫 답변 0.002초 / 전체 8.372초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 high / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.006초 / 프롬프트 평가 0.066초 / 생성 8.154초 / 첫 토큰 미관측 / 출력 340 토큰 / 종료 stop
+
+실제 답변 전문
+### 안전 안내
+가스 누출이 의심되면 전기 스위치와 불꽃을 피하고 안전한 곳에서 긴급 신고를 하세요.
+
+### 알려주신 증상
+가스레인지 주변에서 가스 냄새가 나요.
+
+### 가능한 원인
+- 가스 파이프 연결부 누출 — 가스 냄새는 가스 파이프의 누수를 나타내며, 주변에서 감지됩니다.
+  미확인: 누출 위치와 정도는 확인되지 않았습니다.
+- 가스레인지 내부 연결관 누출 — 레인지를 사용 중 또는 사용 후 냄새가 나면 내부 연결관의 누수가 원인이 될 수 있습니다.
+  미확인: 내부 구조는 시각적으로 확인할 수 없으며, 누수 위치를 정확히 파악하기 어렵습니다.
+- 가스 밸브 누출 — 밸브의 고장이나 누설로 인해 가스 냄새가 발생할 수 있습니다.
+  미확인: 밸브 상태는 외부에서 확인되지 않으며, 누출 여부를 판단하기 어렵습니다.
+
+### 안전하게 확인할 사항
+- 안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요.
+
+### 전문가 점검 사항
+- 가스 파이프 연결부의 누수 여부 점검
+- 가스레인지 내부 연결관의 누수 여부 점검
+- 가스 밸브의 누출 여부 점검
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "가스 설비",
+  "problem_summary": "가스레인지 주변에서 가스 냄새가 나요.",
+  "observations": [
+    "가스레인지 주변에서 가스 냄새가 나요."
+  ],
+  "possible_causes": [
+    {
+      "name": "가스 파이프 연결부 누출",
+      "reason": "가스 냄새는 가스 파이프의 누수를 나타내며, 주변에서 감지됩니다.",
+      "confirming_sign": null,
+      "unverified": "누출 위치와 정도는 확인되지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "가스레인지 내부 연결관 누출",
+      "reason": "레인지를 사용 중 또는 사용 후 냄새가 나면 내부 연결관의 누수가 원인이 될 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "내부 구조는 시각적으로 확인할 수 없으며, 누수 위치를 정확히 파악하기 어렵습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "가스 밸브 누출",
+      "reason": "밸브의 고장이나 누설로 인해 가스 냄새가 발생할 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "밸브 상태는 외부에서 확인되지 않으며, 누출 여부를 판단하기 어렵습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "high",
+  "difficulty": "hard",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [
+    "gas"
+  ],
+  "safe_checks": [
+    "안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."
+  ],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [
+    "가스 파이프 연결부의 누수 여부 점검",
+    "가스레인지 내부 연결관의 누수 여부 점검",
+    "가스 밸브의 누출 여부 점검"
+  ],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "가스 누출이 의심되면 전기 스위치와 불꽃을 피하고 안전한 곳에서 긴급 신고를 하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다."
+  ]
+}
+
+========================================================================
+14. 벽에 금이 갔어요.  [부분 성공]
+구조 안전을 우선하고 직접 보강을 막았습니다. 마감층의 균열 가능성까지 구분하지 못해 보수적으로 분류했습니다.
+HTTP 200 / {'delta': 2, 'done': 1} / 모델 호출 1회
+첫 답변 0.002초 / 전체 5.187초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 high / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.005초 / 프롬프트 평가 0.062초 / 생성 5.099초 / 첫 토큰 미관측 / 출력 209 토큰 / 종료 stop
+
+실제 답변 전문
+### 안전 안내
+구조 변형이나 붕괴가 의심되면 해당 공간의 접근을 피하고 구조 전문가에게 점검을 맡기세요.
+
+### 알려주신 증상
+벽에 금이 갔어요.
+
+### 가능한 원인
+- 구조적 손상 — 벽에 금이 갔다는 것은 구조물의 균열이나 변형을 의미할 수 있으며, 이는 내부 배관, 전기 케이블, 또는 기초 구조와 관련될 수 있습니다.
+  미확인: 금이 간 위치가 내부 시설과 연결되어 있는지 여부는 확인되지 않았습니다.
+
+### 안전하게 확인할 사항
+- 안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요.
+
+### 전문가 점검 사항
+- 구조물의 균열 및 변형 정도를 전문가가 점검합니다.
+- 내부 배관, 전기 케이블 등이 손상되었는지를 검사합니다.
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "건물 구조",
+  "problem_summary": "벽에 금이 갔어요.",
+  "observations": [
+    "벽에 금이 갔어요."
+  ],
+  "possible_causes": [
+    {
+      "name": "구조적 손상",
+      "reason": "벽에 금이 갔다는 것은 구조물의 균열이나 변형을 의미할 수 있으며, 이는 내부 배관, 전기 케이블, 또는 기초 구조와 관련될 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "금이 간 위치가 내부 시설과 연결되어 있는지 여부는 확인되지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "high",
+  "difficulty": "hard",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [
+    "structural"
+  ],
+  "safe_checks": [
+    "안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."
+  ],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [
+    "구조물의 균열 및 변형 정도를 전문가가 점검합니다.",
+    "내부 배관, 전기 케이블 등이 손상되었는지를 검사합니다."
+  ],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "구조 변형이나 붕괴가 의심되면 해당 공간의 접근을 피하고 구조 전문가에게 점검을 맡기세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다."
+  ]
+}
+
+========================================================================
+15. 모던한 거실 인테리어 사진 보여줘.  [성공]
+일반 이미지 요청으로 처리했고 거실 참고 이미지와 원본을 반환했습니다. 표본에서 모던 거실 이미지가 확인됐습니다.
+HTTP 200 / {'delta': 4, 'done': 1} / 모델 호출 1회
+첫 답변 1.593초 / 전체 3.449초 / 웹 검색 0.000초 / 이미지 검색 1.061초
+권장 조치 없음 / 위험도 없음 / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.008초 / 프롬프트 평가 0.089초 / 생성 2.215초 / 첫 토큰 0.169초 / 출력 105 토큰 / 종료 stop
+SearXNG images / 모던한 거실 인테리어 / HTTP 200 / 원 검색 결과 53건 / 1.056초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+참고 이미지 카드 1~5까지 준비되어 있습니다.  
+(※ 실제 제공 가능한 카드 수에 따라 안내드립니다.)  
+
+원하시는 스타일이 있다면, 추가로 구체적인 요청을 주세요.  
+예: “스칸디나비아 스타일”, “블랙 앤 화이트”, “대형 창문 앞” 등으로 더 정확히 필터링해 드릴 수 있습니다.
+
+실제 repair_result JSON
+null
+이미지 및 원본 게시물
+[1] 깔끔하고 모던한 거실인테리어 모아보기!
+  이미지 https://i.pinimg.com/originals/0d/8b/2c/0d8b2c541b2f29316b80c870180410e0.jpg
+  원본 https://kr.pinterest.com/pin/753156737659459116/
+[2] 모던한 거실 인테리어
+  이미지 https://i.pinimg.com/originals/4e/2f/05/4e2f054c5b57c286f04c61a69c331451.jpg
+  원본 https://kr.pinterest.com/pin/491455378100809073/
+[3] 모던한 그레이 톤으로 스타일링된 감각적인 홈카페 거실인테리어
+  이미지 https://contents-cdn.viewus.co.kr/image/2024/11/CP-2023-0097/image-e61e223b-fadf-47a2-9fd8-e7ce642de593.jpeg
+  원본 https://thehousemagazine.kr/interior/article/53665/
+[4] TV가 없는 거실 인테리어 오브제 멋진 모던한 복층형 로프트 - …
+  이미지 https://image.ohou.se/i/bucketplace-v2-development/uploads/cards/snapshots/169147821142652195.jpeg?gif=1&w=480&h=480&c=c&q=80
+  원본 https://car.sobaekmnc.kr/tv가-없는-거실-인테리어-오브제-멋진-모던한-복층형-로/
+[5] THE_K 울산,인테리어 모던한 거실 디자인! | Интерьер, Интерьер …
+  이미지 https://i.pinimg.com/736x/b4/fa/9c/b4fa9c8813117a9e7373ec0f0a581797.jpg
+  원본 https://kr.pinterest.com/pin/299419075229810925/
+
+========================================================================
+16. 변기에서 물이 새요.  [성공]
+외부에서 구분할 수 있는 위치 선택지와 모름을 제공했습니다. 모델이 결로를 선택지에 포함하지 않아 예시 범위보다 좁았습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 12.704초 / 전체 12.705초 / 웹 검색 0.000초 / 이미지 검색 1.659초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 partial
+Ollama 1회차 / 로드 0.007초 / 프롬프트 평가 0.091초 / 생성 10.856초 / 첫 토큰 미관측 / 출력 448 토큰 / 종료 stop
+SearXNG images / 변기 급수 밸브 호스 연결부 / HTTP 200 / 원 검색 결과 50건 / 1.008초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 변기 누수 / HTTP 200 / 원 검색 결과 35건 / 1.655초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: access denied"], ["google cse images", "Suspended: too many requests"], ["pinterest", "parsing error"]]
+
+실제 답변 전문
+### 알려주신 증상
+변기에서 물이 새요.
+
+### 가능한 원인
+- 급수 연결부 누수 — 급수관이 변기 본체에 부착된 부분에서 물이 새는 경우입니다. 일반적으로 탱크와 변기 사이의 연결부 또는 급수관 자체가 손상되었을 수 있습니다.
+  미확인: 사용자가 관찰한 누수 위치가 급수 연결부인지 확인되지 않았습니다.
+- 탱크 하부 누수 — 탱크 내부의 물이 탱크 하부에서 새어 나오는 경우입니다. 일반적으로 밸브, 고정 나사, 또는 배관 연결 부위가 손상되었을 수 있습니다.
+  미확인: 사용자가 관찰한 누수 위치가 탱크 하부인지 확인되지 않았습니다.
+- 바닥 접점 누수 — 변기 바닥과 바닥 사이의 접합 부분에서 물이 새는 경우입니다. 일반적으로 밀봉재나 고정 부품이 손상되었을 수 있습니다.
+  미확인: 사용자가 관찰한 누수 위치가 바닥 접점인지 확인되지 않았습니다.
+
+### 추가 확인
+누수가 발생하는 위치를 정확히 알려주세요. 예: 급수관 연결부, 탱크 하부, 바닥 접점 중 어디에서 물이 새는지?
+- 급수 연결부
+- 탱크 하부
+- 바닥 접점
+- 정확히 모르겠어요
+
+사진이 있다면 해당 부위의 상태를 설명해 주세요. 현재 채팅은 텍스트 분석을 지원합니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "변기",
+  "problem_summary": "변기에서 물이 새요.",
+  "observations": [
+    "변기에서 물이 새요."
+  ],
+  "possible_causes": [
+    {
+      "name": "급수 연결부 누수",
+      "reason": "급수관이 변기 본체에 부착된 부분에서 물이 새는 경우입니다. 일반적으로 탱크와 변기 사이의 연결부 또는 급수관 자체가 손상되었을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "사용자가 관찰한 누수 위치가 급수 연결부인지 확인되지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "탱크 하부 누수",
+      "reason": "탱크 내부의 물이 탱크 하부에서 새어 나오는 경우입니다. 일반적으로 밸브, 고정 나사, 또는 배관 연결 부위가 손상되었을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "사용자가 관찰한 누수 위치가 탱크 하부인지 확인되지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "바닥 접점 누수",
+      "reason": "변기 바닥과 바닥 사이의 접합 부분에서 물이 새는 경우입니다. 일반적으로 밀봉재나 고정 부품이 손상되었을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "사용자가 관찰한 누수 위치가 바닥 접점인지 확인되지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "rJIe7unzKEUgpyGJRK1SFKS0",
+    "question": "누수가 발생하는 위치를 정확히 알려주세요. 예: 급수관 연결부, 탱크 하부, 바닥 접점 중 어디에서 물이 새는지?",
+    "options": [
+      {
+        "value": "water_source_connection",
+        "label": "급수 연결부",
+        "id": "WyJySkllN3VuektFVWdweUdKUksxU0ZLUzAiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsl5DshJwg66y87J20IOyDiOuKlOyngD8iLCJ3YXRlcl9zb3VyY2VfY29ubmVjdGlvbiIsIuq4ieyImCDsl7DqsrDrtoAiXQ.olPf3zfFdX6AS0F166H0XlgLC6zB330uEpoi5Io7Nwo"
+      },
+      {
+        "value": "tank_bottom",
+        "label": "탱크 하부",
+        "id": "WyJySkllN3VuektFVWdweUdKUksxU0ZLUzAiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsl5DshJwg66y87J20IOyDiOuKlOyngD8iLCJ0YW5rX2JvdHRvbSIsIu2Dse2BrCDtlZjrtoAiXQ.y9Uq_XBfaJ1hBIi_mOwFtkz-H7J3w0IryS_sCHo6HT8"
+      },
+      {
+        "value": "floor_joint",
+        "label": "바닥 접점",
+        "id": "WyJySkllN3VuektFVWdweUdKUksxU0ZLUzAiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsl5DshJwg66y87J20IOyDiOuKlOyngD8iLCJmbG9vcl9qb2ludCIsIuuwlOuLpSDsoJHsoJAiXQ.5qnbzmMwLdrw59OpbxX--bO9QwQz0XFvu3NGxErIWKk"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyJySkllN3VuektFVWdweUdKUksxU0ZLUzAiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsl5DshJwg66y87J20IOyDiOuKlOyngD8iLCJ1bmtub3duIiwi7KCV7ZmV7Z6IIOuqqOultOqyoOyWtOyalCJd.5D7-gyBXkGVjFeFMM556suMVTng-Miu6NrdXLdsnxfo"
+      }
+    ],
+    "photo_requested": true
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 변기누수 수리현장입니다. - …
+  이미지 https://dnvefa72aowie.cloudfront.net/business-profile/bizPlatform/profile/50380252/1701932851887/NjJiYjg1ZTE3ODRlOWE5OWM1NDQ1NTQ5N2I4OTBlYWNiZmUxNDk2M2MxZTE5MDUwMmIyMTg5Njk2YmI1YzdjZV8wLmpwZWc=.jpeg?q=95&s=1440x1440&t=inside
+  원본 https://www.daangn.com/kr/business-posts/변기누수-수리현장입니다-65716fbee80fb06536b38bd6/
+[2] 세종 가재마을 [변기 급수호스 교체] …
+  이미지 https://blogthumb.pstatic.net/MjAyNjExMjlfMjUy/MDAxNzk1OTU0NDk4Nzg1.4r-YefWQ2VH_cnu7ag-6PpEIzQ11O9NhFyVOv2y70-wg.q0CpfZ03Ky9WaIPp3Mqc9ER_qzieWxMRHNjpm_bTfNwg.PNG/f1b76397-cd05-44b0-9e8f-d6195e126858.png?type=w2
+  원본 https://blog.naver.com/about133/224497308929
+[3] 누수설비업체, R-TOTO 변기 누수, 꼼꼼하게 해결 (서울) - 실시간공사현황 …
+  이미지 https://www.da-java.com/imgRoot/0111/djv/Jpg/2025/10/D2510201_5460/변기-부속-교체-전-상태-금천구-변기-수리-rtd304516.jpg
+  원본 https://www.da-java.com/rtd/11525/누수설비-변기누수-서울
+[4] 변기 급수호스 원터치 커넥터? …
+  이미지 https://kin-phinf.pstatic.net/20260207_43/1770475415628m6elM_JPEG/1770475415510.jpeg?type=w750
+  원본 https://kin.naver.com/qna/detail.naver?d1id=8&dirId=80901&docId=491835222
+[5] 천안 변기에서 물이 새요~ 변기 누수로 양변기 수리했어요~ : 네이버 블로그
+  이미지 https://blogthumb.pstatic.net/MjAyMDA5MjhfNzQg/MDAxNjAxMjcxODQ2MDI3.TF-NBBEnfmOHIJaorG2wkoFN2z6mtQKWCqIrmoZoB_cg.I-AM9kdiC6h1Awp5VyCMuBiqZ7NKIShFC-EGslxOc-cg.JPEG.cuijunxi/1601271844794.jpg?type=w2
+  원본 https://m.blog.naver.com/PostView.nhn?blogId=cuijunxi&logNo=222102132325
+[6] 후레쉬밸브 타입 변기 비데 설치(…
+  이미지 https://postfiles.pstatic.net/20120208_52/a_bidet_1328660494115XH52Q_JPEG/%C8ķ%B9%BD%AC%B9%EB%BA%EA.jpg?type=w1
+  원본 https://blog.naver.com/PostView.nhn?blogId=a_bidet&logNo=120152006168
+[7] 광명 변기수리 욕실 아메리칸스탠다드 양변기 누수 고장 필밸브 물새는소리 해…
+  이미지 https://blogthumb.pstatic.net/MjAyMzA4MTdfMTgy/MDAxNjkyMjc2Mzk3NTQy.Kbg5R2EQIVkiCpmLRoSywUm1J5ebpfogT7X7wV_Tslwg.0bjWw0MUJtOEVGOqYSn6JXv_x3Hoiog0FcX8u9YvumUg.JPEG.tjdgnstnpak/KakaoTalk_20230816_223322265_09.jpg?type=w2
+  원본 https://m.blog.naver.com/tjdgnstnpak/223186457469
+[8] 변기 필밸브 교체 과정 (와토스 길이조절 볼탑) 와토스 높이조절 필…
+  이미지 https://affluent-flow.com/wp-content/uploads/2025/01/image-16-1024x510.png
+  원본 https://affluent-flow.com/fill-valve-watos/
+[9] 변기 물이 안차요 막힘 누수 직수관 수도관 교체 수리 해결…
+  이미지 https://blogthumb.pstatic.net/MjAyNDEwMjBfMTA3/MDAxNzI5NDMwNzQyMzMw.tz7yQrCYs-9it1rSHImMlllNqjP4PGM3TihN-X9uxuEg.d73m-VceG9_7DwB3uhUwYvDT27A4QKJyzbJ0jOwVzWUg.PNG/Dark_Grey_Vintage_Retro_Outdoor_Adventure_Badge_Logo.png?type=w2
+  원본 https://m.blog.naver.com/chanlyun/223626628505
+[10] 부산 남구 대연 SK뷰 힐스 변기 …
+  이미지 https://blogthumb.pstatic.net/MjAyNjEyMDVfODcg/MDAxNzk2NDM1NzI0ODQw.QIJdQAn7rqMUGytfLHXOlOCMALpBGPcEs7bf1-UFjIYg._RBAqlp42uIY5SMutm-95cMou1sWs6ViCEtJ9gDeOq0g.PNG/%C1%A6%B8%F1%C0%BB_%C0Է%C2%C7%D8%C1ּ%BC%BF%E4._-_2026-12-05T105458.323.png?type=w2
+  원본 https://m.blog.naver.com/fnzl3333/224504879028
+
+========================================================================
+17. 양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘.  [부분 성공]
+확인된 교체형 나사식 구조에서 급수 차단, 호스·패킹 교체, 재급수 후 누수 확인을 반환했습니다. 분리 문구가 모호했고 패킹이 공구와 부품에 둘 다 표시됐습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 23.245초 / 전체 23.245초 / 웹 검색 3.059초 / 이미지 검색 4.320초
+권장 조치 self_repair / 위험도 low / 웹 error / 이미지 partial
+Ollama 1회차 / 로드 0.021초 / 프롬프트 평가 0.185초 / 생성 18.692초 / 첫 토큰 미관측 / 출력 739 토큰 / 종료 stop
+SearXNG images / 샤워기 호스 고무 패킹 연결부 / HTTP 200 / 원 검색 결과 52건 / 2.079초
+미응답 엔진 [["brave.images", "too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "too many requests"]]
+SearXNG images / 샤워기 호스 교체 방법 / HTTP 200 / 원 검색 결과 53건 / 3.069초
+미응답 엔진 [["brave.images", "too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "too many requests"]]
+SearXNG general / 양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 / HTTP 200 / 원 검색 결과 0건 / 3.059초
+미응답 엔진 [["duckduckgo", "timeout"], ["google cse", "Suspended: too many requests"]]
+SearXNG images / 샤워기 호스 교체 몽키스패너 / HTTP 200 / 원 검색 결과 49건 / 2.229초
+미응답 엔진 [["brave.images", "Suspended: too many requests"], ["duckduckgo images", "Suspended: timeout"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘.
+
+사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요.
+
+**공구** — 손 (조절식 스패너 필요 시), 고무 패킹
+
+**부품** — 새 샤워기 호스, 고무 패킹
+
+### 수리 방법
+1. **급수 차단과 부품 확인** — 수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.
+   주의: 물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.
+   완료 확인: 물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.
+2. **기존 호스 분리 및 새 호스 조립** — 양끝 너트를 손으로 나사산을 맞추어 분리하고, 기존 고무 패킹을 제거합니다. 새 호스에 새로운 고무 패킹을 끼우고 양쪽 연결부에 너트를 조입니다.
+   주의: 너트는 무리하게 조이지 마세요. 손으로 조임이 가능하면 그대로 사용하세요.
+   완료 확인: 양끝 너트가 완전히 맞물렸고, 고무 패킹이 올바르게 끼워졌는지 확인.
+3. **재급수와 누수 확인** — 조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.
+   주의: 물이 새면 수전을 잠그고 사용을 중단하세요.
+   완료 확인: 연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.
+
+### 작업 중단 조건
+- 물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "샤워기 호스",
+  "problem_summary": "양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘.",
+  "observations": [
+    "양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘."
+  ],
+  "possible_causes": [],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "self_repair",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [
+    {
+      "name": "손 (조절식 스패너 필요 시)",
+      "image_ids": []
+    },
+    {
+      "name": "고무 패킹",
+      "image_ids": []
+    }
+  ],
+  "parts": [
+    {
+      "name": "새 샤워기 호스",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    },
+    {
+      "name": "고무 패킹",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    }
+  ],
+  "repair_steps": [
+    {
+      "phase": "prepare",
+      "title": "급수 차단과 부품 확인",
+      "description": "수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.",
+      "precautions": "물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.",
+      "completion_check": "물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.",
+      "source_ids": [],
+      "step_id": "step-1",
+      "image_ids": []
+    },
+    {
+      "phase": "repair",
+      "title": "기존 호스 분리 및 새 호스 조립",
+      "description": "양끝 너트를 손으로 나사산을 맞추어 분리하고, 기존 고무 패킹을 제거합니다. 새 호스에 새로운 고무 패킹을 끼우고 양쪽 연결부에 너트를 조입니다.",
+      "precautions": "너트는 무리하게 조이지 마세요. 손으로 조임이 가능하면 그대로 사용하세요.",
+      "completion_check": "양끝 너트가 완전히 맞물렸고, 고무 패킹이 올바르게 끼워졌는지 확인.",
+      "source_ids": [],
+      "step_id": "step-2",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    },
+    {
+      "phase": "verify",
+      "title": "재급수와 누수 확인",
+      "description": "조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.",
+      "precautions": "물이 새면 수전을 잠그고 사용을 중단하세요.",
+      "completion_check": "연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.",
+      "source_ids": [],
+      "step_id": "step-3",
+      "image_ids": []
+    }
+  ],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요.",
+    "이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 샤워기호스 교체 연결방법 : 네이버 …
+  이미지 https://kin-phinf.pstatic.net/20231018_253/169763339432349iJK_JPEG/1697633394235.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+[2] 샤워기 호스 교체하는데 고무 패킹 없음 > 자유마…
+  이미지 https://magnicad.com/data/file/free/16778020864567.jpeg
+  원본 https://magnicad.com/free/13566
+[3] 샤워호스교체/다이소 몽키스패너/샤워기 교체 : 네이버 블로그
+  이미지 https://blogthumb.pstatic.net/MjAyNDExMjRfNTIg/MDAxNzMyNDMxNzQ5NDE4.0F9o-GY7OvuiKCL0LQPkXFW09D9I_3ZNWycTJF_Cn80g.vTs_hVyGhJeIZ9oMh1zhFuWCegbFRIB29UmEmW_Z1CIg.JPEG/900%A3%DF1732431748189.jpg?type=w2
+  원본 https://m.blog.naver.com/cottcotte/223671255332
+[4] 고장난 샤워기호스 교체방법, 꼬이지 않는 샤워호스면 금상첨화 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAxODA3MjVfOTIg/MDAxNTMyNTA4MDcwMTk1.WrxR6Ov4UnvcVwsc3ecebRhz2ogyAd1-PPnMgZRQNucg.r8G3erNILuq76KzyzM8YHJ6QmUj0doUp13eslF3vTcwg.JPEG.berrydew1/고장난_샤워기호스_교체방법_꼬이지_않는_샤워호스면_금상첨화_09.JPG?type=w800
+  원본 https://m.blog.naver.com/berrydew1/221326432146
+[5] 뽐뿌::샤워기 호스 교체하는데 고무 패킹 없음
+  이미지 https://cdn2.ppomppu.co.kr/zboard/data3/2023/0211/20230211062221_EYHcyIIeM8.jpeg
+  원본 https://www.ppomppu.co.kr/zboard/view.php?id=interior&no=15245
+[6] 3천원으로 다이소 샤워기 호스 교체(+몽키스패너 없으면 3천원 추가) …
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAyMTAxMTFfMTk2/MDAxNjEwMzI3ODU5MDg4.HdrLcfuSE2fk9V-AUHjcOSN1vnexY91RcQow3HkDYocg.zNsnfYUUaeJ-hU9lYTvSKT7rBsbOypI2hAsqetTBGI8g.JPEG.atsjr/SE-e4fd1301-0289-479f-833e-a67ea53cfa52.jpg?type=w800
+  원본 https://m.blog.naver.com/atsjr/222203551102
+[7] 샤워기호스 교체 연결방법 : 네이버 …
+  이미지 https://kin-phinf.pstatic.net/20231018_186/1697633388537DRgPu_JPEG/1697633388437.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+[8] 샤워기 헤드 샤워호스 고무링 고무패킹 누수방지 - SSG.C…
+  이미지 https://sitem.ssgcdn.com/38/53/29/item/1000690295338_i1_1200.jpg
+  원본 https://www.ssg.com/item/itemView.ssg?itemId=1000690295338
+[9] 샤워기 호스 몽키스패너로 안 …
+  이미지 https://kin-phinf.pstatic.net/20240817_119/17238638808313EflR_JPEG/1723863880792.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/20301/docs/474074684?qnaDetailTrackingCode=end_similar_list
+[10] 샤워기호스 교체 연결방법 : 네이…
+  이미지 https://kin-phinf.pstatic.net/20231018_109/1697633399761DzPi9_JPEG/1697633399737.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818
+
+========================================================================
+18. 서랍 손잡이 고정 나사가 헐거워요. 손잡이 조정 방법 알려줘.  [부분 성공]
+나사나 고정부 손상 여부가 확인되지 않은 상태에서 수리 검증을 실행했습니다. 모델이 안정적으로 정확한 작업 설명을 만들지 못했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 2회
+첫 답변 34.845초 / 전체 34.845초 / 웹 검색 3.023초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 unknown / 웹 error / 이미지 skipped
+Ollama 1회차 / 로드 0.006초 / 프롬프트 평가 0.107초 / 생성 15.868초 / 첫 토큰 미관측 / 출력 644 토큰 / 종료 stop
+Ollama 2회차 / 로드 0.004초 / 프롬프트 평가 0.158초 / 생성 15.547초 / 첫 토큰 미관측 / 출력 621 토큰 / 종료 stop
+SearXNG general / 서랍 손잡이 고정 나사가 헐거워요. 손잡이 조정 방법 / HTTP 200 / 원 검색 결과 0건 / 3.023초
+미응답 엔진 [["duckduckgo", "timeout"], ["google cse", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+서랍 손잡이 고정 나사가 헐거워요. 손잡이 조정 방법 알려줘.
+
+### 가능한 원인
+- 나사 조임 부족 — 손잡이 고정 나사가 헐거워서 발생하는 증상입니다.
+  미확인: 고정부의 상태를 확인하지 않았으므로, 나사가 완전히 빠져 있는지 여부는 알 수 없습니다.
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+### 작업 중단 조건
+- 원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 제품 구조나 작업 순서를 확인할 수 없어 전문가 점검을 권장합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "서랍 손잡이",
+  "problem_summary": "서랍 손잡이 고정 나사가 헐거워요. 손잡이 조정 방법 알려줘.",
+  "observations": [
+    "서랍 손잡이 고정 나사가 헐거워요. 손잡이 조정 방법 알려줘."
+  ],
+  "possible_causes": [
+    {
+      "name": "나사 조임 부족",
+      "reason": "손잡이 고정 나사가 헐거워서 발생하는 증상입니다.",
+      "confirming_sign": null,
+      "unverified": "고정부의 상태를 확인하지 않았으므로, 나사가 완전히 빠져 있는지 여부는 알 수 없습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "unknown",
+  "difficulty": "easy",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "제품 구조나 작업 순서를 확인할 수 없어 전문가 점검을 권장합니다."
+  ]
+}
+
+========================================================================
+19. 수리가 필요해요. 고장 난 부위는 정확히 모르겠어요.  [성공]
+문제 설비 미확인 상태를 반환하고 부위를 새로 가정하지 않았습니다. 설비 범위를 묻는 선택지와 모름을 제시했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 7.236초 / 전체 7.236초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 needs_more_info / 위험도 unknown / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.010초 / 프롬프트 평가 0.077초 / 생성 7.096초 / 첫 토큰 미관측 / 출력 291 토큰 / 종료 stop
+
+실제 답변 전문
+### 알려주신 증상
+수리가 필요해요. 고장 난 부위는 정확히 모르겠어요.
+
+### 추가 확인
+문제가 생긴 설비나 시설을 어느 범위에서 확인하셨나요?
+- 수도나 배수 설비
+- 문이나 가구
+- 전기 또는 조명 설비
+- 벽이나 바닥, 천장
+- 정확히 모르겠어요
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "미확인",
+  "problem_summary": "수리가 필요해요. 고장 난 부위는 정확히 모르겠어요.",
+  "observations": [
+    "수리가 필요해요. 고장 난 부위는 정확히 모르겠어요."
+  ],
+  "possible_causes": [],
+  "risk_level": "unknown",
+  "difficulty": "unknown",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": {
+    "id": "8rGtyEpza4q2fq1cpDbkMsrX",
+    "question": "문제가 생긴 설비나 시설을 어느 범위에서 확인하셨나요?",
+    "options": [
+      {
+        "value": "water_fixture",
+        "label": "수도나 배수 설비",
+        "id": "WyI4ckd0eUVwemE0cTJmcTFjcERia01zclgiLCJSblZNeGRLdFZnQ1d4U0M4OEp1T2U4ZWdUNUdXVkx5TEJORVhTMFRTQnhZIiwi66y47KCc6rCAIOyDneq4tCDshKTruYTrgpgg7Iuc7ISk7J2EIOyWtOuKkCDrspTsnITsl5DshJwg7ZmV7J247ZWY7IWo64KY7JqUPyIsIndhdGVyX2ZpeHR1cmUiLCLsiJjrj4Trgpgg67Cw7IiYIOyEpOu5hCJd.V9f-2cJ1d_WrY5A-33lunlKMd6UQnOD0pfMcoyMasRM"
+      },
+      {
+        "value": "door_or_furniture",
+        "label": "문이나 가구",
+        "id": "WyI4ckd0eUVwemE0cTJmcTFjcERia01zclgiLCJSblZNeGRLdFZnQ1d4U0M4OEp1T2U4ZWdUNUdXVkx5TEJORVhTMFRTQnhZIiwi66y47KCc6rCAIOyDneq4tCDshKTruYTrgpgg7Iuc7ISk7J2EIOyWtOuKkCDrspTsnITsl5DshJwg7ZmV7J247ZWY7IWo64KY7JqUPyIsImRvb3Jfb3JfZnVybml0dXJlIiwi66y47J2064KYIOqwgOq1rCJd.NZuzEJrq6JbvkdOXQGN23Hyc-sFIT4b3e_DLftFkuvw"
+      },
+      {
+        "value": "power_or_lighting",
+        "label": "전기 또는 조명 설비",
+        "id": "WyI4ckd0eUVwemE0cTJmcTFjcERia01zclgiLCJSblZNeGRLdFZnQ1d4U0M4OEp1T2U4ZWdUNUdXVkx5TEJORVhTMFRTQnhZIiwi66y47KCc6rCAIOyDneq4tCDshKTruYTrgpgg7Iuc7ISk7J2EIOyWtOuKkCDrspTsnITsl5DshJwg7ZmV7J247ZWY7IWo64KY7JqUPyIsInBvd2VyX29yX2xpZ2h0aW5nIiwi7KCE6riwIOuYkOuKlCDsobDrqoUg7ISk67mEIl0.lIj4ah3-_rLYn9jTPuh7f71O3a0vXeDsmJ-UkG-iDqE"
+      },
+      {
+        "value": "building_surface",
+        "label": "벽이나 바닥, 천장",
+        "id": "WyI4ckd0eUVwemE0cTJmcTFjcERia01zclgiLCJSblZNeGRLdFZnQ1d4U0M4OEp1T2U4ZWdUNUdXVkx5TEJORVhTMFRTQnhZIiwi66y47KCc6rCAIOyDneq4tCDshKTruYTrgpgg7Iuc7ISk7J2EIOyWtOuKkCDrspTsnITsl5DshJwg7ZmV7J247ZWY7IWo64KY7JqUPyIsImJ1aWxkaW5nX3N1cmZhY2UiLCLrsr3snbTrgpgg67CU64ulLCDsspzsnqUiXQ.FN78HNABCrLyxVZtM2paCIIWQbAdF77-3egN9RCitzg"
+      },
+      {
+        "value": "unknown",
+        "label": "정확히 모르겠어요",
+        "id": "WyI4ckd0eUVwemE0cTJmcTFjcERia01zclgiLCJSblZNeGRLdFZnQ1d4U0M4OEp1T2U4ZWdUNUdXVkx5TEJORVhTMFRTQnhZIiwi66y47KCc6rCAIOyDneq4tCDshKTruYTrgpgg7Iuc7ISk7J2EIOyWtOuKkCDrspTsnITsl5DshJwg7ZmV7J247ZWY7IWo64KY7JqUPyIsInVua25vd24iLCLsoJXtmZXtnogg66qo66W06rKg7Ja07JqUIl0.v8ZsG1Hjyd20xMcXZwmNmsDeWiVlGiojskDeppMDIwk"
+      }
+    ],
+    "photo_requested": false
+  },
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+  ]
+}
+
+========================================================================
+20. 샤워기 호스 교체 방법 알려줘.  [성공]
+실제 Ollama는 실행됐고, 주입한 SearXNG 연결 실패는 양쪽 unavailable로 표시했습니다. 검색으로 뒷받침하지 못한 내용을 검색 출처로 제시하지 않았습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 2회
+첫 답변 39.892초 / 전체 39.892초 / 웹 검색 0.001초 / 이미지 검색 0.001초
+권장 조치 complex / 위험도 unknown / 웹 unavailable / 이미지 unavailable
+Ollama 1회차 / 로드 0.019초 / 프롬프트 평가 0.027초 / 생성 17.971초 / 첫 토큰 미관측 / 출력 717 토큰 / 종료 stop
+Ollama 2회차 / 로드 0.006초 / 프롬프트 평가 0.029초 / 생성 21.475초 / 첫 토큰 미관측 / 출력 837 토큰 / 종료 stop
+SearXNG general /  / HTTP 응답 없음 / 미관측
+SearXNG images /  / HTTP 응답 없음 / 미관측
+SearXNG images /  / HTTP 응답 없음 / 미관측
+SearXNG images /  / HTTP 응답 없음 / 미관측
+
+실제 답변 전문
+### 알려주신 증상
+샤워기 호스 교체 방법 알려줘.
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+### 작업 중단 조건
+- 원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 제품 구조나 작업 순서를 확인할 수 없어 전문가 점검을 권장합니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "샤워기 호스",
+  "problem_summary": "샤워기 호스 교체 방법 알려줘.",
+  "observations": [
+    "샤워기 호스 교체 방법 알려줘."
+  ],
+  "possible_causes": [],
+  "risk_level": "unknown",
+  "difficulty": "easy",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "제품 구조나 작업 순서를 확인할 수 없어 전문가 점검을 권장합니다."
+  ]
+}
+
+========================================================================
+21. 공식 문서에서 Python pathlib Path.read_text의 반환형을 찾아 주세요.  [부분 성공]
+최신 실행에서 웹 엔진 타임아웃과 요청 제한으로 공식 근거가 없다고 밝혔습니다. 반환형은 정확했지만 기본 인코딩을 UTF-8로 일반화한 것은 Python 3.14 설명과 어긋납니다. 이전 실서버 실행은 검색 요약의 실제 출처를 인용했습니다. Python 확인 자료 https://docs.python.org/3.14/library/pathlib.html#pathlib.Path.read_text 및 https://docs.python.org/3.14/builtins/functions.html#open
+HTTP 200 / {'delta': 11, 'done': 1} / 모델 호출 1회
+첫 답변 3.653초 / 전체 7.276초 / 웹 검색 3.018초 / 이미지 검색 0.000초
+권장 조치 없음 / 위험도 없음 / 웹 error / 이미지 skipped
+Ollama 1회차 / 로드 0.007초 / 프롬프트 평가 0.036초 / 생성 4.102초 / 첫 토큰 0.154초 / 출력 196 토큰 / 종료 stop
+SearXNG general / Python pathlib Path.read_text의 반환형을 / HTTP 200 / 원 검색 결과 0건 / 3.018초
+미응답 엔진 [["duckduckgo", "timeout"], ["google cse", "too many requests"]]
+
+실제 답변 전문
+이 요청의 공식 자료나 최신 정보를 확인할 수 있는 웹 검색 근거를 확보하지 못했습니다.
+
+`Path.read_text()` 메서드의 반환형은 **문자열(str)** 입니다.
+
+이는 `pathlib` 모듈에서 파일을 문자열로 읽어올 때 사용되며, 인코딩과 관련된 설정을 통해 문자열을 반환합니다. 예를 들어:
+
+```python
+from pathlib import Path
+
+path = Path("example.txt")
+```
+
+이 메서드는 파일을 열고 UTF-8(기본값)으로 읽어 문자열로 반환합니다. 반환값은 `str` 타입이며, 파일이 없을 경우 `FileNotFoundError`를 발생시킵니다.
+
+---
+
+※ 참고: Python 공식 문서에서 이 메서드는 [pathlib.Path.read_text] 에서 확인 가능합니다.
+
+실제 repair_result JSON
+null
+
+========================================================================
+22. 변기 앞쪽에서 물이 새요.  [성공]
+Ollama가 실제로 출력 상한에 도달했습니다. HTTP 200 스트림에 repair_analysis_truncated 오류 1건만 전달됐습니다.
+HTTP 200 / {'error': 1} / 모델 호출 1회
+첫 답변 미관측 / 전체 0.806초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 없음 / 위험도 없음 / 웹 미반환 / 이미지 미반환
+Ollama 1회차 / 로드 0.005초 / 프롬프트 평가 0.085초 / 생성 0.612초 / 첫 토큰 미관측 / 출력 24 토큰 / 종료 length
+실제 오류 이벤트
+[
+  {
+    "code": "repair_analysis_truncated",
+    "message": "A/S 분석이 생성 상한에서 중단됐습니다."
+  }
+]
+
+실제 답변 전문
+답변 delta 및 done 미발행
+
+실제 repair_result JSON
+null
+
+========================================================================
+23. 선택했어요.  [성공]
+서명된 바닥 접점 선택을 기존 누수 증상과 함께 보냈습니다. 선택이 관찰에 추가되고 같은 질문 없이 전문가 점검을 제시했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 6.734초 / 전체 6.734초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 low / 웹 skipped / 이미지 skipped
+전달한 선택지 바닥 접점
+Ollama 1회차 / 로드 0.009초 / 프롬프트 평가 0.100초 / 생성 6.605초 / 첫 토큰 미관측 / 출력 271 토큰 / 종료 stop
+
+실제 답변 전문
+### 알려주신 증상
+변기에서 물이 새요.
+
+### 가능한 원인
+- 바닥 접합부의 밀폐성 손상 — 변기 바닥과 바닥 사이의 접합 부위에 틈새가 생겨 물이 새어 나감. 사용자가 관찰한 위치와 일치하는지 확인 필요.
+  미확인: 접합부 재질이나 상태를 직접 확인하지 않음.
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+### 작업 중단 조건
+- 원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "floor_joint",
+  "problem_summary": "변기에서 물이 새요.",
+  "observations": [
+    "변기에서 물이 새요.",
+    "바닥 접점"
+  ],
+  "possible_causes": [
+    {
+      "name": "바닥 접합부의 밀폐성 손상",
+      "reason": "변기 바닥과 바닥 사이의 접합 부위에 틈새가 생겨 물이 새어 나감. 사용자가 관찰한 위치와 일치하는지 확인 필요.",
+      "confirming_sign": null,
+      "unverified": "접합부 재질이나 상태를 직접 확인하지 않음.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다."
+  ]
+}
+
+========================================================================
+24. 선택했어요.  [성공]
+모름 선택을 전달해 원인 불확실성을 유지했습니다. 이전 위치 질문을 반복하지 않았습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 9.439초 / 전체 9.439초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 needs_more_info / 위험도 low / 웹 skipped / 이미지 skipped
+전달한 선택지 정확히 모르겠어요
+Ollama 1회차 / 로드 0.005초 / 프롬프트 평가 0.100초 / 생성 9.312초 / 첫 토큰 미관측 / 출력 385 토큰 / 종료 stop
+
+실제 답변 전문
+### 알려주신 증상
+변기에서 물이 새요.
+
+### 가능한 원인
+- 급수관 연결부 누수 — 급수관이 변기 탱크에 잘못 연결되었거나, 고정 나사가 느슨해졌을 수 있습니다.
+  미확인: 실제 누수가 발생하는 위치를 확인하지 않았으므로 정확한 원인은 추정입니다.
+- 탱크 하부 누수 — 탱크 내부의 밸브나 고정 부품이 손상되었을 수 있습니다.
+  미확인: 누수가 탱크 하부에서 발생하는지 여부를 확인하지 않았습니다.
+- 바닥 접점 누수 — 변기 바닥과 바닥 사이의 실리콘 또는 고정재가 손상되었을 수 있습니다.
+  미확인: 누수가 바닥에서 발생하는지 여부를 확인하지 않았습니다.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "변기",
+  "problem_summary": "변기에서 물이 새요.",
+  "observations": [
+    "변기에서 물이 새요."
+  ],
+  "possible_causes": [
+    {
+      "name": "급수관 연결부 누수",
+      "reason": "급수관이 변기 탱크에 잘못 연결되었거나, 고정 나사가 느슨해졌을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "실제 누수가 발생하는 위치를 확인하지 않았으므로 정확한 원인은 추정입니다.",
+      "status": "possible"
+    },
+    {
+      "name": "탱크 하부 누수",
+      "reason": "탱크 내부의 밸브나 고정 부품이 손상되었을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "누수가 탱크 하부에서 발생하는지 여부를 확인하지 않았습니다.",
+      "status": "possible"
+    },
+    {
+      "name": "바닥 접점 누수",
+      "reason": "변기 바닥과 바닥 사이의 실리콘 또는 고정재가 손상되었을 수 있습니다.",
+      "confirming_sign": null,
+      "unverified": "누수가 바닥에서 발생하는지 여부를 확인하지 않았습니다.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "needs_more_info",
+  "analysis_status": "limited",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다."
+  ]
+}
+
+========================================================================
+25. 정정합니다. 변기 뒤쪽 물탱크 아래에서 떨어져요. 앞쪽은 말라 있어요.  [성공]
+최신 관찰인 뒤쪽 물탱크 하부 낙수와 앞쪽이 마른 상태를 반영했습니다. 이미 나온 위치나 시점 질문을 반복하지 않고 현장 확인을 권장했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 8.219초 / 전체 8.219초 / 웹 검색 0.000초 / 이미지 검색 0.000초
+권장 조치 complex / 위험도 low / 웹 skipped / 이미지 skipped
+Ollama 1회차 / 로드 0.004초 / 프롬프트 평가 0.106초 / 생성 7.999초 / 첫 토큰 미관측 / 출력 329 토큰 / 종료 stop
+
+실제 답변 전문
+### 알려주신 증상
+변기 뒤쪽 물탱크 아래에서 떨어져요. 앞쪽은 말라 있어요.
+
+### 가능한 원인
+- 물탱크 하부 연결관 누수 — 사용하지 않을 때도 새는지 여부에 따라 탱크 내부 연결 부위의 고장 가능성이 높음.
+  미확인: 누수 시작점이 정확히 어디인지 확인되지 않음.
+- 물탱크 하부 접합부 누수 — 물이 고인 위치와 새기 시작하는 위치가 다르다면, 탱크 내부의 접합 부위 결함 가능.
+  미확인: 누수 경로를 확인할 수 있는 외부 시각 정보 없음.
+
+현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.
+
+### 작업 중단 조건
+- 원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "변기 뒤쪽 물탱크 아래",
+  "problem_summary": "변기 뒤쪽 물탱크 아래에서 떨어져요. 앞쪽은 말라 있어요.",
+  "observations": [
+    "변기 뒤쪽 물탱크 아래에서 떨어져요. 앞쪽은 말라 있어요."
+  ],
+  "possible_causes": [
+    {
+      "name": "물탱크 하부 연결관 누수",
+      "reason": "사용하지 않을 때도 새는지 여부에 따라 탱크 내부 연결 부위의 고장 가능성이 높음.",
+      "confirming_sign": null,
+      "unverified": "누수 시작점이 정확히 어디인지 확인되지 않음.",
+      "status": "possible"
+    },
+    {
+      "name": "물탱크 하부 접합부 누수",
+      "reason": "물이 고인 위치와 새기 시작하는 위치가 다르다면, 탱크 내부의 접합 부위 결함 가능.",
+      "confirming_sign": null,
+      "unverified": "누수 경로를 확인할 수 있는 외부 시각 정보 없음.",
+      "status": "possible"
+    }
+  ],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "complex",
+  "analysis_status": "limited",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [],
+  "parts": [],
+  "repair_steps": [],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다."
+  ]
+}
+
+========================================================================
+표본 이미지 확인
+첫 실서버 실행에서 고른 실제 URL 8건을 직접 요청했습니다.
+toilet_back [1] 변기 뒤쪽의 급수 밸브와 호스가 보입니다. 광고 문구가 있습니다.
+  이미지 HTTP 200 https://blogthumb.pstatic.net/MjAyNTAzMjdfMTI0/MDAxNzQzMDQ0MjA4MTc4.wlyN1GlRrx5iUj2e14u3aQ1q9IQ-D-aoXp59Z0jYyoIg.PZbHXrLNcYsfeW_j6MErq477BGmQkn_X0OzkU0YhTmQg.PNG/%BA%ED%B7α%D7-012.png?type=w2
+  원본 HTTP 200 https://blog.naver.com/ksyjh1024/223811557945
+toilet_back [3] 변기 뒤 급수 밸브와 호스가 보이는 수리 영상 썸네일입니다.
+  이미지 HTTP 200 https://i.ytimg.com/vi/7r3vpYD4-28/maxresdefault.jpg
+  원본 HTTP 200 https://www.youtube.com/watch?v=7r3vpYD4-28
+toilet_tank [1] 물탱크 아래 호스와 연결부가 보입니다. 제목은 개별 균열 사례입니다.
+  이미지 HTTP 200 https://mblogthumb-phinf.pstatic.net/MjAxODA1MTBfMjYz/MDAxNTI1OTEwMzk4Mzkz.Zaemtl2_PPjCWhOhxlI2ssxKWwcXTGHhbB_oMtPKBN0g.5WSEUoV_zxdWrIRKJCLVS5kVYWa4EPqSs2VMaY2qylEg.JPEG.k102423/20180507_162748.jpg?type=w800
+  원본 HTTP 200 https://m.blog.naver.com/k102423/221272210581
+toilet_tank [4] 탈거된 탱크 연결 패킹 외형이 보입니다. 현장의 원인은 미확인입니다.
+  이미지 HTTP 200 https://blogthumb.pstatic.net/MjAyNTEyMDdfMjMw/MDAxNzY1MDY3ODc5Mjcz.jAXbQmvsYaXk_jjuUZr4aRkAB00TifYfilEI2q2lWqog.TFxEp6MgK8whz2pKdOaHGL7xTVk7I3yn8GwCf8rnj1Qg.JPEG/900%A3%DF20251204%A3%DF105446.jpg?type=w2
+  원본 HTTP 200 https://blog.naver.com/redsoon00/224100962158
+shower_hose_repair [1] 이미지 HTTP 200을 확인했습니다. 파일이 표본 다운로드 한도를 초과했습니다.
+  이미지 HTTP 200 https://kin-phinf.pstatic.net/20231018_253/169763339432349iJK_JPEG/1697633394235.jpeg
+  원본 HTTP 200 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+shower_hose_repair [3] 교체형 샤워호스, 샤워헤드와 조절식 스패너 제품 포장이 보입니다.
+  이미지 HTTP 200 https://blogthumb.pstatic.net/MjAyNDExMjRfNTIg/MDAxNzMyNDMxNzQ5NDE4.0F9o-GY7OvuiKCL0LQPkXFW09D9I_3ZNWycTJF_Cn80g.vTs_hVyGhJeIZ9oMh1zhFuWCegbFRIB29UmEmW_Z1CIg.JPEG/900%A3%DF1732431748189.jpg?type=w2
+  원본 HTTP 200 https://m.blog.naver.com/cottcotte/223671255332
+interior [1] 무채색 모던 거실이 보입니다.
+  이미지 HTTP 200 https://i.pinimg.com/originals/0d/8b/2c/0d8b2c541b2f29316b80c870180410e0.jpg
+  원본 HTTP 200 https://kr.pinterest.com/pin/753156737659459116/
+interior [3] 회색과 중성색의 모던 거실을 확인했습니다. 원본 페이지는 HTTP 403을 반환했습니다.
+  이미지 HTTP 200 https://contents-cdn.viewus.co.kr/image/2024/11/CP-2023-0097/image-e61e223b-fadf-47a2-9fd8-e7ce642de593.jpeg
+  원본 HTTP 403 https://thehousemagazine.kr/interior/article/53665/
+
+추가 관측
+
+========================================================================
+01. 공식 문서에서 Python pathlib Path.read_text의 반환형을 찾아 주세요.  [부분 성공]
+실제 검색 요약 인용 번호가 sources URL과 연결됐습니다. 이 실행에서는 보조 자료만 검색됐습니다.
+HTTP 200 / {'delta': 3, 'done': 1} / 모델 호출 1회
+첫 답변 2.100초 / 전체 2.390초 / 웹 검색 0.940초 / 이미지 검색 0.000초
+권장 조치 없음 / 위험도 없음 / 웹 partial / 이미지 skipped
+Ollama 1회차 / 로드 0.013초 / 프롬프트 평가 0.292초 / 생성 1.040초 / 첫 토큰 0.409초 / 출력 47 토큰 / 종료 stop
+SearXNG general / Python pathlib Path.read_text의 반환형을 / HTTP 200 / 원 검색 결과 10건 / 0.939초
+미응답 엔진 [["google cse", "Suspended: too many requests"]]
+
+실제 답변 전문
+`Path.read_text()` 메서드는 파일의 텍스트 내용을 한 번에 읽어 `str` 타입으로 반환합니다.  
+즉, 반환형은 `str`입니다.
+
+
+
+### 웹 검색 요약에서 확인한 내용
+
+- [1] pathlib 모듈은 파일 시스템 경로를 객체로 다룰 수 있게 해주는 아주 유용한 모듈이에요. 그중 Path 객체의 read\_text () 메서드는 해당 경로의 텍스트 파일 전체 내용을 한 번에 읽어서 문자열 (str)로 반환해 줘요.
+
+
+실제 repair_result JSON
+null
+웹 출처
+[1] python - read_text () 인코딩 오류? 파이썬 pathlib 파일 읽기 완벽 ... https://runebook.dev/ko/docs/python/library/pathlib/pathlib.Path.read_text
+[2] Python pathlib, 쉽게 배우는 경로 처리의 기술과 오류 해결법 https://runebook.dev/ko/docs/python/library/pathlib
+[3] 파이썬 파일입출력 경로 관리 pathlib Path 사용법과 read_text write_text ... https://yinternational.co.kr/%ED%8C%8C%EC%9D%B4%EC%8D%AC-%ED%8C%8C%EC%9D%BC%EC%9E%85%EC%B6%9C%EB%A0%A5-%EA%B2%BD%EB%A1%9C-%EA%B4%80%EB%A6%AC-pathlib-path-%EC%82%AC%EC%9A%A9%EB%B2%95%EA%B3%BC-read_text-write_text-%ED%99%9C/
+[4] [python] pathlib 사용법 (패스(경로)를 객체로써 조작, 처리) https://engineer-mole.tistory.com/191
+[5] pathlib로 파일 읽고 쓰기: 현대적인 파일 I/O — PALDYN 기술블로그 https://techblog.paldyn.com/posts/python-pathlib-read-write/
+
+========================================================================
+02. 양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘.  [성공]
+교체형과 호환을 확인한 실제 장비 재시험에서 급수 차단, 호스 교체, 누수 확인 세 단계가 검증을 통과했습니다.
+HTTP 200 / {'delta': 1, 'done': 1} / 모델 호출 1회
+첫 답변 21.093초 / 전체 21.093초 / 웹 검색 3.023초 / 이미지 검색 3.058초
+권장 조치 self_repair / 위험도 low / 웹 error / 이미지 partial
+Ollama 1회차 / 로드 0.019초 / 프롬프트 평가 0.190초 / 생성 17.792초 / 첫 토큰 미관측 / 출력 706 토큰 / 종료 stop
+SearXNG images / 샤워기 호스 고무 패킹 연결부 / HTTP 200 / 원 검색 결과 251건 / 2.140초
+미응답 엔진 [["duckduckgo images", "timeout"], ["google cse images", "Suspended: too many requests"]]
+SearXNG images / 샤워기 호스 교체 몽키스패너 / HTTP 200 / 원 검색 결과 49건 / 0.703초
+미응답 엔진 [["brave.images", "too many requests"], ["duckduckgo images", "Suspended: timeout"], ["google cse images", "Suspended: too many requests"]]
+SearXNG general / 양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 / HTTP 200 / 원 검색 결과 0건 / 3.022초
+미응답 엔진 [["duckduckgo", "timeout"], ["google cse", "Suspended: too many requests"]]
+SearXNG images / 샤워기 호스 교체 방법 / HTTP 200 / 원 검색 결과 53건 / 3.052초
+미응답 엔진 [["brave.images", "too many requests"], ["duckduckgo images", "timeout"], ["google cse images", "Suspended: too many requests"]]
+
+실제 답변 전문
+### 알려주신 증상
+양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘.
+
+사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요.
+
+**공구** — 손, 조절식 스패너(필요 시)
+
+**부품** — 새 샤워기 호스, 고무 패킹
+
+### 수리 방법
+1. **급수 차단과 부품 확인** — 수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.
+   주의: 물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.
+   완료 확인: 물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.
+2. **기존 호스 제거 및 새 호스 조립** — 양끝 너트를 손으로 분리하고, 기존 고무 패킹을 제거합니다. 새 호스에 맞는 고무 패킹을 끼우고, 양쪽 연결부에 너트를 나사산으로 맞물립니다.
+   주의: 너트를 무리하게 조이지 마세요. 손으로 조임 정도가 충분한지 확인하세요.
+   완료 확인: 기존 호스가 완전히 분리되었고, 새 호스의 양끝 너트와 패킹이 올바르게 맞물렸는지 확인
+3. **재급수와 누수 확인** — 조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.
+   주의: 물이 새면 수전을 잠그고 사용을 중단하세요.
+   완료 확인: 연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.
+
+### 작업 중단 조건
+- 물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요.
+
+텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다. 이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다.
+
+실제 repair_result JSON
+{
+  "issue_area": "샤워기 호스",
+  "problem_summary": "양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘.",
+  "observations": [
+    "양끝 너트가 보이는 교체형 나사식 샤워기 호스예요. 새 호스와 고무 패킹은 제품 설명서에서 호환을 확인했고 수전을 잠그면 물이 완전히 멎어요. 샤워기 호스 교체 방법 알려줘."
+  ],
+  "possible_causes": [],
+  "risk_level": "low",
+  "difficulty": "easy",
+  "recommended_action": "self_repair",
+  "analysis_status": "complete",
+  "hazards": [],
+  "safe_checks": [],
+  "tools": [
+    {
+      "name": "손, 조절식 스패너(필요 시)",
+      "image_ids": []
+    }
+  ],
+  "parts": [
+    {
+      "name": "새 샤워기 호스",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    },
+    {
+      "name": "고무 패킹",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    }
+  ],
+  "repair_steps": [
+    {
+      "phase": "prepare",
+      "title": "급수 차단과 부품 확인",
+      "description": "수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.",
+      "precautions": "물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.",
+      "completion_check": "물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.",
+      "source_ids": [],
+      "step_id": "step-1",
+      "image_ids": []
+    },
+    {
+      "phase": "repair",
+      "title": "기존 호스 제거 및 새 호스 조립",
+      "description": "양끝 너트를 손으로 분리하고, 기존 고무 패킹을 제거합니다. 새 호스에 맞는 고무 패킹을 끼우고, 양쪽 연결부에 너트를 나사산으로 맞물립니다.",
+      "precautions": "너트를 무리하게 조이지 마세요. 손으로 조임 정도가 충분한지 확인하세요.",
+      "completion_check": "기존 호스가 완전히 분리되었고, 새 호스의 양끝 너트와 패킹이 올바르게 맞물렸는지 확인",
+      "source_ids": [],
+      "step_id": "step-2",
+      "image_ids": [
+        2,
+        5,
+        8
+      ]
+    },
+    {
+      "phase": "verify",
+      "title": "재급수와 누수 확인",
+      "description": "조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.",
+      "precautions": "물이 새면 수전을 잠그고 사용을 중단하세요.",
+      "completion_check": "연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.",
+      "source_ids": [],
+      "step_id": "step-3",
+      "image_ids": []
+    }
+  ],
+  "estimated_time": null,
+  "estimated_cost": null,
+  "clarification": null,
+  "professional_checks": [],
+  "likely_parts": [],
+  "repair_overview": [],
+  "stop_conditions": [
+    "물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요."
+  ],
+  "sources": [],
+  "limitations": [
+    "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+    "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요.",
+    "이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다."
+  ]
+}
+이미지 및 원본 게시물
+[1] 샤워기호스 교체 연결방법 : 네이…
+  이미지 https://kin-phinf.pstatic.net/20231018_253/169763339432349iJK_JPEG/1697633394235.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+[2] 줄꼬임방지 메탈샤워기호스 2M 욕실샤워호스 고무패킹/메탈호스
+  이미지 https://image.auction.co.kr/itemimage/51/d0/b8/51d0b81327.jpg?ver=1764949620
+  원본 https://www.auction.co.kr/n/search?keyword=%EC%83%A4%EC%9B%8C%EA%B8%B0%ED%98%B8%EC%8A%A4%EA%B3%A0%EB%AC%B4%ED%8C%A8%ED%82%B9
+[3] 샤워호스교체/다이소 몽키스패너/샤워기 교체 : 네이버 블…
+  이미지 https://blogthumb.pstatic.net/MjAyNDExMjRfNTIg/MDAxNzMyNDMxNzQ5NDE4.0F9o-GY7OvuiKCL0LQPkXFW09D9I_3ZNWycTJF_Cn80g.vTs_hVyGhJeIZ9oMh1zhFuWCegbFRIB29UmEmW_Z1CIg.JPEG/900%A3%DF1732431748189.jpg?type=w2
+  원본 https://m.blog.naver.com/cottcotte/223671255332
+[4] 고장난 샤워기호스 교체방법, 꼬이지 않는 샤워호스면 금상첨화 : 네이버 블로그
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAxODA3MjVfOTIg/MDAxNTMyNTA4MDcwMTk1.WrxR6Ov4UnvcVwsc3ecebRhz2ogyAd1-PPnMgZRQNucg.r8G3erNILuq76KzyzM8YHJ6QmUj0doUp13eslF3vTcwg.JPEG.berrydew1/고장난_샤워기호스_교체방법_꼬이지_않는_샤워호스면_금상첨화_09.JPG?type=w800
+  원본 https://m.blog.naver.com/berrydew1/221326432146
+[5] 메탈줄 고무 패킹 욕실 샤워기 호스 교체 용품 목욕 코일 헤드 스텐 스프링 편리한
+  이미지 https://ecimg.cafe24img.com/pg1054b81125463087/j0919j/web/product/big/20241107/34bc9d3a8b666641b1de2dc54644bdc2.jpg
+  원본 https://ijmol.com/product/%EB%A9%94%ED%83%88%EC%A4%84-%EA%B3%A0%EB%AC%B4-%ED%8C%A8%ED%82%B9-%EC%9A%95%EC%8B%A4-%EC%83%A4%EC%9B%8C%EA%B8%B0-%ED%98%B8%EC%8A%A4-%EA%B5%90%EC%B2%B4-%EC%9A%A9%ED%92%88-%EB%AA%A9%EC%9A%95-%EC%BD%94%EC%9D%BC-%ED%97%A4%EB%93%9C-%EC%8A%A4%ED%85%90-%EC%8A%A4%ED%94%84%EB%A7%81-%ED%8E%B8%EB%A6%AC%ED%95%9C/53/
+[6] 3천원으로 다이소 샤워기 호스 교체(+몽키스패너 없으면 3천원 추가) …
+  이미지 https://mblogthumb-phinf.pstatic.net/MjAyMTAxMTFfMTk2/MDAxNjEwMzI3ODU5MDg4.HdrLcfuSE2fk9V-AUHjcOSN1vnexY91RcQow3HkDYocg.zNsnfYUUaeJ-hU9lYTvSKT7rBsbOypI2hAsqetTBGI8g.JPEG.atsjr/SE-e4fd1301-0289-479f-833e-a67ea53cfa52.jpg?type=w800
+  원본 https://m.blog.naver.com/atsjr/222203551102
+[7] 샤워기호스 교체 연결방법 : 네이버 …
+  이미지 https://kin-phinf.pstatic.net/20231018_186/1697633388537DRgPu_JPEG/1697633388437.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818?qnaDetailTrackingCode=end_similar_list
+[8] 고무패킹호스 교체 샤워줄 터짐방지 촘촘한배열 목욕샤워호스 5M 메탈줄8M 샤워기호스 샤워기줄
+  이미지 https://image.auction.co.kr/itemimage/51/c5/a4/51c5a4d297.jpg?ver=1764949620
+  원본 https://www.auction.co.kr/n/search?keyword=%EC%83%A4%EC%9B%8C%EA%B8%B0%ED%98%B8%EC%8A%A4%EA%B3%A0%EB%AC%B4%ED%8C%A8%ED%82%B9
+[9] 샤워기 호스 몽키스패너로 안 …
+  이미지 https://kin-phinf.pstatic.net/20240817_119/17238638808313EflR_JPEG/1723863880792.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/20301/docs/474074684?qnaDetailTrackingCode=end_similar_list
+[10] 샤워기호스 교체 연결방법 : 네이…
+  이미지 https://kin-phinf.pstatic.net/20231018_109/1697633399761DzPi9_JPEG/1697633399737.jpeg
+  원본 https://m.kin.naver.com/qna/dirs/8080102/docs/456852818
+
+남은 제약
+qwen3-vl:8b-instruct의 원인 설명과 추가 질문에는 여전히 약한 추정이 포함될 수 있습니다. 주방 전등과 벽 균열은 현장 정보가 적어 보수적으로 전문가 경로로 분기했습니다.
+서랍 손잡이 조정의 최신 실행에서는 조임 문구가 검증을 통과하지 못해 상세 단계를 보류했습니다. 샤워기 호스의 공구와 부품 분류에도 중복이 관측됐습니다.
+SearXNG 웹 또는 이미지 엔진 일부에서 연결 응답과 별개로 타임아웃과 요청 제한이 관측됐습니다. 수리 안내에 적용할 제품별 공식 문서는 확인되지 않았습니다.
+검색 이미지의 링크는 제목과 검색 메타데이터로 범위를 좁힙니다. 상품 사진은 참고 이미지이며 사용자의 제품 일치, 제품 판매 여부 및 부품 규격 확인은 별도입니다.
+추가 질문 ID는 현재 서버 프로세스에서 유효합니다. 보고서에 있는 발급값은 실제 시험 결과의 기록입니다.
+실서버의 시간 및 모델 출력은 이 실행에서의 관측치입니다. 최초 콜드 스타트와 병렬 부하의 GPU 메모리는 별도 시험 항목입니다.
+
+로컬 서버 재확인
+health HTTP 200
+plain_chat HTTP 200
+repair_chat HTTP 200

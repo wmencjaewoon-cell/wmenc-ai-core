@@ -1,0 +1,219 @@
+import asyncio
+import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from typing import TypeVar
+
+import anyio
+import httpx
+from pydantic import BaseModel, Field, StrictBool, ValidationError
+
+from app.config import Settings
+from app.errors import ApiError
+from app.prompts import WEB_SEARCH_DECISION_PROMPT, WM_AI_SYSTEM_PROMPT
+from app.schemas import ChatCompletion, ChatRequest, InstalledModel
+
+
+class _Version(BaseModel):
+    version: str = Field(min_length=1)
+
+
+class _InstalledModels(BaseModel):
+    models: list[InstalledModel]
+
+
+class _ChatChunk(ChatCompletion):
+    done: StrictBool
+
+
+class _SearchDecision(BaseModel):
+    search: StrictBool
+
+
+Schema = TypeVar("Schema", bound=BaseModel)
+
+
+def _invalid_response() -> ApiError:
+    return ApiError(502, "ollama_invalid_response", "Ollama 응답 형식이 올바르지 않습니다.")
+
+
+@contextmanager
+def _handle_ollama_errors(*, chat: bool = False) -> Iterator[None]:
+    try:
+        yield
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise ApiError(504, "ollama_timeout", "Ollama 응답 대기 시간이 초과됐습니다.") from exc
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if chat and status == 404:
+            raise ApiError(
+                404, "model_not_found", "Ollama에서 설정한 모델을 찾을 수 없습니다."
+            ) from exc
+        if status in {429, 503}:
+            raise ApiError(
+                503, "ollama_unavailable", "Ollama가 현재 요청을 처리할 수 없습니다."
+            ) from exc
+        raise ApiError(502, "ollama_error", f"Ollama가 HTTP {status} 오류를 반환했습니다.") from exc
+    except httpx.ConnectError as exc:
+        raise ApiError(503, "ollama_unavailable", "Ollama 서버에 연결할 수 없습니다.") from exc
+    except httpx.RequestError as exc:
+        raise ApiError(502, "ollama_error", "Ollama와 통신하는 중 연결에 문제가 발생했습니다.") from exc
+    except (ValidationError, json.JSONDecodeError, UnicodeError) as exc:
+        raise _invalid_response() from exc
+
+
+def _parse_chunk(raw: bytes | str) -> _ChatChunk:
+    data = json.loads(raw)
+    if isinstance(data, dict) and "error" in data:
+        raise ApiError(502, "ollama_error", "Ollama가 대화를 생성하는 중 오류를 반환했습니다.")
+    return _ChatChunk.model_validate(data)
+
+
+class OllamaChat:
+    def __init__(self, response: httpx.Response, deadline: float, stream: bool) -> None:
+        self._response = response
+        self._deadline = deadline
+        self.stream = stream
+
+    async def complete(self) -> ChatCompletion:
+        with _handle_ollama_errors():
+            async with asyncio.timeout_at(self._deadline):
+                raw = await self._response.aread()
+            result = _parse_chunk(raw)
+        if not result.done:
+            raise _invalid_response()
+        return ChatCompletion(
+            model=result.model, message=result.message, done_reason=result.done_reason
+        )
+
+    async def chunks(self) -> AsyncIterator[_ChatChunk]:
+        lines = self._response.aiter_lines()
+        with _handle_ollama_errors():
+            while True:
+                async with asyncio.timeout_at(self._deadline):
+                    line = await anext(lines, None)
+                if line is None:
+                    raise _invalid_response()
+                if not line.strip():
+                    continue
+                chunk = _parse_chunk(line)
+                yield chunk
+                if chunk.done:
+                    return
+
+
+class OllamaClient:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._chat_slots = anyio.Semaphore(settings.max_concurrent_chats)
+        self._http = httpx.AsyncClient(
+            base_url=str(settings.ollama_base_url),
+            timeout=httpx.Timeout(
+                settings.ollama_chat_timeout, connect=settings.ollama_connect_timeout
+            ),
+            trust_env=False,
+        )
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _get(self, path: str, schema: type[Schema]) -> Schema:
+        with _handle_ollama_errors():
+            async with asyncio.timeout(self.settings.ollama_metadata_timeout):
+                response = await self._http.get(path)
+            response.raise_for_status()
+            return schema.model_validate_json(response.content)
+
+    async def version(self) -> str:
+        return (await self._get("api/version", _Version)).version
+
+    async def models(self) -> list[InstalledModel]:
+        return (await self._get("api/tags", _InstalledModels)).models
+
+    @asynccontextmanager
+    async def open_chat(
+        self,
+        chat: ChatRequest,
+        *,
+        system_prompt: str = WM_AI_SYSTEM_PROMPT,
+        evidence: str = "",
+        temperature: float | None = None,
+        num_predict: int | None = None,
+        output_format: dict | None = None,
+        repeat_penalty: float | None = None,
+    ) -> AsyncIterator[OllamaChat]:
+        messages = [{"role": "system", "content": system_prompt}]
+        messages.extend(message.model_dump() for message in chat.messages)
+        if evidence:
+            messages[-1]["content"] += "\n\n" + evidence
+        async with self._open_generation(
+            messages, stream=chat.stream and output_format is None, temperature=temperature,
+            num_predict=num_predict, output_format=output_format, repeat_penalty=repeat_penalty,
+        ) as result:
+            yield result
+
+    async def needs_web_search(self, question: str) -> bool:
+        messages = [
+            {"role": "system", "content": WEB_SEARCH_DECISION_PROMPT},
+            {"role": "user", "content": question},
+        ]
+        async with self._open_generation(
+            messages, stream=False, temperature=0.0, output_format=_SearchDecision.model_json_schema(),
+            num_predict=64, timeout=min(self.settings.ollama_chat_timeout, 12),
+        ) as result:
+            completion = await result.complete()
+        with _handle_ollama_errors():
+            return _SearchDecision.model_validate_json(completion.message.content).search
+
+    @asynccontextmanager
+    async def _open_generation(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        stream: bool,
+        temperature: float | None = None,
+        output_format: dict | None = None,
+        num_predict: int | None = None,
+        timeout: float | None = None,
+        repeat_penalty: float | None = None,
+    ) -> AsyncIterator[OllamaChat]:
+        try:
+            self._chat_slots.acquire_nowait()
+        except anyio.WouldBlock as exc:
+            raise ApiError(429, "chat_busy", "대화 생성 중입니다. 잠시 후 다시 요청하세요.") from exc
+
+        response = None
+        try:
+            options: dict[str, int | float] = {"num_ctx": self.settings.ollama_num_ctx}
+            if temperature is not None:
+                options["temperature"] = temperature
+            if num_predict is not None:
+                options["num_predict"] = num_predict
+                if output_format is None:
+                    options["repeat_penalty"] = 1.12
+            if repeat_penalty is not None:
+                options["repeat_penalty"] = repeat_penalty
+            payload: dict[str, object] = {
+                "model": self.settings.ollama_model,
+                "messages": messages,
+                "stream": stream,
+                "options": options,
+            }
+            timeout = timeout or self.settings.ollama_chat_timeout
+            if output_format is not None:
+                payload["format"] = output_format
+            request = self._http.build_request("POST", "api/chat", json=payload)
+            deadline = asyncio.get_running_loop().time() + timeout
+            with _handle_ollama_errors(chat=True):
+                async with asyncio.timeout_at(deadline):
+                    response = await self._http.send(request, stream=True)
+                response.raise_for_status()
+
+            yield OllamaChat(response, deadline, stream)
+        finally:
+            try:
+                if response is not None:
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
+            finally:
+                self._chat_slots.release()

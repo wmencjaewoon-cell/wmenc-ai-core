@@ -1,0 +1,1 @@
+"""WM AI Core application."""

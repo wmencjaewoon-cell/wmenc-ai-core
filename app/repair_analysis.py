@@ -1,0 +1,563 @@
+import json
+import re
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+
+from pydantic import ValidationError
+
+from app.chat_intent import Question
+from app.errors import ApiError
+from app.ollama import OllamaClient
+from app.product_catalog import product_kind
+from app.repair_followup import SelectedOption, issue_clarification
+from app.repair_prompt import REPAIR_SYSTEM_PROMPT
+from app.repair_safety import (
+    HAZARD_NOTICES, WATER_REPLACEMENT_STOP, compact, contradictory_location, detect_hazards, eligible_scope,
+    mentions_local_scope, protect_water_steps, public_text, validate_guide,
+)
+from app.repair_schema import (
+    ChoiceDraft, Clarification, ClarificationDraft, GuideDraft, PossibleCause, RepairDraft, RepairHazard,
+    RepairItem, RepairResult, RepairSource, RepairStep,
+)
+from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMetadata
+from app.search_query import normalize_query
+
+_DRAFT_SCHEMA = RepairDraft.model_json_schema()
+_DRAFT_SCHEMA["required"].extend(["possible_causes", "stop_conditions", "guide"])
+_DRAFT_SCHEMA["$defs"]["GuideDraft"]["required"].extend(["tools", "parts"])
+_RETRY_SCHEMA = {**_DRAFT_SCHEMA, "properties": {
+    key: value for key, value in _DRAFT_SCHEMA["properties"].items()
+    if key not in {"repair_overview", "likely_parts", "professional_checks"}
+}}
+_ASSESS_SCHEMA = RepairDraft.model_json_schema()
+del _ASSESS_SCHEMA["properties"]["guide"]
+_ASSESS_SCHEMA["properties"]["recommended_action"] = {"enum": ["needs_more_info", "complex"], "type": "string"}
+_ASSESS_SCHEMA["required"].extend(["possible_causes", "clarification"])
+_HAZARD_SCHEMA = RepairDraft.model_json_schema()
+for _field in ("guide", "clarification", "safe_checks", "source_ids"):
+    del _HAZARD_SCHEMA["properties"][_field]
+_HAZARD_SCHEMA["properties"]["recommended_action"] = {"const": "complex", "type": "string"}
+
+_FIXTURE = re.compile(
+    r"변기|샤워|세면대|배수|수전|싱크|수도|배관|물탱크|문짝|방문|문틀|창문|손잡이|경첩|힌지"
+    r"|가구|수납|선반|서랍|옷장|의자|바닥|마루|벽|타일|천장|보일러|전등|조명|전기|콘센트|가스|호스"
+    r"|세탁기|냉장고"
+)
+_HOUSEHOLD = re.compile(_FIXTURE.pattern + r"|물이\s*(?:새|샙)|물방울|제품|부품|공구|수리|고장|누수")
+_SOFTWARE = re.compile(r"\b(?:API|JSON|UI|Ollama|FastAPI|Python)\b|코드|앱|서버|오류\s*로그", re.IGNORECASE)
+_TRANSFORM_TEXT = re.compile(r"(?:문장|문구|표현|글).{0,20}(?:번역|요약|다듬|교정)|(?:영어|한국어)로\s*번역")
+_SIMPLE_SELECTION = re.compile(r"^(?:[가-힣A-Za-z0-9]{1,10}\s*)?(?:선택(?:했어요|합니다|할게요)|이거요|그거요|이걸로|잘 모르겠어요)[.?!\s]*$")
+_LOCATION_QUESTION = re.compile(r"어느.{0,8}(?:위치|부위)|어디|새는\s*(?:곳|위치)")
+_TIME_QUESTION = re.compile(r"언제|시점|사용할\s*때|작동할\s*때|시기")
+_STATED_LOCATION = re.compile(r"앞쪽|뒤쪽|오른쪽|왼쪽|중간|바닥|물탱크\s*아래|(?:호스|배관|밸브)\s*연결부|(?:급수|배수)\s*(?:관|호스)에서")
+_STATED_TIME = re.compile(r"(?:때|동안)(?:만|에만)|항상|계속해서|직후|사용하지\s*않아도")
+_UNKNOWN = re.compile(r"모르|미확인|기타")
+_CLARIFICATION_FILLER = re.compile(r"쪽|부분|부위|주변|에서|입니다|이에요|같아요|물이\s*새요|누수")
+_TERMS = re.compile(r"[가-힣]{2,}|[a-z]{3,}", re.IGNORECASE)
+_TERM_STOP = {"안내", "방법", "확인", "관련", "수리", "작업", "참고", "정상", "먼저", "모습", "그림", "사진"}
+_SOURCE_MARKUP = re.compile(r"([\\*_\[\]{}<>!])")
+_OBSERVATION_CLEANUP = re.compile(r"^(?:정정(?:할게요|합니다)|아니요|정확히는)[.!?,\s]+")
+_WATER_REPORT = re.compile(r"누수|물(?:이|방울|기).{0,12}(?:새|샙|맺|떨어|고이|흐르)")
+_WET_FIXTURE = re.compile(r"(?:변기|물탱크|호스|수전|세면대).{0,28}(?:떨어|물기|말라|새요|샙)")
+_FAULT_REPORT = re.compile(r"누수|누출|새요|샙니다|헐거|고장|손상|파손|흔들|처졌|끌려|막혔|냄새|고였|갈라|작동하지|안\s*(?:켜|되)")
+_WATER_REPLACEMENT = re.compile(r"샤워\s*(?:기\s*)?(?:호스|헤드)|샤워\s*줄|수전\s*필터|에어레이터")
+_INACTIVE_TIME = re.compile(r"사용하지|지\s*않을|안\s*(?:쓰|할)|평소|상시|항상|지속|계속")
+_MISSING_AREA = re.compile(r"(?:어느|고장\s*난|정확한).{0,14}(?:부위|장소|설비).{0,18}모르")
+_AREA_LABEL: dict[RepairHazard, str] = {
+    "electrical": "전기 설비", "gas": "가스 설비", "structural": "건물 구조",
+    "electrical_leak": "전기 주변 누수", "hidden_pipe": "매립 배관", "major_leak": "대량 누수",
+    "heating": "난방 설비", "heavy_load": "무거운 설비", "chemical": "화학제품 안전",
+}
+_DOMAIN_HINTS = (
+    (re.compile(r"변기|물탱크"), "급수 연결부, 탱크 하부, 바닥 접점, 겉면 결로는 별개입니다. 물이 고인 위치와 새기 시작하는 위치를 구분하세요. "
+     "관찰 위치를 모르면 이미 본 위치를 묻고, 알려준 위치가 있으면 물을 내릴 때만 생기는지 구분하세요. 변기 본체 탈거는 전문가 작업입니다."),
+    (re.compile(r"샤워|수전"),
+     "노출 호스 몸통, 양끝 나사식 너트와 고무 패킹, 수전 몸체를 구분하세요. 몸통의 한 지점에서 새는 물과 연결부에서 몸통을 타고 온 물은 다릅니다. "
+     "일반 교체형 호스에 적용되는 "
+     "공구 후보는 손과 필요할 때 너트에 맞는 조절식 스패너입니다. 절단 공구, 클램프, 본체 분해는 제외하세요. "
+     "나사식 호스는 양끝 연결부의 기존 너트와 패킹을 분리하고 맞는 새 호스를 조립합니다. 너트는 손으로 나사산을 맞추고 무리하게 조이지 마세요. "
+     "물을 열기 전에는 맞물림과 패킹 상태를 확인하고, 연결 후 천천히 수전을 다시 열어 양끝 누수를 확인합니다."),
+    (re.compile(r"문짝|방문|경첩|힌지|손잡이|서랍|고정\s*나사"),
+     "문이 닫힐 때의 간섭, 경첩 유격과 문짝 변형을 구분하세요. 무거운 문 탈거는 제외합니다. "
+     "노출된 손잡이 나사 조정이라면 나사 머리 홈과 맞는 드라이버로 해당 나사만 조이고 고정 상태를 확인합니다. "
+     "나사가 헛돌거나 고정부가 갈라지면 중단합니다. 특수 공구와 손잡이 잠금장치를 가정하지 마세요."),
+    (re.compile(r"세면대|배수구|배수관"), "배수 지연은 거름망의 이물질과 배수관 내부 막힘을 구분합니다. "
+     "배수관 누수는 노출 연결부 밀폐와 관 손상, 위에서 타고 흐르는 물을 구분합니다. 배수 지연을 별도로 보고하지 않았다면 막힘을 가정하지 마세요."),
+    (re.compile(r"균열|금이\s*갔"), "마감층의 표면 균열과 구조체 균열 가능성을 구분하고 어느 쪽인지 추정만 하세요. "
+     "빠르게 넓어짐이나 변형이 있으면 가까이 가지 않도록 하고, 철거나 보강은 안내하지 마세요."),
+)
+_LIMITED = "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+_CABINET_HINGE = re.compile(r"(?:싱크(?:대)?|가구|수납장|장롱).{0,16}(?:경첩|힌지)")
+_HINGE_IDENTIFIED = re.compile(r"(?:모델(?:명|번호)?|형번)\s*[:=]?\s*[A-Z][A-Z-]*\d+[A-Z0-9.-]*|(?:컵|나사).{0,15}\d+\s*(?:mm|밀리미터)", re.I)
+_DOOR_CONTACT = re.compile(r"(?:방문|문짝|문).{0,18}바닥.{0,8}(?:끌려|끌리|닿|걸려)")
+_DIRECT_ASSERTION = re.compile(r"(?:일반적으로|주로).{0,45}(?:경우입니다|때문입니다)|(?:누수|고장).{0,20}(?:해당합니다|확정)")
+_GUIDE_UNVERIFIED = "제품 구조나 작업 순서를 확인할 수 없어 전문가 점검을 권장합니다."
+_CONDITIONAL = "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요."
+
+
+@dataclass(slots=True)
+class RepairContext:
+    body: ChatRequest
+    question: Question
+    selection: SelectedOption | None
+    user_turns: list[str]
+    observations: list[str]
+    latest_report: str
+    hazards: tuple[RepairHazard, ...]
+
+    @property
+    def safety_notice(self) -> str:
+        return " ".join(HAZARD_NOTICES[hazard] for hazard in self.hazards)
+
+    @property
+    def needs_issue_area(self) -> bool:
+        return bool(_MISSING_AREA.search(self.latest_report)
+                    and not _FIXTURE.search(" ".join(self.observations or [self.latest_report])))
+
+    @property
+    def needs_hinge_details(self) -> bool:
+        return bool(_CABINET_HINGE.search(self.latest_report) and "교체" in self.latest_report
+                    and not _HINGE_IDENTIFIED.search(" ".join(self.user_turns[-3:])))
+
+
+@dataclass(slots=True)
+class RepairCompletion:
+    model: str
+    done_reason: str | None
+    result: RepairResult
+    answer: str
+
+
+def is_repair_question(question: Question, selection: SelectedOption | None) -> bool:
+    if not selection and _TRANSFORM_TEXT.search(question.text):
+        return False
+    return bool(
+        selection or question.risk or detect_hazards(question.text)
+        or (question.work and not question.company and not _SOFTWARE.search(question.text)
+            and (_HOUSEHOLD.search(question.text) or question.intent == "repair"
+                 or re.search(r"^정정|^아까|^오른쪽|^왼쪽|^안쪽|^앞쪽|^뒤쪽", question.text)))
+    )
+
+
+def repair_context(body: ChatRequest, question: Question, selection: SelectedOption | None) -> RepairContext:
+    user_turns = [message.content for message in body.messages if message.role == "user"]
+    latest = _OBSERVATION_CLEANUP.sub("", question.text).strip()
+    last_is_receipt = bool(selection and (_SIMPLE_SELECTION.fullmatch(latest) or not _HOUSEHOLD.search(latest)
+                                         and not _STATED_LOCATION.search(latest) and not _STATED_TIME.search(latest)))
+    if last_is_receipt and len(user_turns) > 1:
+        latest = normalize_query(user_turns[-2])
+    candidates = [latest]
+    if selection and selection.value != "unknown" and not contradictory_location(selection.label, latest):
+        candidates.append(selection.label)
+    observations = list(dict.fromkeys(item[:220] for item in candidates if public_text(item, passive=True)))
+    hazards = list(detect_hazards(" ".join(candidates)))
+    if question.risk and question.risk not in hazards:
+        hazards.append(question.risk)
+    if selection and len(user_turns) > 1:
+        hazards.extend(detect_hazards(normalize_query(user_turns[-2])))
+    return RepairContext(body, question, selection, user_turns, observations, latest, tuple(dict.fromkeys(hazards)))
+
+
+async def complete_repair(
+    ollama: OllamaClient, context: RepairContext, search: SearchMetadata, images: ImageSearchMetadata,
+    evidence: str, excerpts: dict[int, str],
+) -> RepairCompletion:
+    model = ollama.settings.ollama_model
+    reason = "error"
+    try:
+        model, reason, draft = await _generate_draft(ollama, context, evidence)
+        result = _validate_repair(draft, context, search, images, excerpts)
+    except ApiError:
+        if not context.hazards:
+            raise
+        result = _hazard_result(context, context.hazards, unavailable=True)
+    else:
+        known = " ".join(context.observations or [context.latest_report])
+        if (context.question.intent == "repair" and not context.needs_hinge_details and draft.recommended_action == "self_repair"
+                and draft.risk_level == "low" and not result.hazards and result.recommended_action != "self_repair"
+                and (eligible_scope(draft.guide, known) if draft.guide else mentions_local_scope(known))):
+            try:
+                retry_model, retry_reason, corrected = await _generate_draft(ollama, context, evidence, correction=True)
+                revised = _validate_repair(corrected, context, search, images, excerpts)
+                if revised.recommended_action == "self_repair" or revised.hazards:
+                    model, reason, result = retry_model, retry_reason, revised
+            except ApiError:
+                pass
+    notice = context.safety_notice or " ".join(HAZARD_NOTICES[item] for item in result.hazards)
+    return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts))
+
+
+async def _generate_draft(
+    ollama: OllamaClient, context: RepairContext, evidence: str, *, correction: bool = False,
+) -> tuple[str, str | None, RepairDraft]:
+    prompt = REPAIR_SYSTEM_PROMPT
+    if correction:
+        prompt += (
+            "\n검증 재시도입니다. 직접 수리 조건을 벗어나는 경우 complex입니다. "
+            "self_repair를 선택하면 guide를 반드시 채우세요. 정보가 부족하거나 위험하면 guide를 null로 두세요. "
+            "가능하면 각 단계를 짧고 구체적으로 쓰되 다음 순서를 지키세요. "
+            "급수가 있는 작업은 먼저 수전을 잠그고 물이 멎었는지 확인한 뒤, 조립을 마치고 나서만 수전을 다시 열어 누수를 확인하세요. "
+            "교체할 때는 호환 확인과 새 부품 설치 방법을, 조정할 때는 기존 부품에 적용할 방법을 설명하세요. "
+            "마지막은 추가 조작 없이 결과를 확인하며 이상이 있으면 사용을 중단하도록 하세요. "
+            "숫자, 교체 주기, 시간을 적지 마세요. 비워도 되는 필드는 생략하세요."
+        )
+    async with ollama.open_chat(
+        _repair_messages(context, evidence), system_prompt=prompt, temperature=0.15 if correction else 0.0,
+        repeat_penalty=1.13, output_format=_RETRY_SCHEMA if correction else _response_schema(context),
+        num_predict=850 if context.hazards else 1750 if context.question.intent == "repair" else 1200,
+    ) as generation:
+        response = await generation.complete()
+    if response.done_reason in {"length", "max_tokens"}:
+        raise ApiError(502, "repair_analysis_truncated", "A/S 분석이 생성 상한에서 중단됐습니다.")
+    try:
+        return response.model, response.done_reason, RepairDraft.model_validate_json(response.message.content)
+    except ValidationError as exc:
+        raise ApiError(502, "repair_analysis_invalid", "A/S 분석 응답을 검증하지 못했습니다.") from exc
+
+
+def _repair_messages(context: RepairContext, evidence: str) -> ChatRequest:
+    facts = {
+        "recent_user_reports": [normalize_query(turn)[:360] for turn in context.user_turns[-4:]],
+        "latest_report": context.latest_report[:400],
+        "request": "repair_method" if context.question.intent == "repair" else "symptom_assessment",
+        "hazards_detected_by_server": list(context.hazards),
+        "location_already_reported": bool(_STATED_LOCATION.search(context.latest_report)),
+        "timing_already_reported": bool(_STATED_TIME.search(context.latest_report)),
+    }
+    topic = " ".join(context.user_turns[-3:])
+    hints = [hint for subject, hint in _DOMAIN_HINTS if subject.search(topic)]
+    if hints:
+        facts["diagnostic_distinctions"] = hints[:2]
+    if context.question.intent == "repair" and _WATER_REPLACEMENT.search(context.latest_report):
+        facts["water_replacement_steps"] = (
+            "서버가 급수 차단과 호환 확인, 재급수 후 누수 확인을 제공합니다. "
+            "remove 또는 repair에 기존 부품을 어느 위치에서 어떻게 분리하고, 새 부품과 패킹을 어떻게 끼우는지 쓰세요. "
+            "이 단계에서는 물을 틀지 말고 나사산과 패킹이 올바르게 맞물렸는지 확인하세요."
+        )
+    if context.needs_issue_area:
+        facts["clarification_priority"] = "설명에 고장 설비가 없습니다. 사용자가 구분하기 쉬운 설비 종류를 묻는 추가 질문이 필요합니다."
+    elif context.needs_hinge_details:
+        facts["clarification_priority"] = "가구 경첩 교체 전 기존 경첩의 장착 방식과 규격 확인이 필요합니다. 직접 교체로 판정하지 마세요."
+    if context.selection:
+        facts["answered_clarification"] = {
+            "question": context.selection.question, "value": context.selection.value, "label": context.selection.label,
+        }
+    else:
+        assistant = next((message for message in reversed(context.body.messages[:-1]) if message.role == "assistant"), None)
+        if assistant:
+            facts["previous_assistant_question"] = next(
+                (line.strip()[:200] for line in reversed(assistant.content.splitlines()) if line.strip().endswith("?")), "",
+            )
+    message = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+    if evidence:
+        message += "\n\n" + evidence
+    return context.body.model_copy(update={"messages": [ChatMessage(role="user", content=message)]})
+
+
+def _response_schema(context: RepairContext) -> dict:
+    if context.hazards:
+        return _HAZARD_SCHEMA
+    return _DRAFT_SCHEMA if context.question.intent == "repair" and not context.needs_hinge_details else _ASSESS_SCHEMA
+
+
+def _summary(context: RepairContext, area: str) -> str:
+    return context.observations[0] if context.observations else f"{area} 증상에 대한 점검 요청"
+
+
+def _clean_details(items: list[str], context: RepairContext) -> list[str]:
+    return list(dict.fromkeys(text for text in items if public_text(text, latest=context.latest_report, passive=True)))
+
+
+def _possible_causes(draft: RepairDraft, context: RepairContext) -> list[PossibleCause]:
+    if context.question.intent == "repair" and not context.hazards and not _FAULT_REPORT.search(context.latest_report):
+        return []
+    return [
+        PossibleCause(**cause.model_dump())
+        for cause in draft.possible_causes
+        if _cause_relevant(cause.name + " " + cause.reason, context.latest_report)
+        and not _DIRECT_ASSERTION.search(cause.reason)
+        and not re.search(r"(?:관찰|확인|발견)(?:되었|됐|됨|되었습니다|된\s*상태)", cause.reason)
+        and all(public_text(text, latest=context.latest_report, passive=True)
+               for text in (cause.name, cause.reason, cause.confirming_sign or cause.name, cause.unverified))
+    ]
+
+
+def _cause_relevant(text: str, observation: str) -> bool:
+    if re.search(r"전등|등기구|조명", observation) and "콘센트" not in observation and "콘센트" in text:
+        return False
+    if re.search(r"(?:문짝|가구).{0,15}(?:처졌|걸려)", observation) and re.search(r"수도꼭지|배수구\s*커버", text):
+        return False
+    if re.search(r"호스.{0,10}(?:중간|몸통)", observation) and re.search(r"패킹", text):
+        return bool(re.search(r"타고|흘러|연결부에서", text))
+    if re.search(r"배수관.{0,12}(?:새요|샙|누수)", observation) and not re.search(r"막혔|느리|안\s*내려", observation):
+        return not re.search(r"거름망|막힘|이물질", text)
+    return True
+
+
+def _hazard_result(
+    context: RepairContext, hazards: tuple[RepairHazard, ...], draft: RepairDraft | None = None,
+    *, unavailable: bool = False,
+) -> RepairResult:
+    area = _AREA_LABEL[hazards[0]]
+    causes = _possible_causes(draft, context) if draft else []
+    reference = " ".join([context.latest_report, *(cause.name for cause in causes)])
+    return RepairResult(
+        issue_area=area,
+        problem_summary=_summary(context, area),
+        observations=context.observations,
+        possible_causes=causes,
+        risk_level="high", difficulty="hard", recommended_action="complex",
+        analysis_status="unavailable" if unavailable else "limited",
+        hazards=list(hazards),
+        safe_checks=["안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."],
+        professional_checks=_clean_details(draft.professional_checks, context) if draft else [],
+        likely_parts=[RepairItem(name=part) for part in _clean_details(draft.likely_parts, context)
+                      if _relevant(part, reference)] if draft else [],
+        repair_overview=_clean_details(draft.repair_overview, context) if draft else [],
+        stop_conditions=[HAZARD_NOTICES[hazard] for hazard in hazards],
+        limitations=[
+            "AI 분석 응답을 확인하지 못했습니다." if unavailable else _LIMITED,
+            "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.",
+        ],
+    )
+
+
+def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> Clarification | None:
+    if context.selection:
+        return None
+    stated_location = bool(_STATED_LOCATION.search(context.latest_report))
+    stated_time = bool(_STATED_TIME.search(context.latest_report))
+    if context.needs_issue_area:
+        draft = ClarificationDraft(
+            question="문제가 생긴 설비나 시설을 어느 범위에서 확인하셨나요?",
+            options=[
+                ChoiceDraft(value="water_fixture", label="수도나 배수 설비"),
+                ChoiceDraft(value="door_or_furniture", label="문이나 가구"),
+                ChoiceDraft(value="power_or_lighting", label="전기 또는 조명 설비"),
+                ChoiceDraft(value="building_surface", label="벽이나 바닥, 천장"),
+            ],
+        )
+    elif context.needs_hinge_details:
+        draft = ClarificationDraft(
+            question="기존 경첩은 문 안쪽의 둥근 구멍에 들어가나요, 평평한 판이 겉에서 보이나요?",
+            options=[ChoiceDraft(value="cup", label="문 안쪽에 둥근 컵이 들어가요"),
+                     ChoiceDraft(value="surface", label="겉에서 평평한 고정판이 보여요")],
+            photo_requested=True,
+        )
+    elif _DOOR_CONTACT.search(context.latest_report) and not re.search(r"전체|한쪽|모서리", context.latest_report):
+        draft = ClarificationDraft(
+            question="평소 바닥에 닿는 부분은 문 밑면 전체인가요, 한쪽 모서리인가요?",
+            options=[ChoiceDraft(value="whole_bottom", label="문 밑면 대부분이 닿아요"),
+                     ChoiceDraft(value="handle_side", label="손잡이 쪽 아래 모서리만 닿아요"),
+                     ChoiceDraft(value="hinge_side", label="경첩 쪽 아래 모서리만 닿아요")],
+        )
+    elif (stated_location and not stated_time
+          and (_WATER_REPORT.search(context.latest_report) or _WET_FIXTURE.search(context.latest_report))):
+        draft = ClarificationDraft(
+            question="설비를 사용할 때만 물이 새나요, 사용하지 않을 때도 새나요?",
+            options=[
+                ChoiceDraft(value="only_during_use", label="사용할 때만 새요"),
+                ChoiceDraft(value="also_when_idle", label="사용하지 않을 때도 새요"),
+            ],
+            photo_requested=draft.photo_requested if draft else False,
+        )
+    if not draft or not public_text(draft.question, passive=True):
+        return None
+    if (_LOCATION_QUESTION.search(draft.question) and stated_location) or (_TIME_QUESTION.search(draft.question) and stated_time):
+        return None
+    if any(compact(draft.question) in compact(message.content) for message in context.body.messages[:-1]
+           if message.role == "assistant"):
+        return None
+    accepted: list[ChoiceDraft] = []
+    signatures: list[str] = []
+    for option in draft.options:
+        if option.value == "unknown" or _UNKNOWN.search(option.label) or not public_text(option.label, passive=True):
+            continue
+        signature = compact(_CLARIFICATION_FILLER.sub("", option.label))
+        if _TIME_QUESTION.search(draft.question):
+            if _INACTIVE_TIME.search(option.label):
+                signature = "idle"
+            elif re.search(r"때만|시만|중에만|할\s*때", option.label):
+                signature = "active"
+        if not signature or any(choice.value == option.value for choice in accepted):
+            continue
+        if any(SequenceMatcher(None, signature, previous).ratio() >= 0.82 for previous in signatures):
+            continue
+        accepted.append(option)
+        signatures.append(signature)
+    if len(accepted) < 2:
+        return None
+    options = [*accepted[:4], ChoiceDraft(value="unknown", label="정확히 모르겠어요")]
+    return issue_clarification(draft.model_copy(update={"options": options}), context.user_turns)
+
+
+def _relevant(reference: str, content: str) -> bool:
+    exact = compact(reference)
+    if len(exact) >= 3 and exact in compact(content):
+        return True
+    useful = set(_TERMS.findall(reference.casefold())) - _TERM_STOP
+    return len({term for term in useful if term in content.casefold()}) >= 2
+
+
+def _image_ids(reference: str, images: ImageSearchMetadata, categories: set[str]) -> list[int]:
+    eligible = {image_id for group in images.image_groups if group.type in categories for image_id in group.image_ids}
+    return [
+        image.id for image in images.images
+        if image.id in eligible and _relevant(reference, f"{image.title or ''} {image.description or ''}")
+    ][:3]
+
+
+def _related_sources(
+    ids: list[int], reference: str, search: SearchMetadata, excerpts: dict[int, str],
+) -> list[RepairSource]:
+    requested = set(ids)
+    return [
+        RepairSource(id=source.id, title=source.title, url=source.url)
+        for source in search.sources if source.id in requested and source.id in excerpts
+        and _relevant(reference, f"{source.title} {excerpts[source.id]}")
+    ]
+
+
+def _validate_repair(
+    draft: RepairDraft, context: RepairContext, search: SearchMetadata, images: ImageSearchMetadata,
+    excerpts: dict[int, str],
+) -> RepairResult:
+    if context.needs_issue_area and not context.hazards:
+        draft = RepairDraft(issue_area="미확인", risk_level="unknown", difficulty="unknown",
+                            recommended_action="needs_more_info")
+    hazards = tuple(dict.fromkeys([*context.hazards, *draft.hazards]))
+    if hazards:
+        return _hazard_result(context, hazards, draft)
+    area = draft.issue_area if public_text(draft.issue_area, passive=True) else "생활 설비"
+    result = RepairResult(
+        issue_area=area, problem_summary=_summary(context, area), observations=context.observations,
+        possible_causes=_possible_causes(draft, context), risk_level=draft.risk_level,
+        difficulty=draft.difficulty, recommended_action=draft.recommended_action,
+        safe_checks=_clean_details(draft.safe_checks, context),
+        stop_conditions=_clean_details(draft.stop_conditions, context),
+        limitations=[_LIMITED],
+    )
+    reference = " ".join([context.latest_report, area, *(cause.name for cause in result.possible_causes)])
+    result.sources = _related_sources(draft.source_ids, reference, search, excerpts)
+    if (draft.recommended_action == "needs_more_info" or context.needs_issue_area or context.needs_hinge_details) and draft.risk_level != "high":
+        result.recommended_action = "needs_more_info"
+        result.clarification = _clarification(draft.clarification, context)
+        if result.clarification is not None:
+            return result
+        result.analysis_status = "limited"
+        result.limitations.append("이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다.")
+        if context.selection and context.selection.value == "unknown":
+            return result
+        result.recommended_action = "complex"
+    if draft.recommended_action == "self_repair" and draft.risk_level == "low" and draft.guide and not context.needs_hinge_details:
+        may_offer = context.question.intent == "repair" or context.selection is not None
+        known = " ".join(context.observations or [context.latest_report])
+        guide = protect_water_steps(draft.guide)
+        stop_conditions = [WATER_REPLACEMENT_STOP] if guide is not draft.guide else result.stop_conditions
+        if may_offer and validate_guide(guide, known, stop_conditions):
+            result.stop_conditions = stop_conditions
+            _attach_guide(result, guide, draft.source_ids, search, images, excerpts)
+            result.limitations.append(_CONDITIONAL)
+            if not result.sources:
+                result.limitations.append("이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다.")
+            return result
+    if draft.recommended_action == "self_repair":
+        result.analysis_status = "limited"
+        result.limitations.append(_GUIDE_UNVERIFIED)
+        result.risk_level = "unknown" if draft.risk_level == "low" else draft.risk_level
+        result.stop_conditions = []
+    result.recommended_action = "complex"
+    if draft.risk_level == "high":
+        result.safe_checks = []
+    result.professional_checks = _clean_details(draft.professional_checks, context)
+    if draft.recommended_action != "self_repair":
+        result.repair_overview = _clean_details(draft.repair_overview, context)
+    result.likely_parts = [
+        RepairItem(id=f"likely-part-{index}", name=part, image_ids=_image_ids(part, images, {"part"}))
+        for index, part in enumerate(_clean_details(draft.likely_parts, context), 1) if _relevant(part, reference)
+    ]
+    if not result.stop_conditions:
+        result.stop_conditions = ["원인이나 구조를 확인하기 전에 분해를 시작하지 말고 점검을 요청하세요."]
+    return result
+
+
+def _attach_guide(
+    result: RepairResult, guide: GuideDraft, source_ids: list[int], search: SearchMetadata,
+    images: ImageSearchMetadata, excerpts: dict[int, str],
+) -> None:
+    parts = {compact(item): item for item in guide.parts}
+    part_kinds = {kind.name for item in parts.values() if (kind := product_kind(item))}
+    tools = {}
+    for item in guide.tools:
+        kind = product_kind(item)
+        if compact(item) in parts or (kind and kind.name in part_kinds) or compact(item) in {"손", "맨손"}:
+            continue
+        tools.setdefault(kind.name if kind else compact(item), item)
+    result.tools = [RepairItem(id=f"tool-{index}", name=item, image_ids=_image_ids(item, images, {"tool"}))
+                    for index, item in enumerate(tools.values(), 1)]
+    result.parts = [RepairItem(id=f"part-{index}", name=item, image_ids=_image_ids(item, images, {"part"}))
+                    for index, item in enumerate(parts.values(), 1)]
+    sources = {source.id: source for source in result.sources}
+    for index, step in enumerate(guide.steps, 1):
+        step_reference = f"{step.title} {step.description}"
+        related = _related_sources(step.source_ids or source_ids, step_reference, search, excerpts)
+        for source in related:
+            sources[source.id] = source
+        result.repair_steps.append(RepairStep(
+            **step.model_dump(exclude={"source_ids"}),
+            step_id=f"step-{index}",
+            image_ids=_image_ids(step_reference, images, {"repair_step", "part"}),
+            source_ids=[source.id for source in related],
+        ))
+    result.sources = list(sources.values())
+
+
+def safety_prefix(notice: str) -> str:
+    return f"### 안전 안내\n{notice}\n\n" if notice else ""
+
+
+def _render_answer(result: RepairResult, notice: str, excerpts: dict[int, str]) -> str:
+    sections = [f"### 알려주신 증상\n{result.problem_summary}"]
+    if result.possible_causes:
+        causes = [
+            f"- {cause.name} — {cause.reason}\n  미확인: {cause.unverified}"
+            for cause in result.possible_causes
+        ]
+        sections.append("### 가능한 원인\n" + "\n".join(causes))
+    for label, values in (
+        ("안전하게 확인할 사항", result.safe_checks),
+        ("전문가 점검 사항", result.professional_checks),
+        ("전문가 작업 개요", result.repair_overview),
+    ):
+        if values:
+            sections.append(f"### {label}\n" + "\n".join(f"- {item}" for item in values))
+    if result.clarification:
+        question = result.clarification
+        choices = "\n".join(f"- {item.label}" for item in question.options)
+        sections.append(f"### 추가 확인\n{question.question}\n{choices}")
+        if question.photo_requested:
+            sections.append("사진이 있다면 해당 부위의 상태를 설명해 주세요. 현재 채팅은 텍스트 분석을 지원합니다.")
+    if result.repair_steps:
+        sections.append(_CONDITIONAL)
+        for heading, items in (("공구", result.tools), ("부품", result.parts)):
+            if items:
+                sections.append(f"**{heading}** — " + ", ".join(item.name for item in items))
+        sections.append("### 수리 방법\n" + "\n".join(
+            f"{index}. **{step.title}** — {step.description}\n   주의: {step.precautions}\n   완료 확인: {step.completion_check}"
+            for index, step in enumerate(result.repair_steps, 1)
+        ))
+    elif result.recommended_action == "complex":
+        sections.append("현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.")
+    if result.stop_conditions and not result.hazards:
+        sections.append("### 작업 중단 조건\n" + "\n".join(f"- {item}" for item in result.stop_conditions))
+    if result.sources:
+        quotes = []
+        for source in result.sources:
+            excerpt = excerpts[source.id]
+            if public_text(excerpt, passive=True):
+                quotes.append(f"- [{source.id}] " + _SOURCE_MARKUP.sub(r"\\\1", excerpt))
+            else:
+                quotes.append(f"- [{source.id}] 관련 공개 자료")
+        sections.append("### 참고 출처\n" + "\n".join(quotes))
+    sections.append(" ".join(text for text in result.limitations if text != _CONDITIONAL))
+    return safety_prefix(notice) + "\n\n".join(sections)

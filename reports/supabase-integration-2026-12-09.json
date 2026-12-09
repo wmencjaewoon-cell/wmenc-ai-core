@@ -1,0 +1,576 @@
+{
+  "metadata_check": {
+    "checked_at": "2026-12-09T10:09:06+09:00",
+    "read_scope": "publishable anonymous API metadata, table HEAD limit=0, no counts or rows",
+    "same_project_as_legacy_env": true,
+    "openapi": {
+      "status": 401,
+      "api_definitions": {}
+    },
+    "projections": [
+      {
+        "table": "profiles",
+        "projection": [
+          "id",
+          "display_name",
+          "role",
+          "status",
+          "user_type",
+          "business_verified",
+          "store_verification_status"
+        ],
+        "http": 200
+      },
+      {
+        "table": "user_regions",
+        "projection": [
+          "id",
+          "user_id",
+          "region_name",
+          "latitude",
+          "longitude",
+          "verified",
+          "created_at"
+        ],
+        "http": 200
+      },
+      {
+        "table": "user_region_settings",
+        "projection": [
+          "user_id",
+          "active_region_id",
+          "radius_km",
+          "updated_at"
+        ],
+        "http": 200
+      },
+      {
+        "table": "user_homes",
+        "projection": [
+          "id",
+          "user_id",
+          "is_default"
+        ],
+        "http": 401,
+        "without_projection_http": 401
+      },
+      {
+        "table": "stores",
+        "projection": [
+          "id"
+        ],
+        "http": 404,
+        "without_projection_http": 404
+      },
+      {
+        "table": "store_verification_requests",
+        "projection": [
+          "id",
+          "user_id",
+          "status"
+        ],
+        "http": 200
+      },
+      {
+        "table": "store_staff_members",
+        "projection": [
+          "store_user_id",
+          "staff_user_id",
+          "role",
+          "status"
+        ],
+        "http": 200
+      },
+      {
+        "table": "store_projects",
+        "projection": [
+          "id"
+        ],
+        "http": 200
+      },
+      {
+        "table": "listings",
+        "projection": [
+          "id",
+          "author_id",
+          "category",
+          "title",
+          "price_text",
+          "status"
+        ],
+        "http": 200
+      },
+      {
+        "table": "listing_images",
+        "projection": [
+          "id",
+          "listing_id",
+          "image_path",
+          "sort_order"
+        ],
+        "http": 200
+      },
+      {
+        "table": "chat_rooms",
+        "projection": [
+          "id",
+          "listing_id",
+          "store_user_id"
+        ],
+        "http": 200
+      },
+      {
+        "table": "chat_messages",
+        "projection": [
+          "id",
+          "room_id",
+          "sender_id"
+        ],
+        "http": 200
+      },
+      {
+        "table": "push_tokens",
+        "projection": [
+          "user_id",
+          "token",
+          "platform",
+          "installation_id"
+        ],
+        "http": 200
+      },
+      {
+        "table": "as_ai_analyses",
+        "projection": [
+          "id",
+          "user_id",
+          "status",
+          "result",
+          "linked_request_id"
+        ],
+        "http": 401,
+        "without_projection_http": 401
+      },
+      {
+        "table": "as_ai_media",
+        "projection": [
+          "analysis_id",
+          "sort_order",
+          "path",
+          "mime_type",
+          "bytes"
+        ],
+        "http": 401,
+        "without_projection_http": 401
+      },
+      {
+        "table": "as_repair_guides",
+        "projection": [
+          "key",
+          "status",
+          "reviewed_at"
+        ],
+        "http": 401,
+        "without_projection_http": 401
+      },
+      {
+        "table": "as_requests",
+        "projection": [
+          "id",
+          "status"
+        ],
+        "http": 200
+      },
+      {
+        "table": "as_request_media",
+        "projection": [
+          "request_id",
+          "sort_order"
+        ],
+        "http": 200
+      },
+      {
+        "table": "as_analysis_reports",
+        "projection": [
+          "request_id",
+          "user_id",
+          "model",
+          "report"
+        ],
+        "http": 200
+      }
+    ]
+  },
+  "runtime_check": {
+    "measured_at": "2026-12-09T10:25:01+09:00",
+    "checks": [
+      {
+        "name": "health",
+        "passed": true,
+        "status": 200,
+        "response": {
+          "status": "ok",
+          "server": "ok",
+          "ollama": {
+            "status": "ok",
+            "version": "0.40.21"
+          }
+        }
+      },
+      {
+        "name": "swagger",
+        "passed": true,
+        "status": 200,
+        "context_security": [
+          {
+            "SupabaseBearer": []
+          }
+        ],
+        "chat_security": [
+          {
+            "SupabaseBearer": []
+          },
+          {}
+        ]
+      },
+      {
+        "name": "context_requires_bearer",
+        "passed": true,
+        "status": 401,
+        "response": {
+          "error": {
+            "code": "auth_required",
+            "message": "로그인한 사용자의 Supabase 액세스 토큰이 필요합니다."
+          }
+        }
+      },
+      {
+        "name": "personal_chat_requires_bearer",
+        "passed": true,
+        "status": 401,
+        "response": {
+          "error": {
+            "code": "auth_required",
+            "message": "로그인한 사용자의 Supabase 액세스 토큰이 필요합니다."
+          }
+        }
+      },
+      {
+        "name": "anonymous_ollama_stream",
+        "passed": true,
+        "status": 200,
+        "seconds": 0.986,
+        "response": {
+          "type": "done",
+          "model": "qwen3-vl:8b-instruct",
+          "done_reason": "stop",
+          "answer": "안녕하세요, 우명건축의 AI 어시스턴트 WM AI입니다. 건축 관련 문의나 도움이 필요하시면 언제든지 말씀해 주세요!",
+          "search_used": false,
+          "search_status": "skipped",
+          "search_query": null,
+          "sources": [],
+          "image_search_used": false,
+          "image_search_status": "skipped",
+          "image_queries": [],
+          "images": [],
+          "image_groups": [],
+          "product_search_used": false,
+          "product_search_status": "skipped",
+          "product_queries": [],
+          "products": [],
+          "product_groups": [],
+          "repair_result": null
+        },
+        "events": 3
+      },
+      {
+        "name": "anonymous_repair_stream",
+        "passed": true,
+        "status": 200,
+        "seconds": 10.856,
+        "response": {
+          "type": "done",
+          "model": "qwen3-vl:8b-instruct",
+          "done_reason": "stop",
+          "answer": "### 알려주신 증상\n변기에서 물이 새요.\n\n### 가능한 원인\n- 급수 연결부 누수 — 급수관이 변기 본체에 부착된 부분에서 물이 새는 경우입니다. 일반적으로 탱크와 변기 사이의 연결부 또는 급수관 자체가 손상되었을 수 있습니다.\n  미확인: 사용자가 관찰한 누수 위치가 급수 연결부인지 확인되지 않았습니다.\n- 탱크 하부 누수 — 탱크 내부의 물이 탱크 하부에서 새어 나오는 경우입니다. 일반적으로 배관, 밸브, 또는 고정 부품에 문제가 있을 수 있습니다.\n  미확인: 사용자가 관찰한 누수 위치가 탱크 하부인지 확인되지 않았습니다.\n- 바닥 접점 누수 — 변기 바닥과 바닥 사이의 접합 부분에서 물이 새는 경우입니다. 일반적으로 밀봉재나 고정 부품에 문제가 있을 수 있습니다.\n  미확인: 사용자가 관찰한 누수 위치가 바닥 접점인지 확인되지 않았습니다.\n\n### 추가 확인\n누수가 발생하는 위치를 정확히 알려주세요. 예: 급수관 연결부, 탱크 하부, 바닥 접점 중 어디인가요?\n- 급수 연결부\n- 탱크 하부\n- 바닥 접점\n- 정확히 모르겠어요\n\n사진이 있다면 해당 부위의 상태를 설명해 주세요. 현재 채팅은 텍스트 분석을 지원합니다.\n\n텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다.",
+          "search_used": false,
+          "search_status": "skipped",
+          "search_query": null,
+          "sources": [],
+          "image_search_used": false,
+          "image_search_status": "skipped",
+          "image_queries": [],
+          "images": [],
+          "image_groups": [],
+          "product_search_used": false,
+          "product_search_status": "skipped",
+          "product_queries": [],
+          "products": [],
+          "product_groups": [],
+          "repair_result": {
+            "issue_area": "변기",
+            "problem_summary": "변기에서 물이 새요.",
+            "observations": [
+              "변기에서 물이 새요."
+            ],
+            "possible_causes": [
+              {
+                "name": "급수 연결부 누수",
+                "reason": "급수관이 변기 본체에 부착된 부분에서 물이 새는 경우입니다. 일반적으로 탱크와 변기 사이의 연결부 또는 급수관 자체가 손상되었을 수 있습니다.",
+                "confirming_sign": null,
+                "unverified": "사용자가 관찰한 누수 위치가 급수 연결부인지 확인되지 않았습니다.",
+                "status": "possible"
+              },
+              {
+                "name": "탱크 하부 누수",
+                "reason": "탱크 내부의 물이 탱크 하부에서 새어 나오는 경우입니다. 일반적으로 배관, 밸브, 또는 고정 부품에 문제가 있을 수 있습니다.",
+                "confirming_sign": null,
+                "unverified": "사용자가 관찰한 누수 위치가 탱크 하부인지 확인되지 않았습니다.",
+                "status": "possible"
+              },
+              {
+                "name": "바닥 접점 누수",
+                "reason": "변기 바닥과 바닥 사이의 접합 부분에서 물이 새는 경우입니다. 일반적으로 밀봉재나 고정 부품에 문제가 있을 수 있습니다.",
+                "confirming_sign": null,
+                "unverified": "사용자가 관찰한 누수 위치가 바닥 접점인지 확인되지 않았습니다.",
+                "status": "possible"
+              }
+            ],
+            "risk_level": "low",
+            "difficulty": "easy",
+            "recommended_action": "needs_more_info",
+            "analysis_status": "complete",
+            "hazards": [],
+            "safe_checks": [],
+            "tools": [],
+            "parts": [],
+            "repair_steps": [],
+            "estimated_time": null,
+            "estimated_cost": null,
+            "clarification": {
+              "id": "RdiWCVOuFPUmnYxykXxwkl4Z",
+              "question": "누수가 발생하는 위치를 정확히 알려주세요. 예: 급수관 연결부, 탱크 하부, 바닥 접점 중 어디인가요?",
+              "options": [
+                {
+                  "value": "water_source_connection",
+                  "label": "급수 연결부",
+                  "id": "WyJSZGlXQ1ZPdUZQVW1uWXh5a1h4d2tsNFoiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsnbjqsIDsmpQ_Iiwid2F0ZXJfc291cmNlX2Nvbm5lY3Rpb24iLCLquInsiJgg7Jew6rKw67aAIl0.x8CgcrafpgQunESIgWeAGPwbBfNRELdRVzWA_daCxuU"
+                },
+                {
+                  "value": "tank_bottom",
+                  "label": "탱크 하부",
+                  "id": "WyJSZGlXQ1ZPdUZQVW1uWXh5a1h4d2tsNFoiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsnbjqsIDsmpQ_IiwidGFua19ib3R0b20iLCLtg7Htgawg7ZWY67aAIl0.DNxAZ6bIflS6BfSrXB7AvDKO589osSOrZveCEyC582g"
+                },
+                {
+                  "value": "floor_joint",
+                  "label": "바닥 접점",
+                  "id": "WyJSZGlXQ1ZPdUZQVW1uWXh5a1h4d2tsNFoiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsnbjqsIDsmpQ_IiwiZmxvb3Jfam9pbnQiLCLrsJTri6Ug7KCR7KCQIl0.ARWGKd619PytyrLct5QCf5NcerDTOXwolwOvJoALl-4"
+                },
+                {
+                  "value": "unknown",
+                  "label": "정확히 모르겠어요",
+                  "id": "WyJSZGlXQ1ZPdUZQVW1uWXh5a1h4d2tsNFoiLCJoRFVINU1PcUJkSDNVLUh5SWoyOGNKTXl2TU12ei14X0hNUlY1ODc1bURBIiwi64iE7IiY6rCAIOuwnOyDne2VmOuKlCDsnITsuZjrpbwg7KCV7ZmV7Z6IIOyVjOugpOyjvOyEuOyalC4g7JiIOiDquInsiJjqtIAg7Jew6rKw67aALCDtg7Htgawg7ZWY67aALCDrsJTri6Ug7KCR7KCQIOykkSDslrTrlJTsnbjqsIDsmpQ_IiwidW5rbm93biIsIuygle2Zle2eiCDrqqjrpbTqsqDslrTsmpQiXQ.27x88he7cFqm8GQ0fiWJcCqRja0GPSX2TGe0L7zeq38"
+                }
+              ],
+              "photo_requested": true
+            },
+            "professional_checks": [],
+            "likely_parts": [],
+            "repair_overview": [],
+            "stop_conditions": [],
+            "sources": [],
+            "limitations": [
+              "텍스트 설명을 바탕으로 한 추정입니다. 실제 상태와 원인은 현장에서 확인해야 합니다."
+            ]
+          }
+        },
+        "events": 2
+      },
+      {
+        "name": "local_purchase_selected_region",
+        "passed": true,
+        "status": 200,
+        "seconds": 0.002,
+        "response": {
+          "type": "done",
+          "model": "qwen3-vl:8b-instruct",
+          "done_reason": "location_context",
+          "answer": "이번에 선택하신 지역를 검색 기준으로 확인했습니다. 현재 이 기능은 주변 판매점 검색에 사용할 기준 위치 확인까지 지원합니다.",
+          "search_used": false,
+          "search_status": "skipped",
+          "search_query": null,
+          "sources": [],
+          "image_search_used": false,
+          "image_search_status": "skipped",
+          "image_queries": [],
+          "images": [],
+          "image_groups": [],
+          "product_search_used": false,
+          "product_search_status": "skipped",
+          "product_queries": [],
+          "products": [],
+          "product_groups": [],
+          "repair_result": null
+        },
+        "events": 2
+      },
+      {
+        "name": "local_purchase_needs_region",
+        "passed": true,
+        "status": 200,
+        "seconds": 0.001,
+        "response": {
+          "type": "done",
+          "model": "qwen3-vl:8b-instruct",
+          "done_reason": "location_context",
+          "answer": "찾으려는 지역을 선택해 주세요. 로그인 계정의 대표동네도 기준으로 사용할 수 있습니다. 현재 이 기능은 주변 판매점 검색에 사용할 기준 위치 확인까지 지원합니다.",
+          "search_used": false,
+          "search_status": "skipped",
+          "search_query": null,
+          "sources": [],
+          "image_search_used": false,
+          "image_search_status": "skipped",
+          "image_queries": [],
+          "images": [],
+          "image_groups": [],
+          "product_search_used": false,
+          "product_search_status": "skipped",
+          "product_queries": [],
+          "products": [],
+          "product_groups": [],
+          "repair_result": null
+        },
+        "events": 2
+      },
+      {
+        "name": "searxng_web",
+        "passed": true,
+        "status": 200,
+        "seconds": 0.799,
+        "search_status": "partial",
+        "results": 5,
+        "upstream_error": null
+      },
+      {
+        "name": "searxng_images",
+        "passed": true,
+        "status": 200,
+        "seconds": 1.336,
+        "search_status": "partial",
+        "results": 5,
+        "upstream_error": null
+      },
+      {
+        "name": "searxng_products",
+        "passed": null,
+        "status": 200,
+        "seconds": 0.179,
+        "search_status": "error",
+        "results": 0,
+        "upstream_error": null
+      }
+    ],
+    "pid": 59922
+  },
+  "initial_product_route": {
+    "status": 200,
+    "has_results": true,
+    "seconds": 0.707
+  },
+  "unit_tests": {
+    "prior": 46,
+    "added": 31,
+    "passed": 77,
+    "supabase_test_cases": [
+      "test_auth_subject_has_to_match_the_verified_user",
+      "test_authenticated_repair_ndjson_keeps_existing_contract",
+      "test_authenticated_request_uses_project_auth",
+      "test_bad_signature_is_rejected_by_project_auth",
+      "test_bearer_key_or_backend_debug_body_never_appear_in_logs_or_response",
+      "test_chat_without_supabase_configuration",
+      "test_company_access_is_denied_for_customers_and_market_admins",
+      "test_concurrent_accounts_isolate_profile_location_and_cookies",
+      "test_current_location_requires_consent_before_using_it",
+      "test_defensive_owner_check_rejects_unexpected_other_user_row",
+      "test_expired_token_is_an_authentication_error",
+      "test_external_search_rejects_credentials_and_precise_input",
+      "test_general_chat_skips_profile_and_location_and_forwards_no_private_context",
+      "test_inactive_market_user_cannot_read_context",
+      "test_invalid_location_values_and_duplicate_sources",
+      "test_legacy_anon_fallback_and_privileged_keys_rejected",
+      "test_malformed_or_duplicate_authorization_is_not_anonymous",
+      "test_missing_region_does_not_make_up_a_place_or_radius",
+      "test_named_region_precedes_site_and_site_precedes_gps",
+      "test_other_user_and_private_fields_do_not_fall_through_to_model",
+      "test_own_context_has_only_allowed_fields",
+      "test_region_question_streams_only_the_safe_answer",
+      "test_requested_location_priority_and_no_location_forwarding",
+      "test_role_is_not_taken_from_body_headers_or_auth_metadata",
+      "test_stale_active_region_only_falls_back_to_own_first_region",
+      "test_supabase_failure_fails_closed_and_anonymous_chat_still_works",
+      "test_swagger_documents_optional_chat_auth_and_required_context_auth",
+      "test_unauthenticated_private_requests_are_denied",
+      "test_upstream_redirect_never_replays_credentials_to_other_origins",
+      "test_user_id_spoof_is_rejected",
+      "test_wrong_project_does_not_contact_configured_auth"
+    ]
+  },
+  "scope_observed": {
+    "actual_metadata": true,
+    "approved_authenticated_production_test": null,
+    "cross_user_rls": null
+  },
+  "changed_files": [
+    [
+      "app/supabase.py",
+      "요청 단위 Supabase 클라이언트, 프로젝트·만료 검사와 Auth 사용자 검증"
+    ],
+    [
+      "app/user_api.py",
+      "Bearer 의존성, GET /api/v1/user/context와 Swagger 보안 명세"
+    ],
+    [
+      "app/user_context.py",
+      "본인 소유 고정 조회, 마켓 역할과 가게 승인, 대표동네 행정구역 처리"
+    ],
+    [
+      "app/user_schema.py, app/schemas.py",
+      "공개 응답 모델, 선택 위치와 좌표·반경 검증"
+    ],
+    [
+      "app/user_context_chat.py, app/api.py",
+      "본인 정보·위치 질문, 사내 접근 거부, 기존 JSON·NDJSON 연동"
+    ],
+    [
+      "app/main.py, app/__main__.py, app/search_query.py",
+      "인증 오류·검증 입력 보호, 요청 URL 로그 제한과 외부 검색 필터"
+    ],
+    [
+      "app/config.py, .env.example, README.md",
+      "Supabase 옵션과 로컬 테스트 문서"
+    ],
+    [
+      "tests/test_supabase_context.py",
+      "모의 Auth/Data API, 계정 분리, 사내 권한, 위치 및 호환성 회귀"
+    ],
+    [
+      "reports/supabase-company-access-draft.sql",
+      "독립적인 사내 멤버십 권한의 검토용 SQL 초안"
+    ]
+  ],
+  "rls_notes": [
+    "profiles는 SQL에서 user와 admin 역할을 사용합니다. admin_setup.sql 및 admin_security_hardening.sql은 관리자 조회 정책, 활성 관리자 is_admin(), 클라이언트 role UPDATE 권한 회수 및 보호 트리거를 정의합니다. 운영 INSERT 경로의 role 보호와 실제 트리거 적용 여부는 별도 확인 대상입니다.",
+    "user_regions와 user_region_settings의 기본 RLS 정의는 열람한 로컬 SQL에서 확인하지 못했습니다. 앱은 auth.getUser()의 ID로 자신을 필터링합니다. 운영 HEAD는 이름과 열의 해석 여부만 확인합니다.",
+    "user_homes는 20261020000000_user_homes.sql에 별도의 주소·시공 정보와 auth.uid() 기반 본인 읽기·쓰기·삭제 정책이 있습니다. 현재 위치 입력의 시공 현장 후보는 클라이언트가 이번 요청에 선택한 좌표입니다.",
+    "store_verification_requests는 본인 또는 마켓 관리자 SELECT, 본인의 pending 신청, 관리자 검토 변경 정책을 갖는 로컬 SQL을 확인했습니다. 가게 승인과 별도로 store_staff_members에는 소속 가게 및 직원 ID와 manager 등 역할·활성 상태가 있습니다.",
+    "listings는 author_id 및 quantity_total/remaining/sold를 사용합니다. listing_images는 image_path를 통해 listing-images 버킷을 참조합니다. 앱의 URL 생성 방식과 운영 Storage 권한의 직접 검증은 구분합니다.",
+    "chat_rooms, chat_messages, chat_room_members 사용과 프로젝트 채팅 참여자 관리 SQL을 확인했습니다. push_tokens는 token, platform, installation_id로 기기 등록을 처리합니다. 운영에서 이 테이블의 행 정책은 확인하지 않았습니다.",
+    "현재 인테리어마켓 A/S SQL은 as_ai_analyses, as_ai_media, as_repair_guides를 사용합니다. 분석은 본인 또는 링크된 문의의 조회 권한에 따라 노출되고, as_ai_media 및 사설 as-analysis-media 버킷은 등록된 소유 매니페스트 경로로 제한하는 설계를 확인했습니다.",
+    "운영에서는 legacy as_requests, as_request_media, as_analysis_reports의 선택된 열도 확인했습니다. 기존 워커의 서버 간 인증과 앱의 사용자 토큰을 별도로 다루며, A/S 표나 객체는 이번 API에서 읽지 않습니다."
+  ],
+  "limitations": [
+    "실계정 테스트 토큰 및 승인된 두 계정의 행이 확인되지 않아 운영 사용자 인증, 본인 프로필·동네 값과 계정 간 RLS 격리는 미검증입니다.",
+    "운영 Data API OpenAPI 전체 명세는 익명 접근에서 401이었습니다. 런타임 RLS 정책·grants, 제약, 전체 열의 형식, migration 적용 이력 및 운영 Storage 정책은 열람 권한 범위 밖입니다.",
+    "회사 직원 여부를 증명하는 별도 운영 멤버십 스키마는 열람 가능한 소스에서 확인하지 못했습니다. 마켓 관리자나 가게 승인 정보는 사내 권한을 부여하지 않습니다.",
+    "운영 DB에서 확인한 항목은 공개 키로 허용된 열 이름과 경로였습니다. 기존 프로젝트 파일과 운영 데이터의 변경 절차는 수행하지 않았습니다."
+  ]
+}

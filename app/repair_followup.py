@@ -1,0 +1,55 @@
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+from dataclasses import dataclass
+
+from app.errors import ApiError
+from app.repair_schema import Clarification, ClarificationDraft, ClarificationOption, ClarificationSelection
+
+_SIGNING_KEY = secrets.token_bytes(32)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedOption:
+    question: str
+    value: str
+    label: str
+
+
+def _encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _decode(data: str) -> bytes:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+def _conversation_digest(user_turns: list[str]) -> str:
+    material = json.dumps(user_turns, ensure_ascii=False, separators=(",", ":")).encode()
+    return _encode(hashlib.sha256(material).digest())
+
+
+def _sign(data: str) -> str:
+    return _encode(hmac.digest(_SIGNING_KEY, data.encode("ascii"), "sha256"))
+
+
+def issue_clarification(card: ClarificationDraft, user_turns: list[str]) -> Clarification:
+    question_id = secrets.token_urlsafe(18)
+    context = _conversation_digest(user_turns)
+    options = []
+    for choice in card.options:
+        payload = [question_id, context, card.question, choice.value, choice.label]
+        encoded = _encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+        options.append(ClarificationOption(id=f"{encoded}.{_sign(encoded)}", value=choice.value, label=choice.label))
+    return Clarification(id=question_id, question=card.question, options=options, photo_requested=card.photo_requested)
+
+
+def read_selection(selection: ClarificationSelection, previous_user_turns: list[str]) -> SelectedOption:
+    encoded, signature = selection.option_id.split(".")
+    if hmac.compare_digest(_sign(encoded), signature):
+        question_id, context, question, value, label = json.loads(_decode(encoded))
+        if question_id == selection.question_id and context == _conversation_digest(previous_user_turns):
+            return SelectedOption(question, value, label)
+    raise ApiError(422, "invalid_clarification_answer", "앞선 대화와 추가 질문에 발급된 선택지를 함께 보내 주세요.")

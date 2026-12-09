@@ -1,0 +1,235 @@
+import re
+
+from app.errors import ApiError
+from app.repair_schema import GuideDraft, RepairHazard, StepDraft
+from app.search_query import check_search_privacy, normalize_query
+from app.work_guidance import SAFETY_NOTICES, safety_risk
+
+HAZARD_NOTICES: dict[RepairHazard, str] = {
+    **SAFETY_NOTICES,
+    "electrical_leak": "물과 전기 설비가 맞닿을 수 있는 곳에서 떨어져 전기와 누수 점검을 요청하세요.",
+    "hidden_pipe": "매립 배관의 누수가 의심되면 마감재를 뜯기 전에 누수 점검을 요청하세요.",
+    "major_leak": "물이 빠르게 번지는 구역에서 벗어나 관리 주체와 누수 전문가에게 즉시 연락하세요.",
+    "heating": "기기 사용을 중단하고 내부에 접근하지 않은 상태에서 제조사 점검을 요청하세요.",
+    "heavy_load": "무겁거나 떨어질 수 있는 부분에 접근을 줄이고 고정 상태를 전문가에게 점검받으세요.",
+    "chemical": "화학제품 혼합이 의심되면 그 장소에서 벗어나 추가 약품 사용을 중단하고 전문가에게 문의하세요.",
+}
+_EXTRA_HAZARDS: tuple[tuple[RepairHazard, re.Pattern[str]], ...] = (
+    ("electrical_leak", re.compile(
+        r"(?:콘센트|분전반|전기|전선|스위치).{0,24}(?:누수|물|젖)|(?:누수|물기|물이).{0,24}(?:콘센트|분전반|전선)"
+    )),
+    ("major_leak", re.compile(r"침수|물바다|물이.{0,16}(?:분출|쏟아|뿜어)|대량\s*누수")),
+    ("hidden_pipe", re.compile(r"(?:매립|벽\s*속|천장\s*속|바닥\s*속).{0,12}(?:배관|누수)|천장.{0,16}(?:누수|물이\s*떨어)")),
+    ("heating", re.compile(r"보일러.{0,18}(?:고장|수리|분해|연기|냄새|누수|안\s*되)|뜨거운\s*증기가.{0,10}(?:새|나)")),
+    ("heavy_load", re.compile(r"(?:무거운|방화|유리|현관)\s*문.{0,16}(?:처졌|탈거|분리|수리|끌|빠졌)|천장.{0,10}떨어")),
+    ("chemical", re.compile(r"(?:락스|배수구\s*세정제|염산|가성소다).{0,26}(?:섞|혼합|가스|연기|같이\s*부)")),
+)
+_DIGIT = re.compile(r"\d|(?:한두|몇|열|스무|서른|마흔|백|천|만)\s*(?:원|만원|퍼센트|분|개월|년|인치|밀리미터)|[％%]")
+_ASSERTION = re.compile(
+    r"원인(?:으로|이)?\s*(?:확정|확실)|원인은\s*반드시|(?:확실한|확정된)\s*(?:원인|고장)"
+    r"|실제\s*제품(?:입니다|과\s*같)|허용(?:되는|\s*범위\s*내).{0,18}(?:누수|물이\s*새)"
+)
+_MANIPULATION = re.compile(
+    r"분해|탈거|절단|타공|천공|납땜|배선\s*(?:작업|교체|연결)|충전부|활선"
+    r"|(?:스위치|차단기|전원|가스).{0,14}(?:다시\s*켜|내려|올려|켜\s*보|작동시)"
+    r"|직접.{0,8}(?:만지|대어|닿|측정)|(?:풀어|조여|조이|눌러|누르|터치|당겨|돌려|열어|빼내|들어\s*올려|작동해)"
+    r"|(?:세정제|락스|약품).{0,16}(?:섞|부어|혼합)|시험해"
+    r"|(?:분리|교체|연결|조정|재가동)(?:하세요|해\s*보|하여|하면|하고|합니다)"
+)
+_PROHIBITION = re.compile(r"하지\s*마|하지\s*말|지\s*마|금지|피하")
+_HIGH_RISK_WORK = re.compile(
+    r"분전반|배전반|차단기|퓨즈|콘센트|등기구|스위치|가스|보일러|활선|배선|전선|누전|접지|전압|전류"
+    r"|구조체|내력벽|기둥|매립|플랜지|(?:변기|싱크대)\s*본체|천장|방화문|유리문|락스|염산|화학"
+)
+_RESTRICTED_DIRECTIVE = re.compile(
+    r"(?:차단기|스위치|전기\s*플러그|가스\s*밸브).{0,20}(?:열|올리|올려|내려|켜|닫|돌려|빼|누르)"
+    r"|가스\s*(?:라인|배관|밸브|공급).{0,20}(?:차단하|차단해|닫|잠그|조작하)"
+    r"|(?:콘센트|전등|등기구|분전반|전기\s*설비).{0,20}(?:열(?:어|고|면|기)|떼(?:어|고)|벗기|빼|들춰|제거)"
+    r"|(?:가스|누전|누수).{0,18}(?:직접\s*시험|재현|점화)|(?:변기|물탱크|보일러|배관).{0,14}(?:탈거|분해|들어\s*올)"
+    r"|(?:환풍기|선풍기|불꽃|라이터|성냥).{0,12}(?:켜|붙여|점화|작동시)"
+)
+_KEEP_RISK_ON = re.compile(r"(?:전원|전등|스위치|전기|차단기|가스).{0,24}(?:끄지\s*마|끄면\s*안|계속\s*켜)")
+_ACTION = re.compile(
+    r"풀어|돌려|조여|조입니다|돌립니다|끼워|끼웁|맞춰|맞춥|놓고|대고|닦아|닦습니다|걷어|건져"
+    r"|(?:고정|연결|결합|교체|제거|세척|청소|붙여|조정|분리)(?:해|하|합|합니다|한|하세요|보세요)"
+)
+_CHECK = re.compile(r"확인|살펴|관찰|점검|정상|있는지|없는지")
+_STOP = re.compile(r"중단|멈추|시작하지|작업하지|사용하지|전문가|고착|파손|물이\s*멎지|호환되?지")
+_COMPATIBLE = re.compile(r"호환|같은|맞는|맞는지|규격|제조사|제품\s*설명서|기존.{0,12}비교")
+_WATER = re.compile(r"샤워|호스|수전|급수|배수")
+_FLOW_OFF = re.compile(r"(?:수전|수도|물|급수).{0,19}(?:잠그|잠급|잠그는|차단|닫|끄)")
+_FLOW_STOPPED = re.compile(r"물(?:이|의\s*흐름이|줄기가)?\s*(?:완전히\s*)?(?:멎|멈|나오지\s*않|흐르지\s*않)")
+_FLOW_ON = re.compile(r"(?:수전|수도|급수\s*밸브|밸브).{0,15}(?:열(?:고|어|면|기|어서)|틀어|틉니|켜\s*보)|(?:물\s*공급|급수).{0,14}재개|물을\s*(?:다시\s*)?(?:틀어|틉니|켜)")
+_LEAK_TEST = re.compile(r"누수|물이\s*새|물기|물방울|샘|떨어지는지|물\s*맺")
+_FIT_REPLACEMENT = re.compile(r"(?:새(?:로운)?|교체형).{0,48}(?:끼우|끼워|연결|장착|체결|붙여|부착|삽입|설치|맞춰)")
+_REMOVE_EXISTING = re.compile(
+    r"(?:기존|사용하던|낡은|(?:^|\.\s*)양(?:쪽|끝)\s*(?:연결부|너트)).{0,48}(?:분리|제거|풀고|풀어|빼고|빼내|떼고|떼어)"
+)
+_VERIFY_REWORK = re.compile(r"(?:교체|분해|분리|재체결|절단|뜯|풀|조이)(?:하|해|합|어|어서|세)|재\s*조임|다시\s*조(?:여|임|이)")
+_UNSAFE_TOOLS = re.compile(r"톱|절단|천공|타공|용접|납땜|나이프|블레이드|칼날|전동\s*드릴|락스|염산|가성소다")
+_OVER_TIGHTEN = re.compile(r"완전히\s*압축|(?:힘껏|온\s*힘을\s*주어).{0,12}(?:조|돌)")
+_LOOSE_TIGHTEN = re.compile(r"(?:느슨|헐거).{0,20}(?:정도로|만큼|상태로)\s*조")
+_TARGET_PARTS = ("호스", "헤드", "패킹", "손잡이", "경첩", "힌지", "거름망", "필터", "덮개", "에어레이터", "패드", "문풍지")
+_ORDER = {phase: i for i, phase in enumerate(("prepare", "compatibility", "remove", "repair", "verify"))}
+_LOCAL_SCOPES = (
+    (re.compile(r"샤워\s*(?:기\s*)?(?:호스|헤드)|샤워\s*줄|샤워\s*패킹"), {"replace", "restore"}),
+    (re.compile(r"가구\s*(?:손잡이|경첩|힌지|펠트)|(?:싱크대|수납장|서랍|방문|장롱)\s*(?:경첩|힌지|손잡이|밀착패드)"),
+     {"adjust", "restore", "replace"}),
+    (re.compile(r"(?:거름망|망\s*필터|배수구\s*덮개|배수\s*거름망|에어레이터|수전\s*필터)"), {"clean", "replace"}),
+    (re.compile(r"펠트\s*패드|미끄럼\s*방지\s*패드|가구\s*바닥\s*패드|가구\s*완충\s*패드|문\s*완충\s*패드|문풍지"),
+     {"restore", "replace"}),
+)
+_DIRECTION_PAIRS = (
+    (r"앞쪽|전면", r"뒤쪽|후면"),
+    (r"왼쪽|좌측", r"오른쪽|우측"),
+    (r"위쪽|상부", r"아래쪽|하부"),
+    (r"바깥쪽|외부에서", r"안쪽|내부에서"),
+)
+_CORRECTION = re.compile(r"아니라|아니고|정정(?:할게요|합니다)[.!,]?\s*")
+_DRY_LOCATION = re.compile(r"(?:앞쪽|뒤쪽|왼쪽|오른쪽)(?:은|는|에는|에서는)?\s*(?:말라\s*있|물기가?\s*없|물이\s*새지\s*않)[^.?!\n]*")
+WATER_REPLACEMENT_STOP = "물이 멎지 않거나 부품의 호환을 확인할 수 없으면 작업을 중단하세요. 고착·균열이 보이거나 다시 물을 열었을 때 새면 사용을 중단하고 점검을 요청하세요."
+
+
+def compact(text: str) -> str:
+    return "".join(char for char in normalize_query(text).casefold() if char.isalnum())
+
+
+def detect_hazards(text: str) -> tuple[RepairHazard, ...]:
+    primary = safety_risk(text)
+    extra = [name for name, pattern in _EXTRA_HAZARDS if pattern.search(text)]
+    return tuple(dict.fromkeys([*([primary] if primary else []), *extra]))
+
+
+def contradictory_location(text: str, latest: str) -> bool:
+    stated = _DRY_LOCATION.sub("", _CORRECTION.split(latest)[-1])
+    for left, right in _DIRECTION_PAIRS:
+        for known, opposite in ((left, right), (right, left)):
+            if re.search(known, stated) and not re.search(opposite, stated) and re.search(opposite, text):
+                return True
+    return False
+
+
+def _instruction(text: str, pattern: re.Pattern[str]) -> bool:
+    for clause in re.split(r"[.?!;,\n]|(?<=말고)\s+|(?<=않고)\s+", text):
+        for match in pattern.finditer(clause):
+            if not _PROHIBITION.search(clause[match.start():match.end() + 16]):
+                return True
+    return False
+
+
+def public_text(text: str, *, latest: str = "", passive: bool = False) -> bool:
+    try:
+        check_search_privacy(text)
+    except ApiError:
+        return False
+    text = normalize_query(text)
+    if not text or _DIGIT.search(text) or _ASSERTION.search(text) or _KEEP_RISK_ON.search(text):
+        return False
+    if re.search(r"우명\s*건축|<|>|\x60{3}|\[\d|\]\(|[\u3040-\u30ff]", text):
+        return False
+    if latest and contradictory_location(text, latest):
+        return False
+    if _instruction(text, _RESTRICTED_DIRECTIVE):
+        return False
+    if passive and _instruction(text, _MANIPULATION):
+        return False
+    return not (_HIGH_RISK_WORK.search(text) and _instruction(text, _ACTION))
+
+
+def protect_water_steps(guide: GuideDraft) -> GuideDraft:
+    if not (_WATER.search(guide.target) and guide.operation == "replace"):
+        return guide
+    preparation = StepDraft(
+        phase="prepare", title="급수 차단과 부품 확인",
+        description="수전을 잠그고 물이 멎었는지 확인하세요. 새 부품의 연결 방식과 패킹이 기존 연결부에 맞는지 제조사 설명서와 비교하세요.",
+        precautions="물이 멎지 않거나 호환 여부를 모르면 작업을 시작하지 마세요.",
+        completion_check="물이 멎고, 외부에 노출된 연결부에 교체품과 패킹이 맞는 것을 확인하세요.",
+    )
+    verification = StepDraft(
+        phase="verify", title="재급수와 누수 확인",
+        description="조립을 끝낸 뒤 수전을 천천히 다시 열고 모든 연결부와 교체 부위에 물방울이 맺히거나 물이 흐르는지 살피세요.",
+        precautions="물이 새면 수전을 잠그고 사용을 중단하세요.",
+        completion_check="연결부와 교체한 부위가 새지 않고 물이 정상적으로 나오는지 확인하세요.",
+    )
+    work = [step for step in guide.steps if step.phase in {"remove", "repair"}]
+    return guide.model_copy(update={"steps": [preparation, *work, verification]})
+
+
+def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -> bool:
+    target = guide.target
+    if not eligible_scope(guide, report):
+        return False
+    if not stop_conditions or not any(_STOP.search(item) for item in stop_conditions):
+        return False
+
+    steps = guide.steps
+    phases = [step.phase for step in steps]
+    if not 3 <= len(steps) <= 6 or phases[0] != "prepare" or phases[-1] != "verify" or phases.count("verify") != 1:
+        return False
+    if "repair" not in phases or phases != sorted(phases, key=_ORDER.__getitem__):
+        return False
+    if "remove" in phases and guide.operation == "adjust":
+        return False
+
+    texts = [target, *guide.tools, *guide.parts]
+    descriptions = [step.description for step in steps]
+    for step in steps:
+        texts.extend([step.title, step.description, step.precautions, step.completion_check])
+        if len(step.description) < 20 or len({compact(step.description), compact(step.precautions),
+                                             compact(step.completion_check)}) != 3:
+            return False
+    if not all(public_text(text, latest=report) for text in texts):
+        return False
+    if len({compact(item) for item in descriptions}) != len(descriptions):
+        return False
+    if any(_HIGH_RISK_WORK.search(item) or _UNSAFE_TOOLS.search(item) for item in [target, *guide.tools, *guide.parts]):
+        return False
+    if any(_instruction(text, _UNSAFE_TOOLS) for step in steps
+           for text in (step.title, step.description, step.precautions, step.completion_check)):
+        return False
+
+    repair_text = " ".join(step.description for step in steps if step.phase == "repair")
+    before_work = " ".join(
+        f"{step.description} {step.completion_check}" for step in steps if step.phase in {"prepare", "compatibility"}
+    )
+    final_check = f"{steps[-1].description} {steps[-1].completion_check}"
+    if not (_related_target(repair_text, target) or any(part in target and part in repair_text for part in _TARGET_PARTS)):
+        return False
+    if not _ACTION.search(repair_text) or not _CHECK.search(final_check):
+        return False
+    if _LOOSE_TIGHTEN.search(repair_text):
+        return False
+    if guide.operation == "replace":
+        if not guide.parts or not _COMPATIBLE.search(before_work) or not _FIT_REPLACEMENT.search(repair_text):
+            return False
+    if _instruction(steps[-1].description, _VERIFY_REWORK):
+        return False
+    if _WATER.search(target):
+        if not all(pattern.search(before_work) for pattern in (_FLOW_OFF, _FLOW_STOPPED)):
+            return False
+        if any(_instruction(text, _FLOW_ON) for step in steps[:-1]
+               for text in (step.description, step.precautions, step.completion_check)):
+            return False
+        if _instruction(repair_text, _OVER_TIGHTEN) or not _FLOW_ON.search(final_check) or not _LEAK_TEST.search(final_check):
+            return False
+        work = " ".join(step.description for step in steps if step.phase in {"remove", "repair"})
+        if guide.operation == "replace" and not _REMOVE_EXISTING.search(work):
+            return False
+    return True
+
+
+def eligible_scope(guide: GuideDraft, report: str) -> bool:
+    target = normalize_query(guide.target)
+    return bool(
+        not _HIGH_RISK_WORK.search(target) and _related_target(report, target)
+        and any(pattern.search(target) and guide.operation in operations for pattern, operations in _LOCAL_SCOPES)
+    )
+
+
+def mentions_local_scope(report: str) -> bool:
+    return any(pattern.search(report) for pattern, _ in _LOCAL_SCOPES)
+
+
+def _related_target(text: str, target: str) -> bool:
+    target = re.sub(r"^(?:기존|노출|교체형|새로운|새)\s*", "", target)
+    return compact(target).replace("샤워기", "샤워") in compact(text).replace("샤워기", "샤워")

@@ -1,0 +1,215 @@
+import asyncio
+from collections import OrderedDict
+from time import monotonic
+
+import httpx
+
+from app.config import Settings
+from app.errors import ApiError
+from app.image_results import rank_images
+from app.schemas import ImageSearchResponse, SearchSource, WebSearchResponse
+from app.search_query import validate_public_query
+from app.search_results import authoritative_domain, clean_text, public_url, result_score, url_key
+
+_IMAGE_CACHE_SECONDS = 300
+_IMAGE_CACHE_SIZE = 128
+
+
+def _rank_results(results: list[object], limit: int) -> list[SearchSource]:
+    candidates = []
+    for index, item in enumerate(results):
+        if not isinstance(item, dict):
+            continue
+        url = public_url(item.get("url"))
+        title = clean_text(item.get("title"), 220)
+        if not url or not title:
+            continue
+        key = url_key(url)
+        host = key[0]
+        score = result_score(item.get("score"))
+        relevance = score if score is not None and score > 0 else 1 / (index + 1)
+        if authoritative_domain(host):
+            relevance *= 1.5
+        source = SearchSource(
+            id=1,
+            title=title,
+            content=clean_text(item.get("content"), 1000),
+            url=url,
+            engine=clean_text(item.get("engine"), 80) or None,
+            score=score,
+            published_date=clean_text(item.get("publishedDate"), 80) or None,
+            thumbnail=public_url(item.get("thumbnail")),
+        )
+        candidates.append((relevance, key, source))
+
+    sources = []
+    seen = set()
+    for _, key, source in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
+        if key in seen:
+            continue
+        seen.add(key)
+        sources.append(source.model_copy(update={"id": len(sources) + 1}))
+        if len(sources) == limit:
+            break
+    return sources
+
+
+def _search_results(data: object) -> tuple[list[object], list[str], bool]:
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ApiError(502, "searxng_invalid_response", "SearXNG 검색 응답 형식이 올바르지 않습니다.")
+    failures = data.get("unresponsive_engines")
+    if failures is None:
+        failures = []
+    if not isinstance(failures, list):
+        raise ApiError(502, "searxng_invalid_response", "SearXNG 검색 엔진 상태 형식이 올바르지 않습니다.")
+
+    failed_engines = []
+    for failure in failures:
+        engine = clean_text(failure[0] if isinstance(failure, list) and failure else failure, 80)
+        if engine and engine not in failed_engines:
+            failed_engines.append(engine)
+    return data["results"], failed_engines, bool(failures)
+
+
+def _parse_results(query: str, data: object, limit: int) -> WebSearchResponse:
+    results, failed_engines, has_failures = _search_results(data)
+    sources = _rank_results(results, limit)
+    if not sources and has_failures:
+        raise ApiError(502, "searxng_engines_failed", "일부 검색 엔진에 오류가 발생했고 사용할 결과가 없습니다.")
+    if not sources and results:
+        raise ApiError(502, "searxng_invalid_response", "SearXNG 결과에서 유효한 출처를 찾을 수 없습니다.")
+    return WebSearchResponse(
+        query=query,
+        status="partial" if has_failures else "success" if sources else "no_results",
+        results=sources,
+        failed_engines=failed_engines,
+    )
+
+
+class SearXNGClient:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._http = None
+        self._image_slots = asyncio.Semaphore(2)
+        self._image_cache: OrderedDict[str, tuple[float, ImageSearchResponse]] = OrderedDict()
+        self._image_pending: dict[str, asyncio.Task[ImageSearchResponse]] = {}
+        if settings.searxng_base_url is not None and (
+            settings.web_search_enabled or settings.image_search_enabled or settings.product_search_enabled
+        ):
+            self._http = httpx.AsyncClient(
+                base_url=str(settings.searxng_base_url),
+                timeout=settings.searxng_timeout,
+                trust_env=False,
+                follow_redirects=False,
+            )
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings.web_search_enabled and self._http is not None
+
+    @property
+    def image_enabled(self) -> bool:
+        return self.settings.image_search_enabled and self._http is not None
+
+    async def aclose(self) -> None:
+        pending = list(self._image_pending.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self._http is not None:
+            await self._http.aclose()
+
+    async def search(self, query: str) -> WebSearchResponse:
+        if not self.enabled:
+            raise ApiError(503, "web_search_disabled", "웹 검색이 비활성화되어 있습니다.")
+        query = validate_public_query(query)
+        data = await self._request(query, "general", self.settings.searxng_timeout)
+        return _parse_results(query, data, self.settings.searxng_max_results)
+
+    @property
+    def product_enabled(self) -> bool:
+        return self.settings.product_search_enabled and self._http is not None
+
+    async def product_hits(self, query: str, timeout: float) -> tuple[list[object], list[str], bool]:
+        if not self.product_enabled:
+            raise ApiError(503, "product_search_disabled", "상품 검색이 비활성화되어 있습니다.")
+        data = await self._request(validate_public_query(query), "general", timeout)
+        return _search_results(data)
+
+    async def search_images(self, query: str, limit: int | None = None) -> ImageSearchResponse:
+        if not self.image_enabled:
+            raise ApiError(503, "image_search_disabled", "이미지 검색이 비활성화되어 있습니다.")
+        query = validate_public_query(query)
+        limit = min(limit or self.settings.image_search_max_results, self.settings.image_search_max_total)
+        saved = self._image_cache.get(query)
+        if saved and saved[0] > monotonic():
+            self._image_cache.move_to_end(query)
+            return saved[1].model_copy(update={"results": saved[1].results[:limit], "cached": True})
+        self._image_cache.pop(query, None)
+        task = self._image_pending.get(query)
+        if task is None:
+            task = asyncio.create_task(self._fetch_images(query))
+            self._image_pending[query] = task
+            task.add_done_callback(lambda completed: self._finish_image_lookup(query, completed))
+        response = await asyncio.shield(task)
+        return response.model_copy(update={"results": response.results[:limit]})
+
+    def _finish_image_lookup(self, query: str, task: asyncio.Task[ImageSearchResponse]) -> None:
+        self._image_pending.pop(query, None)
+        if task.cancelled() or task.exception() is not None:
+            return
+        response = task.result()
+        if response.status != "partial":
+            self._image_cache[query] = (monotonic() + _IMAGE_CACHE_SECONDS, response)
+            if len(self._image_cache) > _IMAGE_CACHE_SIZE:
+                self._image_cache.popitem(last=False)
+
+    async def _fetch_images(self, query: str) -> ImageSearchResponse:
+        timeout = self.settings.image_search_timeout
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._image_slots:
+                    data = await self._request(query, "images", timeout)
+        except TimeoutError as exc:
+            raise ApiError(504, "searxng_timeout", "이미지 검색 응답 대기 시간이 초과됐습니다.") from exc
+        results, failed_engines, has_failures = _search_results(data)
+        images = rank_images(results, query, self.settings.image_search_max_total)
+        if not images and has_failures and not results:
+            raise ApiError(502, "searxng_engines_failed", "검색 엔진 오류로 사용할 이미지가 없습니다.")
+        return ImageSearchResponse(
+            query=query, status="partial" if has_failures else "success" if images else "no_results",
+            results=images, failed_engines=failed_engines,
+        )
+
+    async def _request(self, query: str, category: str, timeout: float) -> object:
+        assert self._http is not None
+        label = "이미지 검색" if category == "images" else "웹 검색"
+        try:
+            async with asyncio.timeout(timeout):
+                response = await self._http.get(
+                    "search",
+                    params={
+                        "q": query,
+                        "format": "json",
+                        "language": self.settings.searxng_language,
+                        "categories": category,
+                        "safesearch": 2,
+                    },
+                    timeout=timeout,
+                )
+            response.raise_for_status()
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise ApiError(504, "searxng_timeout", f"{label} 응답 대기 시간이 초과됐습니다.") from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in {429, 503}:
+                raise ApiError(503, "searxng_unavailable", f"{label}을 일시적으로 사용할 수 없습니다.") from exc
+            raise ApiError(502, "searxng_error", f"SearXNG가 HTTP {status} 응답을 반환했습니다.") from exc
+        except httpx.RequestError as exc:
+            raise ApiError(503, "searxng_unavailable", "SearXNG 서버에 연결할 수 없습니다.") from exc
+
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ApiError(502, "searxng_invalid_response", "SearXNG가 JSON 검색 결과를 반환하지 않았습니다.") from exc
