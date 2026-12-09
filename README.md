@@ -1,0 +1,365 @@
+# WM AI Core
+
+우명건축의 텍스트 대화, 웹 검색, 이미지 검색용 개발 API입니다. FastAPI는 개발 컴퓨터의 `127.0.0.1:8100`에서 실행되고, Windows의 Ollama가 대화를 생성합니다. 웹·이미지 검색은 Windows의 SearXNG에서 처리합니다.
+
+## 실행 방법
+
+Python 3.11 이상이 필요합니다. 프로젝트 루트에서 다음 명령을 실행하세요.
+
+### macOS
+
+프로젝트 루트에 패키지를 설치한 `.venv`와 `.env`가 이미 있으면 현재 터미널에서 다음 한 줄로 실행하세요.
+
+```
+.venv/bin/python -m app
+```
+
+처음 설치할 때는 아래 명령을 순서대로 실행하세요.
+
+```
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+if [ ! -f .env ]; then cp .env.example .env; fi
+.venv/bin/python -m app
+```
+
+### Windows PowerShell
+
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.venv\Scripts\python.exe -m app
+```
+
+FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.env`의 `OLLAMA_BASE_URL`을 `http://127.0.0.1:11434`, `SEARXNG_BASE_URL`을 `http://127.0.0.1:8888`로 설정할 수 있습니다. API 명세와 테스트 화면은 [로컬 Swagger UI](http://127.0.0.1:8100/docs)에서 확인하세요.
+
+## 환경 설정
+
+프로세스 환경변수를 `.env`보다 우선 적용합니다. `.env`를 수정한 뒤 API 서버를 재시작하세요.
+
+| 설정 | `.env.example` 값 | 설명 |
+| --- | --- | --- |
+| `OLLAMA_BASE_URL` | `http://192.168.0.198:11434` | Ollama 기본 주소. 설정을 생략하면 `http://127.0.0.1:11434`를 사용합니다. |
+| `OLLAMA_MODEL` | `qwen3-vl:8b-instruct` | 대화 모델 이름. 모델을 바꾸려면 Ollama에 설치된 대화 모델 태그를 지정합니다. |
+| `OLLAMA_CONNECT_TIMEOUT_SECONDS` | `5` | Ollama 연결 제한 시간(초) |
+| `OLLAMA_METADATA_TIMEOUT_SECONDS` | `5` | Ollama 상태 및 모델 목록 조회 제한 시간(초) |
+| `OLLAMA_CHAT_TIMEOUT_SECONDS` | `180` | 모델 로딩과 생성을 포함한 대화 제한 시간(초) |
+| `WM_AI_MAX_CONCURRENT_CHATS` | `1` | FastAPI 프로세스당 동시 대화 생성 수 |
+| `OLLAMA_NUM_CTX` | `4096` | Ollama에 요청하는 컨텍스트 길이(토큰) |
+| `SEARXNG_BASE_URL` | `http://192.168.0.198:8888` | SearXNG 기본 주소. 설정이 없으면 웹·이미지 검색을 비활성화합니다. |
+| `SEARXNG_LANGUAGE` | `ko-KR` | SearXNG 검색 언어 |
+| `SEARXNG_TIMEOUT` | `20` | SearXNG 검색 제한 시간(초) |
+| `SEARXNG_MAX_RESULTS` | `5` | 검색 API 및 채팅에 사용할 최대 출처 수 |
+| `WEB_SEARCH_ENABLED` | `true` | 검색 API 및 채팅의 웹 검색 활성화 |
+| `IMAGE_SEARCH_ENABLED` | `true` | 검색 API 및 채팅의 이미지 검색 활성화 |
+| `IMAGE_SEARCH_MAX_RESULTS` | `5` | 이미지 검색어 하나당 기본 반환 개수 |
+| `IMAGE_SEARCH_MAX_TOTAL` | `10` | 채팅 응답당 전체 이미지 상한과 직접 검색의 `limit` 상한 |
+| `IMAGE_SEARCH_MAX_QUERIES` | `3` | 채팅 요청당 이미지 검색어 수 상한 |
+| `IMAGE_SEARCH_TIMEOUT` | `15` | 이미지 검색어 하나당 대기 및 검색 제한 시간(초) |
+| `SUPABASE_ENABLED` | `false` | 선택 사항인 Supabase 사용자 인증과 본인 컨텍스트 조회 |
+| `SUPABASE_URL` | 빈 값 | 인테리어마켓의 Supabase 프로젝트 기본 HTTPS 주소 |
+| `SUPABASE_PUBLISHABLE_KEY` | 빈 값 | 프로젝트 공개 키. 설정된 경우 우선 사용합니다. |
+| `SUPABASE_ANON_KEY` | 빈 값 | publishable key가 비어 있을 때 사용하는 기존 `anon` 키 |
+| `SUPABASE_TIMEOUT` | `10` | Auth 및 각 Data API 요청의 제한 시간(초) |
+
+RTX 5060 Ti 8GB 환경을 기준으로 동시 생성은 1건, 컨텍스트는 4,096토큰으로 설정했습니다. 시스템 프롬프트와 대화 이력이 컨텍스트를 사용하므로, 긴 대화에서는 모델이 앞부분을 생략할 수 있습니다. [Ollama 컨텍스트 길이 문서](https://docs.ollama.com/context-length)
+
+## API 테스트
+
+### 서버 상태와 설치된 모델 확인
+
+```bash
+curl -sS http://127.0.0.1:8100/health
+curl -sS http://127.0.0.1:8100/api/v1/models
+```
+
+`/health`는 FastAPI의 응답 상태와 Ollama 연결 상태를 함께 반환합니다. 정상 연결 시 `ollama.version`이 포함됩니다. `/api/v1/models`는 `default_model`과 Ollama가 반환한 설치 목록 `models`를 제공합니다. 각 모델의 `size` 단위는 바이트입니다. [Ollama 모델 목록 API](https://docs.ollama.com/api/tags)
+
+### Supabase 인증과 본인 컨텍스트
+
+`SUPABASE_ENABLED=true`와 앱과 같은 프로젝트 주소, 공개 키를 설정하면 `GET /api/v1/user/context`를 사용할 수 있습니다. 이 API는 `Authorization: Bearer <access_token>`으로 현재 앱 세션을 받아 Supabase Auth의 사용자 조회로 검증합니다. 프로젝트 발급자와 만료 시각도 확인합니다. Data API 조회에는 동일한 토큰과 공개 키를 사용하며, 고정된 컬럼과 인증된 사용자 ID를 적용합니다. 각 요청은 자체 Supabase 클라이언트를 사용합니다. [Supabase 사용자 검증](https://supabase.com/docs/reference/python/auth-getuser) · [Supabase 키와 데이터 접근 권한](https://supabase.com/docs/guides/getting-started/api-keys)
+
+응답은 `user_id`, `display_name`, `role`, `user_type`, `store_verified`, `company_access`, `representative_region`, `radius_m`입니다. `role`은 마켓의 `user` 또는 `admin`이며 승인 가게 여부는 `store_verified`에 들어갑니다. 우명건축 사내 권한은 별도 확인 대상이며 현 단계 값은 `unverified`입니다. 대표동네는 `active_region_id`로 찾아보고, 본인의 일치하는 행이 없으면 가장 먼저 등록한 지역을 사용합니다. 지역명은 행정구역까지만 반환하며 저장된 반경은 미터로 변환합니다. 저장 정보가 없으면 해당 필드는 `null`입니다.
+
+일반 `/api/v1/chat`은 토큰 없이 사용할 수 있습니다. 토큰을 보내면 매 요청에서 인증을 검증하며 일반 대화는 별도의 프로필·위치 조회를 생략합니다. “내가 등록한 대표동네가 어디야?”처럼 본인 정보가 필요한 질문에는 서버가 허용된 정보만 읽어 답변합니다. JSON과 NDJSON의 `done_reason=user_context`는 이 읽기 경로를 나타냅니다. 요청 본문의 `user_id`나 `role` 지정과 사용자 컨텍스트의 조회 파라미터는 오류로 처리합니다.
+
+위치가 필요한 요청의 `location`은 `source`와 함께 `address` 또는 `latitude`·`longitude` 쌍을 받습니다. `radius_m`은 선택 사항입니다. 서로 다른 `source`의 후보를 배열로 최대 세 개까지 보낼 수 있습니다. 서버는 질문에 명시한 지역, `selected_region`, `work_site`, `consent: true`인 `current`, 저장된 대표동네 순으로 선택합니다. 질문에 명시한 지역이 우선할 때도 `selected_region`에 지정한 검색 반경은 사용합니다. 이번 요청으로 사용할 위치를 받으면 저장된 대표동네 조회를 생략합니다. 행정구역을 확인할 수 없는 주소에 좌표가 없으면 지역을 다시 묻습니다. 좌표는 위도 −90~90, 경도 −180~180, 반경은 정수 1~30,000m입니다.
+
+주변 판매점 질문에서 위치와 반경을 확인하거나 지역 선택을 요청하며 `done_reason`은 `location_context`입니다. 인증 없이 전달한 위치는 공개 지역 기준 확인에 사용할 수 있습니다. 본인 프로필과 저장된 위치에 접근하려면 인증이 필요합니다. 구조화된 상세 주소·좌표·인증 정보는 모델이나 외부 검색에 전달되지 않습니다.
+
+```bash
+curl -sS -H 'Content-Type: application/json' \
+  --data '{"messages":[{"role":"user","content":"근처에서 샤워기 호스 살 수 있는 곳 알려줘."}],"location":{"source":"selected_region","address":"서울특별시 마포구 합정동","radius_m":2400}}' \
+  http://127.0.0.1:8100/api/v1/chat
+```
+
+| HTTP | 사용자 인증·조회 오류 |
+| --- | --- |
+| `400` | 사용자 컨텍스트에 지원하지 않는 조회 파라미터 전달 |
+| `401` | `auth_required`, `invalid_access_token`, `expired_access_token`, `token_project_mismatch` |
+| `403` | 사용자 범위·계정 상태 또는 사내 권한 거부 |
+| `422` | 잘못된 좌표, 반경, 위치 출처 또는 지원하지 않는 요청 필드 |
+| `502` | Data API 조회 오류 또는 응답 형식 불일치 |
+| `503` / `504` | Supabase 설정 누락·비활성화·연결 실패 또는 시간 초과 |
+
+개발 실행 명령은 요청 URL을 기록하는 액세스 로그를 끕니다. 사용자별 응답은 `Cache-Control: no-store`를 사용합니다.
+
+#### 두 실계정의 인증·접근 권한 검증
+
+서로 다른 승인된 기존 일반 고객 계정 두 개를 준비합니다. 두 계정 모두 기존에 저장한 대표동네와 검색 반경 설정 행이 있으면 위치와 설정의 양방향 격리를 확인할 수 있습니다. 대표동네 미등록 응답의 실측은 승인된 기존 계정 중 해당 데이터가 없는 경우에 가능합니다.
+
+Mac 터미널에서 실행합니다. 스크립트는 `../market/interior-market/.env`에서 프로젝트 주소와 공개 키를 읽고, 임시 `127.0.0.1` 포트에서 현재 FastAPI를 시작합니다. `.env` 값을 바꾸거나 포트 8100 서버를 실행할 필요가 없습니다. 인테리어마켓 체크아웃이 다른 경로에 있으면 `--market-env` 뒤에 해당 `.env` 경로를 전달합니다.
+
+```bash
+cd ~/Desktop/wm-ai-core
+.venv/bin/python -m scripts.verify_supabase_accounts
+```
+
+1. A와 B가 각각 `1`과 `2` 중 자신의 로그인 방식을 선택합니다. 터미널 입력은 화면에 표시되지 않습니다.
+2. 이메일 계정은 `1`을 선택하고 해당 계정의 기존 이메일과 비밀번호를 입력합니다. 스크립트는 앱과 동일하게 두 값의 앞뒤 공백을 제거한 뒤 Supabase 이메일 로그인 API를 호출합니다. [Supabase 이메일 로그인](https://supabase.com/docs/reference/javascript/auth-signinwithpassword)
+3. 카카오·네이버·Apple 또는 MFA 계정은 기존 앱 세션의 `session.access_token`을 사용합니다. `2`를 선택한 뒤 숨김 프롬프트에 입력합니다. 구체적인 인계 절차는 아래에 있습니다.
+
+인증 정보는 숨김 프롬프트에서만 입력합니다. `reports/supabase-account-check.local.json`에는 A/B, 검사 상태, HTTP 상태, 정해진 오류 코드와 안내, 데이터 유무를 기록합니다. 종료 코드 `0`은 통과, `1`은 실패, `2`는 계정·테스트 데이터 부족 또는 연결 문제로 결론을 내릴 수 없는 경우입니다. 두 계정 모두 동네를 등록했다면 미등록 사례는 `not_applicable`로 기록합니다.
+
+프로필은 자신의 `GET /api/v1/user/context`를 비교하고, 비공개 RLS는 `user_regions`와 `user_region_settings`의 Data API에서 확인합니다. 각 계정의 데이터가 본인에게 보이는지 먼저 확인한 뒤 상대 계정과 교차 검사합니다. `HEAD`와 `Prefer: count=exact`를 사용해 행의 내용 없이 존재 여부를 검사합니다. 타인에게 공개하기로 한 프로필 열은 이 비공개 위치·설정 검증 범위에서 제외합니다. 계정 조회와 RLS 검사에 앱 공개 키와 일반 고객의 Bearer 세션을 사용합니다. [Supabase RLS](https://supabase.com/docs/guides/database/postgres/row-level-security) · [PostgREST 행 수 조회](https://docs.postgrest.org/en/stable/references/api/pagination_count.html)
+
+##### 계정 하나의 로그인 오류 확인
+
+```bash
+cd ~/Desktop/wm-ai-core
+.venv/bin/python -m scripts.verify_supabase_accounts --auth-only
+```
+
+이 모드는 A 계정의 Auth 응답만 확인합니다. 터미널과 `reports/supabase-auth-check.local.json`에 HTTP 상태, 허용된 Supabase Auth 코드, 고정된 한국어 안내가 표시됩니다. `invalid_credentials`는 입력 정보 불일치와 비밀번호가 설정되지 않은 소셜 계정 모두에서 발생할 수 있습니다. `email_not_confirmed`는 이메일 미확인, `email_provider_disabled`는 이메일 로그인 비활성 상태를 뜻합니다. 오류 응답 본문과 서버 메시지는 메모리에서만 처리합니다. [Supabase Auth 오류 코드](https://supabase.com/docs/guides/auth/debugging/error-codes)
+
+##### 카카오·네이버·Apple의 기존 로그인 세션 사용
+
+1. 기존에 연결된 카카오·네이버 계정은 인테리어마켓의 공식 로그인으로, Apple 계정은 iOS 앱의 Apple 로그인으로 세션을 준비합니다. 승인된 기존 테스트 계정을 사용합니다. 인테리어마켓의 일반 배포 UI에는 세션 인계 메뉴가 확인되지 않았습니다.
+2. 승인된 개발 세션에서 앱의 Supabase 클라이언트가 읽은 `session.access_token`을 인계합니다. 예를 들어 현재 로그인된 앱의 Chrome DevTools나 `copy()`를 지원하는 React Native DevTools에서 `contexts/AuthContext.tsx`의 `setSession(nextSession)`에 브레이크포인트를 걸고 앱을 다시 열면 기존 세션을 읽는 시점에 멈출 수 있습니다. 세션 값이 화면에 펼쳐지지 않도록 스코프 패널을 접고 Console에서 아래 한 줄로 액세스 토큰만 로컬 클립보드에 복사합니다. 클립보드 기록이나 동기화가 켜져 있으면 끈 상태에서 진행합니다. [Supabase 세션 조회](https://supabase.com/docs/reference/javascript/auth-getsession) · [Chrome DevTools copy](https://developer.chrome.com/docs/devtools/console/utilities/#copy) · [React Native DevTools](https://reactnative.dev/docs/react-native-devtools)
+
+   ```js
+   void (nextSession?.access_token && copy(nextSession.access_token))
+   ```
+
+3. 검증기에서 `2`를 선택하고 숨김 프롬프트에 바로 붙여넣습니다. 붙여넣은 뒤 macOS에서 `pbcopy </dev/null`로 클립보드를 비웁니다. 검증기는 구성된 프로젝트의 Supabase Auth에서 해당 액세스 토큰을 검증합니다. Apple 배포본만 있고 승인된 개발 세션이나 세션 인계 수단을 사용할 수 없다면 이 계정의 토큰 검증은 보류합니다.
+
+### SearXNG 웹 검색
+
+```
+curl -sS --get http://127.0.0.1:8100/api/v1/search/web \
+  --data-urlencode 'query=Python pathlib 공식 문서'
+```
+
+검색 API는 설정된 SearXNG의 `/search`에 `q`, `format=json`, `language=ko-KR`, `categories=general`, `safesearch=2`를 전송합니다. SearXNG 설정에서 JSON 형식이 허용돼 있어야 합니다. 응답의 `results`에 `id`, `title`, `content`, `url`, `engine`, `score`, `publishedDate`, `thumbnail`이 포함됩니다. 결과는 관련성 점수로 정렬하고, 공식 문서와 제조사 도메인을 우대하며, 같은 URL은 한 번만 반환합니다. [SearXNG 검색 API](https://docs.searxng.org/dev/search_api.html)
+
+`status`는 정상 결과가 있으면 `success`, 외부 검색 엔진 일부가 실패했지만 결과가 있으면 `partial`, 정상 검색에서 결과가 비어 있으면 `no_results`입니다. `failed_engines`에 실패한 엔진 이름을 담습니다. 오류가 발생했고 유효한 출처가 하나도 없으면 `502`, SearXNG 연결 실패 시 `503`, 검색 타임아웃 시 `504`를 반환합니다. 개인정보, 내부 URL, 검색 엔진 선택 연산자 등이 감지된 검색어에는 `400`을 반환합니다.
+
+### SearXNG 이미지 검색
+
+```
+curl -sS --get http://127.0.0.1:8100/api/v1/search/images \
+  --data-urlencode 'query=샤워기 호스 고무 패킹' \
+  --data-urlencode 'limit=5'
+```
+
+SearXNG의 `/search`에 `categories=images`, `q`, `format=json`, `language=ko-KR`, `safesearch=2`를 전송합니다. `limit`은 생략하면 기본 5개이고, 최대 10개에서 `IMAGE_SEARCH_MAX_TOTAL`을 적용합니다. 제목·설명·출처 경로에서 검색 대상과 부위가 맞는 결과를 우선합니다. 관련성 기준을 충족한 이미지만 URL 중복을 제거해 반환하므로 결과 수는 상한보다 적을 수 있습니다. [SearXNG 검색 API](https://docs.searxng.org/dev/search_api.html) · [이미지 응답 필드](https://docs.searxng.org/dev/result_types/main/image.html)
+
+`image_url`에는 검색 응답의 이미지 주소, `thumbnail_url`에는 미리보기 주소, `source_url`에는 원본 게시물 주소가 들어갑니다. 분리할 수 없는 게시물 주소와 누락된 미리보기·크기는 `null`입니다. `relevance_basis: "search_metadata"`는 메타데이터를 평가했다는 뜻입니다. `content_verification`과 `asset_availability`의 `"not_checked"`는 이미지 파일의 실제 내용과 표시 가능 여부를 확인해야 함을 나타냅니다. `usage_rights: "verification_required"`는 이용 권한 확인이 필요하다는 뜻입니다.
+
+이미지 URL과 결과 메타데이터는 서버 메모리에 검색어당 5분, 최대 128개 검색어까지 보관합니다. `cached: true`는 저장된 결과를 재사용했다는 뜻입니다. 동시에 들어온 같은 검색어는 하나의 진행 중인 요청을 공유합니다. 이미지 엔진 검색은 최대 2건을 병렬 실행하며, 채팅의 웹 검색과도 동시에 진행합니다.
+
+### 일반 대화
+
+```bash
+curl -sS http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"messages":[{"role":"user","content":"한국어로 짧게 인사해 주세요."}]}'
+```
+
+기본값 `stream: false`에서는 `model`, `message`, `done_reason`과 검색 정보가 들어 있는 JSON을 한 번 반환합니다. `answer`는 기존 `message.content`와 같은 답변 텍스트입니다. `message`를 클라이언트가 보관하면 다음 요청의 대화 이력에 넣을 수 있습니다.
+
+### 검색 기반 대화
+
+```
+curl -sS http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"web_search":"on","messages":[{"role":"user","content":"Python pathlib Path.read_text의 반환값을 공식 문서에서 검색해 주세요."}]}'
+```
+
+| `web_search` | 동작 |
+| --- | --- |
+| `auto` | 기본값. 일반 대화와 일반 지식은 바로 답변합니다. 최신·공식 정보나 수리 자료가 필요하면 검색합니다. 사진 요청은 이미지 검색을 우선합니다. 일부 제품 질문의 검색 여부가 모호할 때만 Ollama로 짧게 분류합니다. |
+| `on` | 공개 검색어 검사를 통과하면 웹 검색을 요청합니다. |
+| `off` | 웹 검색을 생략하고 대화 내용으로 답변합니다. |
+
+검색은 질문당 최대 한 번 실행합니다. 최신 사용자 메시지에서 160자 이내의 공개 검색어를 구성하고, 주소·연락처·자격 증명·내부 문서 등 인식 가능한 개인정보 및 기밀 패턴을 검사합니다. 민감한 대화는 `web_search: "off"`로 요청할 수 있습니다. 검색 API는 설정된 SearXNG 주소에만 접속하고, 출처 URL은 조회 대상 대신 응답 데이터로 사용합니다.
+
+`search_used`가 `true`이면 Ollama가 공개 검색 요약을 받아 텍스트를 생성했습니다. 모델이 관련 요약을 선택하면 서버는 실제 발췌를 별도 항목에 표시합니다. 인용 번호는 해당 발췌에만 붙고, 링크는 같은 ID의 `sources[].url`에서 가져옵니다. 근거는 검색 요약 범위까지 확인하며, 답변의 일반 설명과 구분합니다.
+
+수리 질문은 사용자 증상과 가능한 원인을 구분해 답하고, 정보가 부족하면 원인을 구별할 추가 관찰을 요청합니다. 전기·가스·구조 위험에는 생성된 답변 앞에 짧은 안전 문구를 붙입니다. WM AI는 우명건축의 AI로 자신을 소개하며, 회사의 서비스·가격·실적·상품은 확인된 자료가 필요합니다.
+
+| `search_status` | 의미 |
+| --- | --- |
+| `skipped`, `disabled` | 검색이 생략됐거나 비활성화됨 |
+| `blocked`, `no_query` | 보호 규칙에 걸렸거나 사용 가능한 검색어가 없음 |
+| `success`, `partial` | 검색 결과가 반환됨. `partial`은 일부 외부 검색 엔진 실패를 포함함 |
+| `no_results` | 사용할 수 있는 검색 근거가 없음 |
+| `unavailable`, `timeout`, `error` | 연결 실패, 시간 초과, 검색 응답 또는 의도 판단 오류 |
+
+검색 근거가 부족하면 일반 대화와 안전 점검 안내를 제공하며, API는 `search_status`에 검색 상태를 기록합니다. 공식 자료·가격·규격처럼 확인이 필요한 요청은 검색 근거가 없음을 답변에 밝힙니다. `search_query`는 SearXNG에 보낸 공개 검색어이며, 검색 요청을 만들지 않은 경우 `null`입니다.
+
+### 채팅의 이미지 카드
+
+```
+curl -sS -N http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"stream":true,"web_search":"on","image_search":"auto","messages":[{"role":"user","content":"샤워기 호스 교체 방법을 자세히 알려줘."}]}'
+```
+
+`image_search`는 기본값 `auto`, 명시적 요청 `on`, 생략 `off`를 지원합니다. `auto`는 수리 과정, 부품·공구 모양, 인테리어 참고 자료와 같이 시각 자료가 도움이 되는 요청을 검색합니다. 공구 외형 설명에는 웹 검색을 함께 사용해 명칭과 구조를 확인할 수 있습니다. 두 검색은 별도로 제어하며, 같은 공개 검색어 및 개인정보 검사를 적용합니다.
+
+`image_search_used`, `image_search_status`, `image_queries`, `images`, `image_groups`는 일반 JSON 응답과 NDJSON의 `done` 이벤트에서 받습니다. 분류별 카드에는 `type`, `title`, `image_ids`, `related_step_id`, `reference_only`가 들어갑니다. `image_ids`는 `images[].id`와 연결됩니다. `reference_only: true`와 `related_step_id: null`은 실제 수리 단계와의 대응을 확인하기 전의 참고 이미지임을 표시합니다. `origin: "search_result"`로 사용자가 제공하는 사진과 검색 결과를 구분합니다.
+
+이미지 검색 시간 초과, 빈 결과, 일부 엔진 실패는 `image_search_status`에 표시합니다. 이미지 검색 실패 시에도 일반 대화나 사용 가능한 웹 근거로 답변합니다.
+
+### 이전 대화 이어가기
+
+`messages`에 이전 발화를 오래된 순서부터 담고, 마지막에 현재 `user` 메시지를 넣습니다. 각 발화의 역할은 `user` 또는 `assistant`입니다. 서버는 이 배열 앞에 WM AI 시스템 프롬프트를 추가합니다. [Ollama 대화 API](https://docs.ollama.com/api/chat)
+
+```bash
+curl -sS http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"web_search":"off","messages":[
+    {"role":"user","content":"프로젝트 코드는 WMAI-417입니다."},
+    {"role":"assistant","content":"프로젝트 코드를 확인했습니다."},
+    {"role":"user","content":"앞서 알려 준 프로젝트 코드를 그대로 적어 주세요."}
+  ]}'
+```
+
+### 텍스트 A/S 분석
+
+`POST /api/v1/chat`의 증상·수리 질문은 `repair_result`를 반환합니다. 일반 대화, 정보·이미지 요청에서는 `repair_result`가 `null`입니다. `answer`, `message.content`, 검색 상태, 출처와 이미지 필드는 기존 형식을 사용합니다.
+
+```bash
+curl -sS http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"messages":[{"role":"user","content":"변기에서 물이 새요."}],"stream":false}'
+```
+
+| `recommended_action` | 결과 |
+| --- | --- |
+| `self_repair` | 작업 전 확인 조건, 공구, 부품, 단계별 설명·주의사항·완료 확인 방법과 작업 중단 조건 |
+| `needs_more_info` | 보고된 관찰, 가능한 원인, 판단에 필요한 질문과 선택지 |
+| `complex` | 위험도, 안전하게 살펴볼 범위, 전문가 점검 사항 및 확인 가능한 작업 개요 |
+
+`observations`에는 사용자가 설명한 증상이 들어갑니다. `possible_causes[].status`는 `possible`이고, `unverified`로 확인이 필요한 항목을 표시합니다. 검증 가능한 비용과 시간 데이터가 없는 현재 배포에서는 `estimated_cost`와 `estimated_time`이 `null`입니다. `analysis_status`의 `limited`는 검증 범위가 제한되거나 작업이 전문가 경로로 전환됐음을, `unavailable`은 모델 결과를 확인할 수 없어 서버의 안전 안내만 적용했음을 뜻합니다.
+
+`tools`와 `parts`는 `name`과 `image_ids`를 가진 객체입니다. `repair_steps`는 `step_id`, `phase`, `title`, `description`, `precautions`, `completion_check`, `image_ids`, `source_ids`를 제공합니다. 참조 ID는 같은 응답의 외부 검색 결과와 연결됩니다. 이미지 관련성은 검색 메타데이터로 판단하며 발췌한 공개 자료는 사용자 제품에 대한 제조사 확인과 구분합니다. 전기·가스·구조 등 위험 징후에는 서버 안전 규칙을 우선 적용합니다. [한국가스안전공사 누출 시 응급조치](https://kgs.or.kr/kgs/abad/view.do) · [ESFI 전기 안전 지침](https://www.esfi.org/electrical-safety-dos/)
+
+샤워기 호스 등 사용자 교체형 급수 부품은 서버가 급수 차단과 작업 후 누수 확인을 수리 단계 앞뒤에 배치합니다. Ollama가 생성한 분리·조립 단계는 부품과 조치가 사용자의 요청에 맞고 안전 조건을 통과할 때만 그 사이에 들어갑니다.
+
+추가 질문의 선택지를 보내려면 이전 사용자 메시지를 그대로 유지하고 새 사용자 메시지를 추가합니다. `clarification_answer.question_id`에는 받은 `clarification.id`를, `clarification_answer.option_id`에는 선택한 `clarification.options[].id`를 넣습니다. 두 값은 서버가 발급합니다. 앱이 재시작됐거나 다른 대화의 ID를 보낸 경우 `422 invalid_clarification_answer`가 반환되므로 질문을 다시 받아야 합니다. `photo_requested`는 사진으로 확인이 필요한 경우를 표시하며, 현재 분석 입력은 텍스트입니다.
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "변기에서 물이 새요."},
+    {"role": "user", "content": "선택했어요."}
+  ],
+  "clarification_answer": {
+    "question_id": "응답의 clarification.id",
+    "option_id": "선택한 옵션의 id"
+  }
+}
+```
+
+### 공구와 부품의 온라인 구매 검색
+
+`GET /api/v1/search/products`는 `query`와 선택적인 `limit`을 받습니다. 기본 한도는 5개이며 설정 범위 안에서 최대 10개를 요청할 수 있습니다. 지원하는 공구·부품 명칭과 공개 브랜드·규격만 검색어로 선별합니다. 인식하지 못한 상품 범위는 직접 호출에서 `400 invalid_product_query`를 반환합니다.
+
+```bash
+curl -sS -G http://127.0.0.1:8100/api/v1/search/products \
+  --data-urlencode 'query=몽키스패너' --data-urlencode 'limit=5'
+
+curl -sS -N http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"messages":[{"role":"user","content":"샤워기 호스 교체 방법과 필요한 부품 알려줘."}],"stream":true,"product_search":"auto","web_search":"off","image_search":"off"}'
+```
+
+`product_search=auto`는 명시적인 온라인 구매 요청과 검증된 저위험 셀프 수리에 적용합니다. `on`은 지원 범위 내 검색을 요청하고 `off`는 상품 검색을 생략합니다. 웹·이미지 옵션은 별도로 설정할 수 있습니다. `needs_more_info`, `complex` 또는 위험 징후가 있는 수리의 구매 후보는 제한합니다. 시공 정보나 제품 규격이 부족하면 기존 추가 질문과 안전 판정을 우선합니다.
+
+`products`의 `link_type`은 `product_page`, `search_page`, `comparison_page`입니다. 서버는 검색 인덱스가 돌려준 URL과 제목을 사용합니다. `product_url`은 상품 상세로 분류한 링크에만 있으며 `source_url`은 모든 후보의 실제 검색 결과 주소입니다. `search_result_only`는 검색 인덱스에서 얻은 후보입니다. 현재 공급자는 판매 페이지를 별도로 요청하지 않으며, `sale_page_verified`는 직접 검증 가능한 공급자용 상태입니다. `price_basis=search_snippet`은 검색 요약에 표시된 가격이며 판매가와 재고는 판매처에서 확인해야 합니다. 확인할 값이 없으면 `price`, `currency`, `availability`, `specifications` 등에 `null`을 반환합니다. 규격이 검색 제목에서 일치해도 실제 부품과의 호환성은 `unverified`입니다.
+
+JSON 응답과 NDJSON의 `done`에 `product_search_used`, `product_search_status`, `product_queries`, `products`, `product_groups`가 들어갑니다. 각 `product_group.item_id`는 해당 응답의 `repair_result.tools[]` 또는 `parts[]`의 `id`와 연결됩니다. 복수 상품은 `product_ids`로 연결하고, 확인해야 할 치수와 연결 구조는 `compatibility_note`를 사용합니다. 순수 구매 요청은 검색 결과로 서버가 본문을 구성하며 `done_reason`은 `product_search`입니다. A/S는 검증된 답변을 먼저 보낼 수 있고, 상품 메타데이터는 `done`에 담깁니다.
+
+현재 SearXNG 일반 카테고리를 쓰는 `SearXNGProductProvider`를 사용합니다. 상품 공급자를 교체해도 검색 서비스의 한도·캐시·응답 형식을 재사용할 수 있습니다. 상품 검색은 응답당 기본 최대 3개 검색어와 총 10개 후보를 사용하고, 두 검색을 병행하며 단일 요청 예산은 기본 15초입니다. `partial`은 검색·비교 페이지만 얻었거나 일부 검색이 실패한 경우입니다. 실패 상태에서도 모델 답변과 A/S 분석을 전달합니다. 환경변수는 `.env.example`의 `PRODUCT_SEARCH_*` 항목을 참고하세요. [SearXNG 검색 API](https://docs.searxng.org/dev/search_api.html)
+
+### 실시간 스트리밍
+
+```bash
+curl -sS -N http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"stream":true,"web_search":"on","messages":[{"role":"user","content":"Python pathlib Path와 PurePath의 차이를 공식 문서에서 찾아 설명해 주세요."}]}'
+```
+
+`stream: true`이면 응답 형식은 `application/x-ndjson`입니다. 일반 대화에서는 검색을 마친 뒤 Ollama 스트림의 문장이나 줄 단위 텍스트를 점검해 전달합니다. A/S는 Ollama JSON 전체를 스키마와 안전 규칙으로 검증한 뒤 `delta`와 `done.repair_result`를 보냅니다. 확인된 위험에 대한 서버 안전 안내는 먼저 보낼 수 있습니다. 마지막 `done`은 검색 상태와 완성된 답변을 담습니다. Ollama의 첫 토큰 시간과 클라이언트의 첫 답변 텍스트 시간은 다를 수 있습니다. [Ollama 구조화 출력](https://docs.ollama.com/capabilities/structured-outputs)
+
+수신 데이터를 줄바꿈까지 모아 각 줄을 JSON으로 해석하고, `delta`의 `content`를 순서대로 이어 붙입니다. `done`의 `answer`는 같은 텍스트를 반환하며, `sources`, `images`, `image_groups`에서 출처와 참고 이미지를 받을 수 있습니다. `error`로 종료되거나 종료 이벤트 없이 연결이 끊기면 미완료로 처리하세요.
+
+```jsonl
+{"type":"delta","content":"PurePath는 파일을 열지 않고 경로를 조합하고 분석할 때 씁니다."}
+{"type":"delta","content":"\n\n### 웹 검색 요약에서 확인한 내용\n\n- [1] Pure paths provide computational operations.\n"}
+{"type":"done","model":"qwen3-vl:8b-instruct","done_reason":"stop","answer":"PurePath는 파일을 열지 않고 경로를 조합하고 분석할 때 씁니다.\n\n### 웹 검색 요약에서 확인한 내용\n\n- [1] Pure paths provide computational operations.\n","search_used":true,"search_status":"success","search_query":"Python pathlib 공식 문서","sources":[{"id":1,"title":"pathlib","content":"Pure paths provide computational operations.","url":"https://docs.python.org/3/library/pathlib.html","engine":"google","score":2.0,"publishedDate":null,"thumbnail":null}],"image_search_used":false,"image_search_status":"skipped","image_queries":[],"images":[],"image_groups":[],"repair_result":null}
+```
+
+### 오류 확인
+
+| HTTP 상태 | 상황 |
+| --- | --- |
+| `404` | Ollama가 설정된 대화 모델을 찾지 못함 |
+| `422` | 비어 있는 메시지, 지원하지 않는 역할, 대화와 일치하지 않는 추가 질문 선택지 |
+| `429` | 동시 실행 한도에 도달함. 생성 중인 요청이 끝난 뒤 재시도합니다. |
+| `502` | Ollama 오류, 검증할 수 없는 `repair_analysis_invalid` 또는 출력 상한으로 잘린 `repair_analysis_truncated` |
+| `503` | Ollama에 연결할 수 없거나 일시적으로 사용할 수 없음. `/health`에서는 `status: degraded`를 반환합니다. |
+| `504` | Ollama 연결 또는 응답 대기 시간이 초과됨 |
+
+필수값과 형식 검증에서 생긴 `422`는 상세를 `detail`에 담습니다. 추가 질문 선택지 확인, 대화 생성, 모델 조회의 처리 오류는 `{"error":{"code":"...","message":"..."}}` 형식을 사용합니다. 스트리밍이 시작된 뒤에는 HTTP `200` 응답의 마지막 줄에 `{"type":"error","error":{"code":"...","message":"..."}}`를 전달합니다. 상태 확인의 오류 상세는 `ollama.error`에 담깁니다. [Ollama 오류 문서](https://docs.ollama.com/api/errors)
+
+동시 실행 제한을 확인하려면 한 터미널에서 긴 스트리밍 답변을 요청하고, 생성이 진행되는 동안 다른 터미널에서 일반 대화를 호출하세요. 기본 설정에서는 두 번째 요청에 `429`가 반환됩니다. 같은 시점에 `/health`와 `/api/v1/models`를 조회할 수 있습니다.
+
+### 단위 테스트
+
+```
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+모의 SearXNG와 Ollama로 검색·채팅 호환성, 선택지와 대화 이력 검증, 위험 수리 차단, 잘린 A/S 응답 처리를 검사합니다. 스트리밍 테스트는 일반 채팅의 조기 전송, A/S 검증 전 출력 차단, 최종 답변과 `delta` 결합 결과의 일치를 확인합니다.
+
+### 실제 연동 테스트
+
+로컬 8100 서버를 실행한 상태에서 다음 명령을 실행하면 Swagger, SearXNG 검색, 일반 대화, 검색 기반 답변과 스트리밍을 확인합니다.
+
+```
+.venv/bin/python tests/run_live_search.py -v
+.venv/bin/python tests/run_live_images.py --report /tmp/wm-ai-live-images.json
+```
+
+이미지 연동 테스트는 지정된 질문과 모드의 실제 답변·출처·이미지 URL·오류를 기록합니다. 스트리밍에서는 첫 NDJSON 이벤트까지 걸린 시간과 `delta`에서 처음 텍스트가 도착한 시간을 각각 측정합니다. 두 값이 같으면 첫 이벤트가 곧 답변 텍스트입니다.
+
+## 코드 위치
+
+| 파일 | 역할 |
+| --- | --- |
+| `app/__main__.py` | 루프백 주소와 포트 8100을 사용하는 실행 진입점 |
+| `app/main.py` | FastAPI 앱, Ollama·SearXNG 클라이언트 수명 주기, 공통 오류 응답 |
+| `app/api.py` | 상태, 모델 목록, 대화 및 웹·이미지 검색 API, 스트리밍 이벤트 |
+| `app/ollama.py` | Ollama 통신, 타임아웃, 대화 동시 실행 제한 |
+| `app/searxng.py` | SearXNG 검색 요청, 이미지 캐시 및 업스트림 오류 처리 |
+| `app/chat_intent.py` | 질문과 대화 이력을 바탕으로 한 응답·검색 판단 |
+| `app/search_query.py`, `app/web_search.py` | 검색어와 의도 검사, 채팅에 사용할 근거 구성 |
+| `app/image_search.py`, `app/image_results.py` | 이미지 검색어·그룹 구성, 엔진 필드 정규화 |
+| `app/search_results.py` | 공개 URL 검증과 검색 결과 정규화에 사용할 공통 함수 |
+| `app/grounded_answer.py`, `app/work_guidance.py` | 답변의 근거·수치 점검과 위험 작업 정책 |
+| `app/config.py`, `app/schemas.py`, `app/prompts.py` | 환경 설정, API 데이터 형식, 기본 시스템 프롬프트 |
+# wmenc-ai-core
