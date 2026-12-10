@@ -1,14 +1,18 @@
 import os
 from pathlib import Path
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_validator
+
+from app.system_context import DEFAULT_TIMEZONE
 
 
 class Settings(BaseModel):
     model_config = ConfigDict(validate_default=True, hide_input_in_errors=True)
 
+    system_timezone: ZoneInfo = Field(default=DEFAULT_TIMEZONE, validation_alias="WM_AI_TIMEZONE")
     ollama_base_url: HttpUrl = Field(
         default="http://127.0.0.1:11434", validation_alias="OLLAMA_BASE_URL"
     )

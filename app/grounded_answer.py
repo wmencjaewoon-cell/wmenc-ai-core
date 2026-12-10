@@ -77,7 +77,7 @@ class GroundedAnswer:
 
     def __init__(
         self, question: Question, messages: list[ChatMessage], excerpts: dict[int, str], *,
-        check_references: bool, image_count: int, web_attempted: bool,
+        check_references: bool, image_count: int, web_attempted: bool, freshness_notice: str = "",
     ) -> None:
         self._question = question
         self._excerpts = excerpts
@@ -95,7 +95,7 @@ class GroundedAnswer:
         ] if question.intent == "symptom" else []
         self._emitted_sources: set[int] = set()
         self._work_statements: set[str] = set()
-        self._notice = SAFETY_NOTICES[question.risk] if question.risk else ""
+        self._notice = SAFETY_NOTICES[question.risk] if question.risk else freshness_notice
         if not self._notice and web_attempted and question.needs_facts and not excerpts and not question.visual:
             self._notice = "이 요청의 공식 자료나 최신 정보를 확인할 수 있는 웹 검색 근거를 확보하지 못했습니다."
         self._has_text = False
@@ -181,7 +181,11 @@ class GroundedAnswer:
             return ""
         heading = ""
         if not self._emitted_sources:
-            heading = ("\n\n" if self._has_text else "") + "### 웹 검색 요약에서 확인한 내용\n\n"
+            if self._has_text:
+                heading = "\n\n"
+            elif self._notice:
+                heading = self._notice + "\n\n"
+            heading += "### 웹 검색 요약에서 확인한 내용\n\n"
         self._emitted_sources.add(source_id)
         self._has_text = True
         quote = _MARKUP.sub(r"\\\1", self._excerpts[source_id])

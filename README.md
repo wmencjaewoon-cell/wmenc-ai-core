@@ -42,6 +42,7 @@ FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.
 
 | 설정 | `.env.example` 값 | 설명 |
 | --- | --- | --- |
+| `WM_AI_TIMEZONE` | `Asia/Seoul` | 응답과 최신 검색의 날짜 기준에 사용할 IANA 시간대 |
 | `OLLAMA_BASE_URL` | `http://192.168.0.198:11434` | Ollama 기본 주소. 설정을 생략하면 `http://127.0.0.1:11434`를 사용합니다. |
 | `OLLAMA_MODEL` | `qwen3-vl:8b-instruct` | 대화 모델 이름. 모델을 바꾸려면 Ollama에 설치된 대화 모델 태그를 지정합니다. |
 | `OLLAMA_CONNECT_TIMEOUT_SECONDS` | `5` | Ollama 연결 제한 시간(초) |
@@ -185,6 +186,25 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 기본값 `stream: false`에서는 `model`, `message`, `done_reason`과 검색 정보가 들어 있는 JSON을 한 번 반환합니다. `answer`는 기존 `message.content`와 같은 답변 텍스트입니다. `message`를 클라이언트가 보관하면 다음 요청의 대화 이력에 넣을 수 있습니다.
 
+### 날짜와 시간
+
+Core는 채팅 요청마다 서버 시계를 읽습니다. `WM_AI_TIMEZONE`에 설정한 시간대로 날짜와 시각을 계산하며, Ollama를 호출할 때는 요일과 UTC 오프셋을 포함한 ISO 8601 시각을 시스템 메시지에 전달합니다. 시간대를 지정하지 않으면 한국 시간인 `Asia/Seoul`을 사용합니다.
+
+오늘·어제·내일의 날짜, 현재 시각, 특정 날짜의 요일, 이번 달, 올해, 남은 일수만 묻는 문장은 `done_reason: "system_time"`으로 답합니다. JSON과 NDJSON 모두 기존 형식으로 응답합니다. 남은 일수는 오늘에서 목표일까지의 달력 날짜 차이이며, 연도를 생략한 목표일은 설정한 시간대의 올해를 기준으로 해석합니다. 여러 주제를 묻는 문장에는 일반 채팅 흐름을 적용합니다.
+
+```bash
+curl -sS -N http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"stream":true,"messages":[{"role":"user","content":"오늘이 몇년 몇월 몇일이야?"}]}'
+```
+
+Windows에서는 `requirements.txt`에 포함된 `tzdata`를 설치하면 `zoneinfo`가 IANA 시간대를 읽을 수 있습니다. 다음 PowerShell 명령으로 한국어 날짜·요일과 시간대 데이터 경로를 확인할 수 있습니다. [Python zoneinfo 문서](https://docs.python.org/3/library/zoneinfo.html#data-sources)
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_system_context.py
+```
+
 ### 검색 기반 대화
 
 ```
@@ -197,7 +217,7 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 | --- | --- |
 | `auto` | 기본값. 일반 대화와 일반 지식은 바로 답변합니다. 최신·공식 정보나 수리 자료가 필요하면 검색합니다. 사진 요청은 이미지 검색을 우선합니다. 일부 제품 질문의 검색 여부가 모호할 때만 Ollama로 짧게 분류합니다. |
 | `on` | 공개 검색어 검사를 통과하면 웹 검색을 요청합니다. |
-| `off` | 웹 검색을 생략하고 대화 내용으로 답변합니다. |
+| `off` | 웹 검색을 생략합니다. 최신 정보의 확인이 필요한 질문에는 검색 근거가 없음을 표시합니다. |
 
 검색은 질문당 최대 한 번 실행합니다. 최신 사용자 메시지에서 160자 이내의 공개 검색어를 구성하고, 주소·연락처·자격 증명·내부 문서 등 인식 가능한 개인정보 및 기밀 패턴을 검사합니다. 민감한 대화는 `web_search: "off"`로 요청할 수 있습니다. 검색 API는 설정된 SearXNG 주소에만 접속하고, 출처 URL은 조회 대상 대신 응답 데이터로 사용합니다.
 
@@ -214,6 +234,10 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 | `unavailable`, `timeout`, `error` | 연결 실패, 시간 초과, 검색 응답 또는 의도 판단 오류 |
 
 검색 근거가 부족하면 일반 대화와 안전 점검 안내를 제공하며, API는 `search_status`에 검색 상태를 기록합니다. 공식 자료·가격·규격처럼 확인이 필요한 요청은 검색 근거가 없음을 답변에 밝힙니다. `search_query`는 SearXNG에 보낸 공개 검색어이며, 검색 요청을 만들지 않은 경우 `null`입니다.
+
+오늘 뉴스, 날씨, 최신 건축·공사·입찰 정보, 현행 정책·법령, 최신 제품 가격은 요청 시점의 날짜를 기준으로 검색합니다. 뉴스는 게시일이나 제목에 명시된 판본 날짜를 확인합니다. 날씨는 요청 지역과 날짜가 확인되는 기상청 검색 요약을 사용합니다. 날짜가 확인된 검색 요약은 실시간 관측, 판매가·재고, 법령 적용 여부와 구분해 표시합니다.
+
+현재 정보에 필요한 근거가 없으면 `done_reason: "freshness_unverified"`와 확인하지 못한 이유를 반환합니다. 검색 결과 중 날짜 기준을 충족하는 출처가 없으면 `search_status`는 `no_results`입니다. 검색이 꺼져 있거나 요청이 실패하면 `search_status`에서 그 상태를 확인할 수 있습니다.
 
 ### 채팅의 이미지 카드
 
@@ -406,6 +430,8 @@ node --disable-warning=ExperimentalWarning tests/check_market_edge_contract.mjs 
 | `app/ollama.py` | Ollama 통신, 타임아웃, 대화 동시 실행 제한 |
 | `app/searxng.py` | SearXNG 검색 요청, 이미지 캐시 및 업스트림 오류 처리 |
 | `app/chat_intent.py` | 질문과 대화 이력을 바탕으로 한 응답·검색 판단 |
+| `app/system_context.py`, `app/date_time.py` | 요청 시각 조회와 날짜·시간 직접 응답 |
+| `app/fresh_search.py` | 최신 정보용 검색 기간과 출처 날짜 확인 |
 | `app/search_query.py`, `app/web_search.py` | 검색어와 의도 검사, 채팅에 사용할 근거 구성 |
 | `app/image_search.py`, `app/image_results.py` | 이미지 검색어·그룹 구성, 엔진 필드 정규화 |
 | `app/search_results.py` | 공개 URL 검증과 검색 결과 정규화에 사용할 공통 함수 |

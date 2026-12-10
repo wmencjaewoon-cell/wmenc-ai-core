@@ -21,6 +21,7 @@ from app.repair_schema import (
 )
 from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMetadata
 from app.search_query import normalize_query
+from app.system_context import SystemContext
 
 _DRAFT_SCHEMA = RepairDraft.model_json_schema()
 _DRAFT_SCHEMA["required"].extend(["possible_causes", "stop_conditions", "guide"])
@@ -104,6 +105,7 @@ class RepairContext:
     observations: list[str]
     latest_report: str
     hazards: tuple[RepairHazard, ...]
+    system_context: SystemContext
 
     @property
     def safety_notice(self) -> str:
@@ -139,7 +141,9 @@ def is_repair_question(question: Question, selection: SelectedOption | None) -> 
     )
 
 
-def repair_context(body: ChatRequest, question: Question, selection: SelectedOption | None) -> RepairContext:
+def repair_context(
+    body: ChatRequest, question: Question, selection: SelectedOption | None, system_context: SystemContext,
+) -> RepairContext:
     user_turns = [message.content for message in body.messages if message.role == "user"]
     latest = _OBSERVATION_CLEANUP.sub("", question.text).strip()
     last_is_receipt = bool(selection and (_SIMPLE_SELECTION.fullmatch(latest) or not _HOUSEHOLD.search(latest)
@@ -155,7 +159,7 @@ def repair_context(body: ChatRequest, question: Question, selection: SelectedOpt
         hazards.append(question.risk)
     if selection and len(user_turns) > 1:
         hazards.extend(detect_hazards(normalize_query(user_turns[-2])))
-    return RepairContext(body, question, selection, user_turns, observations, latest, tuple(dict.fromkeys(hazards)))
+    return RepairContext(body, question, selection, user_turns, observations, latest, tuple(dict.fromkeys(hazards)), system_context)
 
 
 async def complete_repair(
@@ -205,6 +209,7 @@ async def _generate_draft(
         _repair_messages(context, evidence), system_prompt=prompt, temperature=0.15 if correction else 0.0,
         repeat_penalty=1.13, output_format=_RETRY_SCHEMA if correction else _response_schema(context),
         num_predict=850 if context.hazards else 1750 if context.question.intent == "repair" else 1200,
+        system_context=context.system_context,
     )
     if response.done_reason in {"length", "max_tokens"}:
         raise ApiError(502, "repair_analysis_truncated", "A/S 분석이 생성 상한에서 중단됐습니다.")

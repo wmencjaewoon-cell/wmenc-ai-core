@@ -19,6 +19,7 @@ from app.as_analysis.text import RepairCompletion, RepairContext, complete_repai
 from app.errors import ApiError
 from app.ollama import OllamaClient
 from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMetadata
+from app.system_context import SystemContext
 
 logger = logging.getLogger(__name__)
 _DIAGNOSIS_SCHEMA = DiagnosisOutput.model_json_schema()
@@ -58,7 +59,7 @@ class AnalysisPipeline:
     async def _generate(
         self, prompt: str, *, system: str, schema: dict, tokens: int, images: tuple[str, ...] = (),
         temperature: float = 0.0, queued: bool, num_ctx: int, analysis_id: UUID | None,
-        stage: str, attempt: int, trace: AnalysisTrace | None,
+        stage: str, attempt: int, trace: AnalysisTrace | None, system_context: SystemContext,
     ) -> str:
         started = monotonic()
         logger.info("A/S model_start analysis_id=%s stage=%s attempt=%d num_ctx=%d num_predict=%d",
@@ -69,7 +70,7 @@ class AnalysisPipeline:
                 system_prompt=system, output_format=schema, num_predict=tokens, images=images,
                 temperature=temperature, think=False,
                 queue_timeout=self.ollama.settings.ollama_chat_timeout if queued else None,
-                num_ctx=num_ctx,
+                num_ctx=num_ctx, system_context=system_context,
             )
         except ApiError as error:
             if trace is not None:
@@ -104,6 +105,7 @@ class AnalysisPipeline:
         trace: AnalysisTrace | None = None,
     ) -> dict:
         diagnosis_started = monotonic()
+        system_context = SystemContext.capture(self.ollama.settings.system_timezone)
         safety = observed_safety(f"{description} {(clarification_answer or {}).get('label', '')}")
         if safety is not None:
             if trace is not None:
@@ -123,6 +125,7 @@ class AnalysisPipeline:
                 build_diagnosis_prompt(description, has_image, clarification_answer, source_image_count, video_frame_counts),
                 system=DIAGNOSIS_SYSTEM_PROMPT, schema=_DIAGNOSIS_SCHEMA, tokens=1536, images=images, queued=queued,
                 num_ctx=num_ctx, analysis_id=analysis_id, stage="diagnosis", attempt=1, trace=trace,
+                system_context=system_context,
             )
         except ManualValidationError as error:
             if trace is not None:
@@ -187,6 +190,7 @@ class AnalysisPipeline:
                         system=MANUAL_SYSTEM_PROMPTS[kind], schema=schema, tokens=tokens,
                         temperature=0.0 if attempt == 1 else 0.2, queued=queued, num_ctx=num_ctx,
                         analysis_id=analysis_id, stage="manual", attempt=attempt, trace=trace,
+                        system_context=system_context,
                     )
                 completed = complete_diagnosis_report(
                     diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,

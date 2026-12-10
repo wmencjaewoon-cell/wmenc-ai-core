@@ -10,7 +10,9 @@ from fastapi.responses import StreamingResponse
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
 from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
 from app.chat_intent import analyze_question
+from app.date_time import date_time_answer
 from app.errors import ApiError
+from app.fresh_search import fresh_search
 from app.grounded_answer import GroundedAnswer
 from app.image_search import prepare_image_search
 from app.ollama import OllamaChat, OllamaClient
@@ -19,6 +21,7 @@ from app.product_schema import ProductSearchMetadata, ProductSearchResponse
 from app.product_search import ProductSearchService, purchase_answer
 from app.prompts import (
     COMPANY_QUESTION_PROMPT,
+    FRESH_SEARCH_EVIDENCE_PROMPT,
     IMAGE_REFERENCE_PROMPT,
     REPAIR_PROCEDURE_PROMPT,
     SYMPTOM_PROMPT,
@@ -44,6 +47,7 @@ from app.schemas import (
 )
 from app.search_query import MAX_QUERY_LENGTH, explicit_web_search, local_only
 from app.searxng import SearXNGClient
+from app.system_context import SystemContext
 from app.user_api import AUTH_RESPONSES, OptionalUserSession
 from app.user_context_chat import context_answer
 from app.web_search import prepare_web_search, search_evidence
@@ -196,6 +200,7 @@ async def open_chat(
     body: ChatRequest, ollama: Ollama, search: Search, products: Products, user: OptionalUserSession,
     analysis: SpecializedAnalysis,
 ) -> AsyncIterator[PreparedChat | PreparedRepair | PreparedText]:
+    system_context = SystemContext.capture(ollama.settings.system_timezone)
     question = analyze_question(body.messages)
     selection = None
     if body.clarification_answer is not None:
@@ -207,7 +212,12 @@ async def open_chat(
             risk=question.risk or prior.risk, web=question.web if question.intent == "repair" else False,
         )
 
-    repair = repair_context(body, question, selection) if is_repair_question(question, selection) else None
+    if selection is None and (clock_answer := date_time_answer(question.text, system_context)) is not None:
+        yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                           clock_answer, ProductSearchMetadata(), "system_time")
+        return
+
+    repair = repair_context(body, question, selection, system_context) if is_repair_question(question, selection) else None
     private_answer = await context_answer(
         question.text, body.location, user, allow_local=not (question.risk or (repair and repair.hazards)),
     )
@@ -217,7 +227,13 @@ async def open_chat(
                            text, ProductSearchMetadata(), reason)
         return
 
-    purchasing = bool(not repair and not question.company and not local_only(question.text) and wants_purchase(question.text))
+    freshness = fresh_search(question.text, system_context) if not (repair or question.risk or question.company) else None
+    if freshness is not None:
+        question = replace(question, web=True, needs_facts=True)
+    purchasing = bool(
+        not repair and not question.company and freshness is None and not local_only(question.text)
+        and wants_purchase(question.text)
+    )
     if purchasing and not explicit_web_search(question.text):
         question = replace(question, web=False)
     search_body = body
@@ -226,7 +242,9 @@ async def open_chat(
         search_body = body.model_copy(update={"web_search": "off", "image_search": "off"})
     elif repair and (question.web is None or repair.needs_issue_area):
         question = replace(question, web=False)
-    web_task = asyncio.create_task(prepare_web_search(search_body, question, search, ollama))
+    web_task = asyncio.create_task(prepare_web_search(
+        search_body, question, search, ollama, system_context=system_context, freshness=freshness,
+    ))
     image_task = asyncio.create_task(prepare_image_search(search_body, question, search))
     try:
         metadata, images = await asyncio.gather(web_task, image_task)
@@ -243,6 +261,10 @@ async def open_chat(
     if repair:
         yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products)
         return
+    if freshness is not None and not excerpts:
+        yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model,
+                           freshness.limitation(), ProductSearchMetadata(), "freshness_unverified")
+        return
 
     user_turns = [message.content for message in body.messages if message.role == "user"]
     if purchasing:
@@ -255,6 +277,8 @@ async def open_chat(
     prompts = [WM_AI_SYSTEM_PROMPT]
     if excerpts:
         prompts.append(WEB_SEARCH_EVIDENCE_PROMPT)
+        if freshness is not None:
+            prompts.append(FRESH_SEARCH_EVIDENCE_PROMPT)
     elif question.needs_facts or (metadata.search_status != "skipped" and not question.visual):
         prompts.append(WEB_SEARCH_NO_EVIDENCE_PROMPT)
     if question.work:
@@ -284,13 +308,14 @@ async def open_chat(
         async with ollama.open_chat(
             body, system_prompt="\n\n".join(prompts), evidence=evidence,
             temperature=0.2 if excerpts or question.work or question.company or question.visual else None,
-            num_predict=num_predict,
+            num_predict=num_predict, system_context=system_context,
         ) as generation:
             yield PreparedChat(
                 stream=body.stream, search=metadata, images=images, generation=generation,
                 answer_filter=GroundedAnswer(
                     question, body.messages, excerpts, check_references=filter_links, image_count=len(images.images),
                     web_attempted=metadata.search_query is not None,
+                    freshness_notice=freshness.evidence_notice() if freshness is not None else "",
                 ),
                 products=product_task,
             )

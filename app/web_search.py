@@ -5,10 +5,12 @@ from urllib.parse import urlsplit
 from app.chat_intent import Question
 from app.citations import CitationFilter
 from app.errors import ApiError
+from app.fresh_search import FreshSearch
 from app.ollama import OllamaClient
 from app.schemas import ChatRequest, SearchMetadata, SearchStatus
-from app.search_query import build_search_query, check_search_privacy
+from app.search_query import build_search_query, check_search_privacy, local_only
 from app.searxng import SearXNGClient
+from app.system_context import SystemContext
 
 _SEARCH_ERROR_STATUS: dict[str, SearchStatus] = {
     "web_search_disabled": "disabled",
@@ -28,8 +30,9 @@ _INSTRUCTIONS_IN_SNIPPET = re.compile(
 
 async def prepare_web_search(
     body: ChatRequest, question: Question, search: SearXNGClient, ollama: OllamaClient,
+    *, system_context: SystemContext, freshness: FreshSearch | None = None,
 ) -> SearchMetadata:
-    if body.web_search == "off":
+    if body.web_search == "off" or (freshness is not None and local_only(question.text)):
         return SearchMetadata()
 
     decision = True if body.web_search == "on" else question.web
@@ -45,12 +48,14 @@ async def prepare_web_search(
             if body.web_search == "auto" and question.intent == "appearance" and question.tool_name else None
         )
         query = build_search_query(search_text or question.text)
+        if freshness is not None:
+            query = freshness.dated_query(query)
     except ApiError as exc:
         return SearchMetadata(search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error"))
 
     if decision is None:
         try:
-            decision = await ollama.needs_web_search(question.text)
+            decision = await ollama.needs_web_search(question.text, system_context=system_context)
         except ApiError as exc:
             if exc.detail.code == "chat_busy":
                 raise
@@ -59,7 +64,11 @@ async def prepare_web_search(
             return SearchMetadata()
 
     try:
-        result = await search.search(query)
+        result = await search.search(
+            query, time_range=freshness.time_range if freshness else None,
+            category="news" if freshness and freshness.topic == "news" else "general",
+            accept_source=freshness.accepts if freshness else None,
+        )
     except ApiError as exc:
         return SearchMetadata(
             search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error"),

@@ -1,9 +1,11 @@
 import asyncio
 import json
 import unittest
+from datetime import datetime
 from time import time
 from unittest.mock import patch
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -167,6 +169,22 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
             response = await self.http.get(endpoint, headers=self.other)
             self.assertEqual(response.status_code, 403)
             self.assertEqual(response.json()["error"]["code"], "user_scope_violation")
+
+    async def test_web_chat_clock_uses_verified_session_and_returns_direct_stream(self):
+        body = {**CHAT_BODY, "messages": [{"role": "user", "content": "오늘 날짜 알려줘"}]}
+        denied = await self.http.post(CHAT, json=body)
+        self.assertEqual(denied.status_code, 401)
+        with patch("app.system_context.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 10, tzinfo=ZoneInfo("Asia/Seoul"))
+            response = (await self.http.post(CHAT, headers=self.allowed, json=body)).raise_for_status()
+        delta, done = [json.loads(line) for line in response.text.splitlines()]
+        self.assertEqual(delta["content"], "오늘은 2026년 12월 10일 목요일입니다.")
+        self.assertEqual(done["answer"], delta["content"])
+        self.assertEqual(done["done_reason"], "system_time")
+        self.assertEqual(self.auth_requests, [_USER_A])
+        self.assertFalse(self.profile_filters)
+        self.assertFalse(self.model_requests)
+        self.assertFalse(self.search_queries)
 
     async def test_request_rate_uses_a_rolling_window_and_verified_user_id(self):
         limiter = WebRequestLimiter(max_concurrent=2, max_requests=2, window_seconds=60)

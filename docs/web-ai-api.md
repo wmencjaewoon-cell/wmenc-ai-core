@@ -61,6 +61,10 @@ Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버�
 | `GET /api/v1/web/user/context` | 현재 로그인한 사용자의 토큰 | 본인 프로필, 대표동네와 반경 |
 | `POST /api/v1/web/as/nearby` | 완료된 **기존 Market 분석**의 `analysis_id`와 연관된 `home_id` | `nearby-as-places`의 `internal`, `external`, `warning` |
 
+채팅의 단독 날짜·시간 질문은 Core의 `WM_AI_TIMEZONE`에 맞춰 답합니다. 기본값은 `Asia/Seoul`입니다. JSON과 NDJSON의 `done`에 `done_reason: "system_time"`이 오면 기존 `answer`를 표시하면 됩니다. 날짜, 요일, 남은 일수의 응답 형식과 Windows 검증 명령은 [Core 실행 문서](../README.md#날짜와-시간)에 있습니다.
+
+뉴스, 날씨 등 최신 정보의 시점을 확인하지 못하면 `done_reason: "freshness_unverified"`와 확인 가능한 범위를 설명하는 `answer`가 옵니다. 화면에서 검색 상태를 표시할 때는 기존 `search_status`, `search_used`, `sources`를 사용합니다.
+
 전문 분석의 `status`는 `completed`, `needs_more_info`, `limited`, `emergency`, `failed`입니다. 상세 검증 소진은 HTTP 200 `limited`에 진단, 원인 후보와 안전한 대응을 담습니다. 지원 가능한 조치가 부족하면 `recommended_action`을 `expert_required`로 돌리되 `diagnostics.difficulty`의 진단 추정치와 `diagnostics.manual_status=unavailable`을 별도로 표시합니다. 모델 호출 자체가 실패하면 HTTP 오류와 함께 `status=failed`, `error` 및 수집한 진단 정보가 옵니다. 인증·입력 검증 오류는 Core의 공통 오류 형식을 사용합니다.
 
 `WebAnalysisResult`에는 `report` 외에 `steps`, `tools`, `parts`, `images`, `searches`, `elapsed_seconds`, `diagnostics`가 있습니다. `steps[].step_id`는 한 테스트 응답에서 고유합니다. 단계·공구·부품의 `image_ids`는 최상위 `images[].id`를 참조합니다. 이미지의 `related_step_ids`에는 연결된 단계가 들어갑니다. `diagnostics`는 사용 모델, 모델·서버의 진단 유형, 추정 난이도, 상세 안내 상태, 호출별 입력·출력 토큰과 시간, 검증 실패 코드를 제공합니다. `searches`는 실제로 호출한 공개 이미지 검색어, 확인한 후보 수와 채택한 수를 제공합니다. 운영 분석 원문·사용자 ID·인증 헤더는 진단 필드에 포함하지 않습니다.

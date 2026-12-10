@@ -12,6 +12,7 @@ from app.config import Settings
 from app.errors import ApiError
 from app.prompts import WEB_SEARCH_DECISION_PROMPT, WM_AI_SYSTEM_PROMPT
 from app.schemas import ChatCompletion, ChatRequest, InstalledModel
+from app.system_context import SystemContext
 
 
 class _Version(BaseModel):
@@ -151,6 +152,7 @@ class OllamaClient:
         queue_timeout: float | None = None,
         think: bool | None = None,
         num_ctx: int | None = None,
+        system_context: SystemContext | None = None,
     ) -> AsyncIterator[OllamaChat]:
         messages: list[dict[str, object]] = [{"role": "system", "content": system_prompt}]
         messages.extend(message.model_dump() for message in chat.messages)
@@ -161,7 +163,7 @@ class OllamaClient:
         async with self._open_generation(
             messages, stream=chat.stream and output_format is None, temperature=temperature,
             num_predict=num_predict, output_format=output_format, repeat_penalty=repeat_penalty,
-            queue_timeout=queue_timeout, think=think, num_ctx=num_ctx,
+            queue_timeout=queue_timeout, think=think, num_ctx=num_ctx, system_context=system_context,
         ) as result:
             yield result
 
@@ -169,23 +171,23 @@ class OllamaClient:
         self, chat: ChatRequest, *, system_prompt: str, output_format: dict, num_predict: int,
         images: tuple[str, ...] = (), temperature: float = 0.0, repeat_penalty: float | None = None,
         queue_timeout: float | None = None, think: bool | None = None,
-        num_ctx: int | None = None,
+        num_ctx: int | None = None, system_context: SystemContext | None = None,
     ) -> OllamaCompletion:
         async with self.open_chat(
             chat, system_prompt=system_prompt, output_format=output_format, num_predict=num_predict,
             images=images, temperature=temperature, repeat_penalty=repeat_penalty,
-            queue_timeout=queue_timeout, think=think, num_ctx=num_ctx,
+            queue_timeout=queue_timeout, think=think, num_ctx=num_ctx, system_context=system_context,
         ) as generation:
             return await generation.complete()
 
-    async def needs_web_search(self, question: str) -> bool:
+    async def needs_web_search(self, question: str, *, system_context: SystemContext | None = None) -> bool:
         messages = [
             {"role": "system", "content": WEB_SEARCH_DECISION_PROMPT},
             {"role": "user", "content": question},
         ]
         async with self._open_generation(
             messages, stream=False, temperature=0.0, output_format=_SearchDecision.model_json_schema(),
-            num_predict=64, timeout=min(self.settings.ollama_chat_timeout, 12),
+            num_predict=64, timeout=min(self.settings.ollama_chat_timeout, 12), system_context=system_context,
         ) as result:
             completion = await result.complete()
         with _handle_ollama_errors():
@@ -205,7 +207,10 @@ class OllamaClient:
         queue_timeout: float | None = None,
         think: bool | None = None,
         num_ctx: int | None = None,
+        system_context: SystemContext | None = None,
     ) -> AsyncIterator[OllamaChat]:
+        context = system_context or SystemContext.capture(self.settings.system_timezone)
+        messages[0]["content"] = f"{messages[0]['content']}\n\n{context.system_prompt()}"
         try:
             if queue_timeout is None:
                 self._chat_slots.acquire_nowait()

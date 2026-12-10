@@ -2,7 +2,9 @@ import asyncio
 import json
 import os
 import unittest
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -41,6 +43,7 @@ def chunk(content: str, done: bool = False) -> dict:
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.search_questions = []
+        self.search_parameters = {"categories": "general"}
         self.ollama_requests = []
         self.search_payload = {"results": [result()], "unresponsive_engines": []}
         self.search_failure = None
@@ -94,7 +97,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         params = dict(request.url.params)
         self.search_questions.append(params.pop("q"))
         self.assertEqual(params, {
-            "format": "json", "language": "ko-KR", "categories": "general", "safesearch": "2",
+            "format": "json", "language": "ko-KR", "safesearch": "2", **self.search_parameters,
         })
         if self.search_failure:
             return await self.search_failure(request)
@@ -200,6 +203,170 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("일반적인 예시", data["answer"])
         self.assertNotIn("인기입니다", data["answer"])
         self.assertEqual(len(self.ollama_requests), 1)
+
+    async def test_system_time_skips_ollama_and_search_in_json_and_ndjson(self):
+        seoul = ZoneInfo("Asia/Seoul")
+        with patch("app.system_context.datetime") as clock:
+            clock.now.side_effect = [datetime(2026, 12, 31, 23, 59, 59, tzinfo=seoul),
+                                     datetime(2027, 1, 1, 0, 0, 0, tzinfo=seoul)]
+            response = (await self.chat("오늘이 몇년 몇월 몇일이야?", web_search="on")).raise_for_status()
+            stream = (await self.chat("오늘이 몇년 몇월 몇일이야?", stream=True)).raise_for_status()
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.json()["answer"], "오늘은 2026년 12월 31일 목요일입니다.")
+        self.assertEqual(response.json()["done_reason"], "system_time")
+        self.assertEqual(stream.headers["content-type"], "application/x-ndjson")
+        delta, done = [json.loads(line) for line in stream.text.splitlines()]
+        self.assertEqual(delta, {"type": "delta", "content": "오늘은 2027년 1월 1일 금요일입니다."})
+        self.assertEqual(done["answer"], delta["content"])
+        self.assertEqual(done["done_reason"], "system_time")
+        self.assertEqual(done["search_status"], "skipped")
+        self.assertEqual(done["sources"], [])
+        self.assertFalse(self.ollama_requests)
+        self.assertFalse(self.search_questions)
+
+    async def test_compound_question_keeps_history_and_current_system_prompt(self):
+        seoul = ZoneInfo("Asia/Seoul")
+        history = [{"role": "user", "content": "연습 자료의 날짜는 2025년 4월 2일이야."}]
+        question = "오늘 날짜를 알려줘. 그리고 반갑다고 인사해 줘."
+        with patch("app.system_context.datetime") as clock:
+            clock.now.side_effect = [datetime(2026, 12, 10, 0, 0, 1, tzinfo=seoul),
+                                     datetime(2026, 12, 10, 0, 0, 2, tzinfo=seoul)]
+            for _ in range(2):
+                response = (await self.chat(question, history=history)).raise_for_status().json()
+                self.assertEqual(response["done_reason"], "stop")
+            self.assertEqual(clock.now.call_count, 2)
+        for index, payload in enumerate(self.ollama_requests, 1):
+            system, past, last = payload["messages"]
+            self.assertEqual(system["role"], "system")
+            self.assertEqual(past, history[0])
+            self.assertEqual(last["content"], question)
+            self.assertIn(f'"iso_datetime":"2026-12-10T00:00:0{index}+09:00"', system["content"])
+            self.assertNotIn("2025년 4월 2일", system["content"])
+        self.assertEqual(len(self.ollama_requests), 2)
+        self.assertFalse(self.search_questions)
+
+    async def test_today_news_uses_seoul_day_and_filters_stale_unknown_and_future_publication(self):
+        self.search_parameters = {"categories": "news"}
+        self.search_payload["results"] = [
+            *(result(f"https://news.example.com/stale/{i}", content="며칠 전 기사", publishedDate="2026-12-05", score=10)
+              for i in range(6)),
+            result("https://news.example.com/yesterday", content="전날 기사", publishedDate="2026-12-09T14:59:00Z"),
+            result("https://news.example.com/today", content="새로 발표된 건축전 일정입니다.",
+                   publishedDate="Wed, 09 Dec 2026 16:00:00 GMT"),
+            result("https://news.example.com/unknown", content="날짜가 없는 기사", publishedDate=None),
+            result("https://news.example.com/future", content="아직 게시되지 않은 기사", publishedDate="2026-12-10T03:00:00Z"),
+        ]
+        self.grounded_answer = "[[1]]\n[[2]]\n"
+        with patch("app.system_context.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 2, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+            response = (await self.chat("오늘 뉴스 알려줘", stream=True)).raise_for_status()
+        *deltas, done = [json.loads(line) for line in response.text.splitlines()]
+        self.assertEqual(done["answer"], "".join(delta["content"] for delta in deltas))
+        self.assertEqual(self.search_questions, ["2026-12-10 뉴스"])
+        self.assertTrue(done["search_used"])
+        self.assertEqual([(item["id"], item["url"]) for item in done["sources"]], [(1, "https://news.example.com/today")])
+        self.assertIn("기사 게시일 또는 뉴스 판본 날짜", done["answer"])
+        self.assertIn("[1] 새로 발표된 건축전 일정입니다.", done["answer"])
+        self.assertEqual(len(self.ollama_requests), 1)
+        prompt = self.ollama_requests[0]["messages"][0]["content"]
+        self.assertIn("관측 시각과 예보 대상 시각", prompt)
+        self.assertIn('"iso_date":"2026-12-10"', prompt)
+        self.assertNotIn("전날 기사", self.ollama_requests[0]["messages"][-1]["content"])
+
+    async def test_news_with_only_stale_results_returns_limit_without_model(self):
+        self.search_parameters = {"categories": "news"}
+        with patch("app.system_context.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("Asia/Seoul"))
+            data = (await self.chat("오늘 뉴스 알려줘")).raise_for_status().json()
+        self.assertEqual(data["search_status"], "no_results")
+        self.assertEqual(data["done_reason"], "freshness_unverified")
+        self.assertFalse(data["search_used"])
+        self.assertFalse(data["sources"])
+        self.assertIn("2026년 12월 10일 목요일", data["answer"])
+        self.assertIn("근거를 확보하지 못했습니다", data["answer"])
+        self.assertFalse(self.ollama_requests)
+
+    async def test_news_edition_with_explicit_date_is_distinguished_from_dated_events(self):
+        self.search_parameters = {"categories": "news"}
+        self.search_payload["results"] = [
+            result("https://news.example.com/edition", title="[2026. 12. 10.] 오늘의 뉴스",
+                   content="오늘의 주요 뉴스입니다.", publishedDate=None),
+            result("https://news.example.com/event", title="2026년 12월 10일 건축전 개최 예정",
+                   content="행사 개최 예정일입니다.", publishedDate=None),
+        ]
+        self.grounded_answer = "[[1]]\n"
+        with patch("app.system_context.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("Asia/Seoul"))
+            data = (await self.chat("오늘 뉴스 알려줘")).raise_for_status().json()
+        self.assertEqual([item["url"] for item in data["sources"]], ["https://news.example.com/edition"])
+        self.assertIsNone(data["sources"][0]["publishedDate"])
+        self.assertIn("뉴스 판본 날짜", data["answer"])
+
+    async def test_weather_requires_official_matching_dated_summary(self):
+        self.search_parameters = {"categories": "general", "time_range": "day"}
+        self.search_payload["results"] = [
+            result("https://www.weather.go.kr/daily/seoul", title="서울 2026. 12. 10. 예보",
+                   content="서울은 오후에 구름이 많겠습니다.", publishedDate="2026-12-10"),
+            result("https://www.weather.go.kr/daily/busan", title="부산 2026. 12. 10. 예보",
+                   content="부산에는 오후에 비가 내리겠습니다.", publishedDate="2026-12-10"),
+            result("https://blog.example.com/seoul", title="서울 2026. 12. 10. 예보",
+                   content="서울에는 오후에 눈이 내리겠습니다.", publishedDate="2026-12-10"),
+            result("https://www.weather.go.kr/daily/undated", title="서울 예보",
+                   content="지금 날씨는 맑습니다.", publishedDate=None),
+        ]
+        self.grounded_answer = "[[1]]\n"
+        with patch("app.system_context.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("Asia/Seoul"))
+            data = (await self.chat("서울 날씨 알려줘")).raise_for_status().json()
+        self.assertEqual(self.search_questions, ["서울 날씨 2026-12-10"])
+        self.assertTrue(data["search_used"])
+        self.assertEqual([item["url"] for item in data["sources"]], ["https://www.weather.go.kr/daily/seoul"])
+        self.assertIn("현재 관측값은 별도 확인", data["answer"])
+        self.assertIn("오후에 구름이 많겠습니다", data["answer"])
+
+    async def test_unavailable_off_and_private_weather_do_not_generate_conditions(self):
+        self.search_parameters = {"categories": "general", "time_range": "day"}
+
+        async def timeout(_):
+            raise httpx.ReadTimeout("test")
+
+        self.search_failure = timeout
+        for question, mode, status in (
+            ("서울 현재 날씨 알려줘", "auto", "timeout"),
+            ("서울 날씨 알려줘", "off", "skipped"),
+            ("인터넷 검색 없이 서울 날씨 알려줘", "on", "skipped"),
+            ("서울 테헤란로 123 날씨 알려줘", "auto", "blocked"),
+        ):
+            with self.subTest(question=question):
+                data = (await self.chat(question, web_search=mode)).raise_for_status().json()
+                self.assertEqual(data["search_status"], status)
+                self.assertEqual(data["done_reason"], "freshness_unverified")
+                self.assertFalse(data["search_used"])
+                self.assertIn("근거를 확보하지 못했습니다", data["answer"])
+        self.assertEqual(len(self.search_questions), 1)
+        self.assertFalse(self.ollama_requests)
+
+    async def test_recency_routes_for_construction_bids_policy_and_product_price(self):
+        for question, time_range, source, expected in (
+            ("최신 건축 관련 정보 알려줘", "month", result(publishedDate="2026-12-05"), "공고 일정"),
+            ("최근 공사 및 입찰 정보 알려줘", "month", result(publishedDate="2026-12-05"), "공고 일정"),
+            ("현재 건축법과 관련 법령 알려줘", None,
+             result("https://www.law.go.kr/법령/건축법", content="건축법 [시행 2026. 10. 02.]", publishedDate=None), "시행일"),
+            ("최신 제품 정보와 가격 알려줘", "month", result(publishedDate="2026-12-05"), "가격과 재고"),
+        ):
+            with self.subTest(question=question):
+                self.search_parameters = {"categories": "general"}
+                if time_range:
+                    self.search_parameters["time_range"] = time_range
+                self.search_payload["results"] = [source]
+                self.grounded_answer = "[[1]]\n"
+                with patch("app.system_context.datetime") as clock:
+                    clock.now.return_value = datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("Asia/Seoul"))
+                    data = (await self.chat(question)).raise_for_status().json()
+                self.assertTrue(data["search_used"])
+                self.assertIn(expected, data["answer"])
+        self.assertEqual(len(self.ollama_requests), 4)
+        self.assertEqual(len(self.search_questions), 4)
 
     async def test_timeout_connection_error_malformed_reply_and_redirect(self):
         async def timeout(_):

@@ -1,11 +1,14 @@
 import asyncio
 from collections import OrderedDict
+from collections.abc import Callable
 from time import monotonic
+from typing import Literal
 
 import httpx
 
 from app.config import Settings
 from app.errors import ApiError
+from app.fresh_search import TimeRange
 from app.image_results import rank_images
 from app.schemas import ImageSearchResponse, SearchSource, WebSearchResponse
 from app.search_query import validate_public_query
@@ -15,7 +18,9 @@ _IMAGE_CACHE_SECONDS = 300
 _IMAGE_CACHE_SIZE = 128
 
 
-def _rank_results(results: list[object], limit: int) -> list[SearchSource]:
+def _rank_results(
+    results: list[object], limit: int, accept_source: Callable[[SearchSource], bool] | None,
+) -> tuple[list[SearchSource], bool]:
     candidates = []
     for index, item in enumerate(results):
         if not isinstance(item, dict):
@@ -45,13 +50,13 @@ def _rank_results(results: list[object], limit: int) -> list[SearchSource]:
     sources = []
     seen = set()
     for _, key, source in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
-        if key in seen:
+        if key in seen or (accept_source is not None and not accept_source(source)):
             continue
         seen.add(key)
         sources.append(source.model_copy(update={"id": len(sources) + 1}))
         if len(sources) == limit:
             break
-    return sources
+    return sources, bool(candidates)
 
 
 def _search_results(data: object) -> tuple[list[object], list[str], bool]:
@@ -71,16 +76,18 @@ def _search_results(data: object) -> tuple[list[object], list[str], bool]:
     return data["results"], failed_engines, bool(failures)
 
 
-def _parse_results(query: str, data: object, limit: int) -> WebSearchResponse:
+def _parse_results(
+    query: str, data: object, limit: int, accept_source: Callable[[SearchSource], bool] | None,
+) -> WebSearchResponse:
     results, failed_engines, has_failures = _search_results(data)
-    sources = _rank_results(results, limit)
-    if not sources and has_failures:
+    sources, has_candidates = _rank_results(results, limit, accept_source)
+    if not has_candidates and has_failures:
         raise ApiError(502, "searxng_engines_failed", "일부 검색 엔진에 오류가 발생했고 사용할 결과가 없습니다.")
-    if not sources and results:
+    if not has_candidates and results:
         raise ApiError(502, "searxng_invalid_response", "SearXNG 결과에서 유효한 출처를 찾을 수 없습니다.")
     return WebSearchResponse(
         query=query,
-        status="partial" if has_failures else "success" if sources else "no_results",
+        status=("partial" if has_failures else "success") if sources else "no_results",
         results=sources,
         failed_engines=failed_engines,
     )
@@ -120,12 +127,15 @@ class SearXNGClient:
         if self._http is not None:
             await self._http.aclose()
 
-    async def search(self, query: str) -> WebSearchResponse:
+    async def search(
+        self, query: str, *, time_range: TimeRange | None = None, category: Literal["general", "news"] = "general",
+        accept_source: Callable[[SearchSource], bool] | None = None,
+    ) -> WebSearchResponse:
         if not self.enabled:
             raise ApiError(503, "web_search_disabled", "웹 검색이 비활성화되어 있습니다.")
         query = validate_public_query(query)
-        data = await self._request(query, "general", self.settings.searxng_timeout)
-        return _parse_results(query, data, self.settings.searxng_max_results)
+        data = await self._request(query, category, self.settings.searxng_timeout, time_range=time_range)
+        return _parse_results(query, data, self.settings.searxng_max_results, accept_source)
 
     @property
     def product_enabled(self) -> bool:
@@ -182,22 +192,23 @@ class SearXNGClient:
             results=images, failed_engines=failed_engines,
         )
 
-    async def _request(self, query: str, category: str, timeout: float) -> object:
+    async def _request(
+        self, query: str, category: str, timeout: float, *, time_range: TimeRange | None = None,
+    ) -> object:
         assert self._http is not None
         label = "이미지 검색" if category == "images" else "웹 검색"
+        params: dict[str, str | int] = {
+            "q": query,
+            "format": "json",
+            "language": self.settings.searxng_language,
+            "categories": category,
+            "safesearch": 2,
+        }
+        if time_range is not None:
+            params["time_range"] = time_range
         try:
             async with asyncio.timeout(timeout):
-                response = await self._http.get(
-                    "search",
-                    params={
-                        "q": query,
-                        "format": "json",
-                        "language": self.settings.searxng_language,
-                        "categories": category,
-                        "safesearch": 2,
-                    },
-                    timeout=timeout,
-                )
+                response = await self._http.get("search", params=params, timeout=timeout)
             response.raise_for_status()
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise ApiError(504, "searxng_timeout", f"{label} 응답 대기 시간이 초과됐습니다.") from exc

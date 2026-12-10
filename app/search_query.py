@@ -108,7 +108,11 @@ def validate_public_query(query: str) -> str:
 
 
 def local_only(question: str) -> bool:
-    return bool(_NO_SEARCH.search(question) or _LOCAL_TASK.search(question))
+    return bool(_NO_SEARCH.search(question)) or local_task(question)
+
+
+def local_task(question: str) -> bool:
+    return bool(_LOCAL_TASK.search(question))
 
 
 def explicit_web_search(question: str) -> bool:
