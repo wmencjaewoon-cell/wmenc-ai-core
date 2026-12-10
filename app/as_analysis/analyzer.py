@@ -3,6 +3,7 @@
 import base64
 from dataclasses import dataclass
 from io import BytesIO
+from uuid import UUID
 
 from anyio import to_thread
 from PIL import Image, ImageOps
@@ -76,6 +77,7 @@ def _encode_media(photos: list[bytes], videos: list[bytes]) -> tuple[tuple[str, 
 async def analyze_media(
     pipeline: AnalysisPipeline, description: str, photos: list[bytes], videos: list[bytes], *,
     clarification_answer: dict[str, str] | None = None, queued: bool = False,
+    analysis_id: UUID | None = None, manual_deadline: float | None = None,
 ) -> MediaAnalysis:
     context_limit = MAX_DESCRIPTION_LENGTH + 15 * 82 + 10 * 102 + 100
     description = checked_description(description, limit=context_limit)
@@ -83,5 +85,6 @@ async def analyze_media(
     report = await pipeline.for_market(
         description, images, clarification_answer=clarification_answer,
         source_image_count=len(photos), video_frame_counts=frame_counts, queued=queued,
+        analysis_id=analysis_id, manual_deadline=manual_deadline,
     )
     return MediaAnalysis(description, report, len(photos), sum(frame_counts))

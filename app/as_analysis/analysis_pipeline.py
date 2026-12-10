@@ -1,6 +1,9 @@
 """The specialized A/S entry points share the Core model executor."""
 
+import asyncio
 import logging
+from time import monotonic
+from uuid import UUID
 
 from app.as_analysis.analysis_schema import MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema
 from app.as_analysis.prompts import (
@@ -18,6 +21,8 @@ logger = logging.getLogger(__name__)
 _DIAGNOSIS_SCHEMA = DiagnosisOutput.model_json_schema()
 _MANUAL_TOKENS = {"self_repair": 4096, "self_replace": 4096, "complex": 3072,
                   "expert_required": 2048, "restricted_expert": 1536}
+_OUTPUT_LIMIT_REASONS = {"length", "max_tokens"}
+_LOGGED_DONE_REASONS = _OUTPUT_LIMIT_REASONS | {"stop", "load", "unload"}
 
 
 class AnalysisGenerationError(ValueError):
@@ -26,6 +31,14 @@ class AnalysisGenerationError(ValueError):
 
 class AnalysisOutputLimit(ManualValidationError):
     """Ollama stopped before the structured output was complete."""
+
+
+def _log_validation_failure(analysis_id: UUID | None, stage: str, attempt: int, error: ManualValidationError) -> None:
+    # Keep only validator labels and schema field names. Exception details may contain model or customer text.
+    logger.info(
+        "A/S validation_rejected analysis_id=%s stage=%s attempt=%d code=%s step=%s field=%s schema_issue=%s",
+        analysis_id, stage, attempt, error.code, error.step, error.field, error.schema_issue,
+    )
 
 
 class AnalysisPipeline:
@@ -40,27 +53,48 @@ class AnalysisPipeline:
 
     async def _generate(
         self, prompt: str, *, system: str, schema: dict, tokens: int, images: tuple[str, ...] = (),
-        temperature: float = 0.0, queued: bool, num_ctx: int,
+        temperature: float = 0.0, queued: bool, num_ctx: int, analysis_id: UUID | None,
+        stage: str, attempt: int,
     ) -> str:
-        response = await self.ollama.structured(
-            ChatRequest(messages=[ChatMessage(role="user", content=prompt)]),
-            system_prompt=system, output_format=schema, num_predict=tokens, images=images,
-            temperature=temperature, think=False,
-            queue_timeout=self.ollama.settings.ollama_chat_timeout if queued else None,
-            num_ctx=num_ctx,
+        started = monotonic()
+        logger.info("A/S model_start analysis_id=%s stage=%s attempt=%d num_ctx=%d num_predict=%d",
+                    analysis_id, stage, attempt, num_ctx, tokens)
+        try:
+            response = await self.ollama.structured(
+                ChatRequest(messages=[ChatMessage(role="user", content=prompt)]),
+                system_prompt=system, output_format=schema, num_predict=tokens, images=images,
+                temperature=temperature, think=False,
+                queue_timeout=self.ollama.settings.ollama_chat_timeout if queued else None,
+                num_ctx=num_ctx,
+            )
+        except ApiError as error:
+            logger.info("A/S model_error analysis_id=%s stage=%s attempt=%d code=%s elapsed_seconds=%.3f",
+                        analysis_id, stage, attempt, error.detail.code, monotonic() - started)
+            raise
+        done_reason = response.done_reason
+        logger.info(
+            "A/S model_done analysis_id=%s stage=%s attempt=%d num_ctx=%d num_predict=%d "
+            "prompt_eval_count=%s eval_count=%s done_reason=%s elapsed_seconds=%.3f",
+            analysis_id, stage, attempt, num_ctx, tokens, response.prompt_eval_count, response.eval_count,
+            done_reason if done_reason in _LOGGED_DONE_REASONS else "other" if done_reason else "missing",
+            monotonic() - started,
         )
-        if response.done_reason in {"length", "max_tokens"}:
-            raise AnalysisOutputLimit("분석 응답이 최대 출력 길이에 도달했습니다.")
+        if done_reason in _OUTPUT_LIMIT_REASONS:
+            raise AnalysisOutputLimit("분석 응답이 최대 출력 길이에 도달했습니다.", code="output_limit")
         if not response.message.content.strip():
-            raise ManualValidationError("모델이 비어 있는 분석을 반환했습니다.")
+            raise ManualValidationError("모델이 비어 있는 분석을 반환했습니다.", code="empty_model_output")
         return response.message.content
 
     async def for_market(
         self, description: str, images: tuple[str, ...] = (), *, clarification_answer: dict[str, str] | None = None,
         source_image_count: int = 0, video_frame_counts: list[int] | None = None, queued: bool = False,
+        analysis_id: UUID | None = None, manual_deadline: float | None = None,
     ) -> dict:
+        diagnosis_started = monotonic()
         safety = observed_safety(f"{description} {(clarification_answer or {}).get('label', '')}")
         if safety is not None:
+            logger.info("A/S diagnosis_done analysis_id=%s source=rule clarification_received=%s action=%s elapsed_seconds=%.3f",
+                        analysis_id, clarification_answer is not None, safety["recommended_action"], monotonic() - diagnosis_started)
             return normalize_report(safety)
 
         has_image = bool(images)
@@ -73,12 +107,19 @@ class AnalysisPipeline:
             raw_diagnosis = await self._generate(
                 build_diagnosis_prompt(description, has_image, clarification_answer, source_image_count, video_frame_counts),
                 system=DIAGNOSIS_SYSTEM_PROMPT, schema=_DIAGNOSIS_SCHEMA, tokens=1536, images=images, queued=queued,
-                num_ctx=num_ctx,
+                num_ctx=num_ctx, analysis_id=analysis_id, stage="diagnosis", attempt=1,
             )
         except ManualValidationError as error:
+            _log_validation_failure(analysis_id, "diagnosis", 1, error)
             raise AnalysisGenerationError("1차 진단 결과를 확인할 수 없습니다.") from error
         diagnosis = process_diagnosis(raw_diagnosis, description, has_image, clarification_answer=clarification_answer)
         report = diagnosis["report"]
+        logger.info(
+            "A/S diagnosis_done analysis_id=%s source=model clarification_received=%s model_assessment=%s "
+            "assessment=%s action=%s manual_required=%s elapsed_seconds=%.3f",
+            analysis_id, clarification_answer is not None, diagnosis["model_assessment"], diagnosis["assessment"],
+            report["recommended_action"], diagnosis["manual_required"], monotonic() - diagnosis_started,
+        )
         if not diagnosis["manual_required"]:
             return report
 
@@ -87,17 +128,24 @@ class AnalysisPipeline:
         tokens = _MANUAL_TOKENS[kind]
         feedback = None
         method_errors = []
-        for attempt in range(2):
+        for attempt in range(1, 3):
             try:
-                raw_manual = await self._generate(
-                    build_manual_prompt(diagnosis, description, clarification_answer, validation_feedback=feedback),
-                    system=MANUAL_SYSTEM_PROMPTS[kind], schema=schema, tokens=tokens,
-                    temperature=0.2 if attempt else 0.0, queued=queued, num_ctx=num_ctx,
-                )
-                return complete_diagnosis_report(
+                logger.info("A/S manual_attempt analysis_id=%s kind=%s attempt=%d clarification_included=%s",
+                            analysis_id, kind, attempt, clarification_answer is not None)
+                async with asyncio.timeout_at(manual_deadline):
+                    raw_manual = await self._generate(
+                        build_manual_prompt(diagnosis, description, clarification_answer, validation_feedback=feedback),
+                        system=MANUAL_SYSTEM_PROMPTS[kind], schema=schema, tokens=tokens,
+                        temperature=0.0 if attempt == 1 else 0.2, queued=queued, num_ctx=num_ctx,
+                        analysis_id=analysis_id, stage="manual", attempt=attempt,
+                    )
+                completed = complete_diagnosis_report(
                     diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
                 )
+                logger.info("A/S manual_validated analysis_id=%s kind=%s attempt=%d", analysis_id, kind, attempt)
+                return completed
             except ManualValidationError as error:
+                _log_validation_failure(analysis_id, "manual", attempt, error)
                 if isinstance(error, RepairMethodError):
                     method_errors.append(error)
                 if isinstance(error, AnalysisOutputLimit):
@@ -105,26 +153,17 @@ class AnalysisPipeline:
                     feedback = "필수 작업과 확인 방법을 유지하고 반복 설명을 줄여 길이 제한 안에서 작성하세요."
                 else:
                     feedback = str(error)
-                logger.info("A/S manual validation kind=%s attempt=%d result=%s", kind, attempt + 1, type(error).__name__)
             except ApiError as error:
                 if error.detail.code != "ollama_invalid_response":
-                    raise
+                    break
                 feedback = "필수 필드가 포함된 완전한 JSON으로 응답하세요."
+            except TimeoutError:
+                logger.info("A/S manual_deadline analysis_id=%s attempt=%d", analysis_id, attempt)
+                break
 
+        service_search = []
         if len(method_errors) == 2:
             first, second = method_errors
-            return build_repair_referral_report(diagnosis, second.service_search or first.service_search)
-        if kind == "restricted_expert":
-            return normalize_report({
-                **report, "limitations": [*report["limitations"], "상세 점검 항목의 근거를 확인하지 못했습니다."],
-            })
-        if has_image:
-            referral = build_repair_referral_report(diagnosis, []) if diagnosis["allowed_scope"] else report
-            return normalize_report({
-                **referral, "recommended_action": "expert_required", "repairability": "unknown",
-                "guide_key": None, "limitations": [*report["limitations"], "상세 작업은 현장 확인이 필요합니다."],
-            })
-        message = "상세 수리 안내를 생성하거나 검증하지 못했습니다."
-        if report["safety_uncertain"] or report["hazards"]:
-            message += " 직접 작업을 시작하지 말고 전문가에게 점검을 요청해 주세요."
-        raise AnalysisGenerationError(message)
+            service_search = second.service_search or first.service_search
+        logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required", analysis_id, kind, attempt)
+        return build_repair_referral_report(diagnosis, service_search)

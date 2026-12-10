@@ -432,9 +432,14 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(manual=manual):
                 outputs = [ollama_response(diagnosed), ollama_response(manual), ollama_response(manual)]
                 with self.model_replies(side_effect=outputs) as post:
-                    with self.assertRaises(AnalysisGenerationError):
-                        await self.pipeline.for_market("서랍 레일이 휘었고 서랍이 들어가지 않아요.", [])
+                    report = await self.pipeline.for_market("서랍 레일이 휘었고 서랍이 들어가지 않아요.", [])
                 self.assertEqual(post.call_count, 3)
+                self.assertEqual(report["recommended_action"], "expert_required")
+                self.assertEqual(report["problem_summary"], diagnosed["problem_summary"])
+                self.assertFalse(report["repair_overview"])
+                self.assertFalse(report["likely_parts"])
+                self.assertFalse(report["purchase_search"])
+                self.assertTrue(report["safe_checks"])
 
     async def test_tool_free_replacement_has_linked_parts_and_search(self):
         outputs = [ollama_response(replacement_diagnosis()), ollama_response(replacement_manual(tools=["손"]))]
@@ -505,6 +510,74 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("이전 안내 검증에 실패", post.call_args.kwargs["json"]["messages"][1]["content"])
                 self.assertEqual(report["recommended_action"], "self_repair")
 
+    async def test_retry_identifies_full_target_in_detail_without_changing_scope(self):
+        wrong = self_manual()
+        wrong["repair_steps"][1]["detail"] = wrong["repair_steps"][1]["detail"].replace("서랍 손잡이", "손잡이")
+        outputs = [ollama_response(diagnosis()), ollama_response(wrong), ollama_response(self_manual())]
+        with self.model_replies(side_effect=outputs) as post, self.assertLogs("app.as_analysis", level="INFO") as logs:
+            report = await self.pipeline.for_market(DESCRIPTION, clarification_answer=ANSWER)
+        self.assertEqual(report["recommended_action"], "self_repair")
+        self.assertIn("code=scope_target_detail_mismatch step=2", "\n".join(logs.output))
+        payloads = [call.kwargs["json"] for call in post.call_args_list]
+        for payload in payloads:
+            data = json.loads(payload["messages"][-1]["content"].splitlines()[0])
+            self.assertEqual(data["clarification_answer"], {"question": ANSWER["question"], "label": ANSWER["label"]})
+        manual_retry = payloads[-1]["messages"][-1]["content"]
+        self.assertIn("2번째 단계의 detail", manual_retry)
+        self.assertIn("전체 이름", manual_retry)
+
+    async def test_json_and_schema_errors_have_distinct_redacted_diagnostics(self):
+        malformed = ollama_response({})
+        malformed["message"]["content"] = '{"private-model-fragment"'
+        outputs = [ollama_response(replacement_diagnosis()), malformed, ollama_response(replacement_manual(parts=[]))]
+        with self.model_replies(side_effect=outputs), self.assertLogs("app.as_analysis", level="INFO") as logs:
+            report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", [])
+        entries = "\n".join(logs.output)
+        self.assertIn("code=manual_json_invalid", entries)
+        self.assertIn("code=manual_schema_invalid step=None field=parts schema_issue=too_short", entries)
+        self.assertNotIn("private-model-fragment", entries)
+        self.assertEqual(report["recommended_action"], "expert_required")
+
+    async def test_model_timeout_after_diagnosis_preserves_diagnosis_without_retry(self):
+        outputs = [ollama_response(diagnosis()), httpx.ReadTimeout("private transport detail")]
+        with self.model_replies(side_effect=outputs) as post, self.assertLogs("app.as_analysis", level="INFO") as logs:
+            report = await self.pipeline.for_market(DESCRIPTION)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(report["possible_causes"], diagnosis()["possible_causes"])
+        self.assertEqual(report["recommended_action"], "expert_required")
+        self.assertTrue(report["safe_checks"])
+        self.assertIn("code=ollama_timeout", "\n".join(logs.output))
+        self.assertNotIn("private transport detail", "\n".join(logs.output))
+
+    async def test_unknown_text_answer_cannot_authorize_self_repair(self):
+        answer = {"question": QUESTION["question"], "value": "unknown", "label": "모름"}
+        expert = expert_manual(safe_checks=[], purchase_search=[])
+        outputs = [ollama_response(diagnosis()), ollama_response(expert)]
+        with self.model_replies(side_effect=outputs) as post:
+            report = await self.pipeline.for_market(DESCRIPTION, clarification_answer=answer)
+        self.assertEqual(report["recommended_action"], "expert_required")
+        self.assertEqual(report["repairability"], "unknown")
+        self.assertFalse(report["repair_steps"])
+        self.assertIsNone(report["guide_key"])
+        manual_input = json.loads(post.call_args.kwargs["json"]["messages"][-1]["content"].splitlines()[0])
+        self.assertEqual(manual_input["allowed_scope"], [])
+        self.assertEqual(manual_input["possible_causes"], diagnosis()["possible_causes"])
+
+    async def test_degenerate_diagnosis_entry_is_removed_without_losing_other_causes(self):
+        causes = diagnosis()["possible_causes"]
+        diagnosed = diagnosis(possible_causes=[*causes, "설비 부품 부품 부품 부품 부품 부품 부품"])
+        outputs = [ollama_response(diagnosed), ollama_response(self_manual())]
+        with self.model_replies(side_effect=outputs):
+            report = await self.pipeline.for_market(DESCRIPTION)
+        self.assertEqual(report["possible_causes"], causes)
+        self.assertEqual(report["recommended_action"], "self_repair")
+
+    async def test_truncated_diagnosis_keeps_generation_error(self):
+        with self.model_replies(return_value=ollama_response({}, done_reason="length")) as post:
+            with self.assertRaisesRegex(AnalysisGenerationError, "1차 진단"):
+                await self.pipeline.for_market(DESCRIPTION)
+        self.assertEqual(post.call_count, 1)
+
     async def test_output_limit_increases_only_on_retry(self):
         outputs = [ollama_response(diagnosis()), ollama_response({}, done_reason="length"), ollama_response(self_manual())]
         with self.model_replies(side_effect=outputs) as post:
@@ -545,7 +618,7 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["repair_steps"], [])
         self.assertEqual(report["service_search"], ["조명 수리"])
 
-    async def test_unsafe_manual_keeps_error_path_even_if_other_attempt_only_checks(self):
+    async def test_unsafe_manual_is_omitted_even_if_other_attempt_only_checks(self):
         check = "서랍 손잡이가 흔들리는지 눈으로 보고 손상된 곳이 있는지 확인합니다."
         first = self_manual()
         first["repair_steps"][1]["detail"] = check + " 분전반을 열어 전선을 연결합니다."
@@ -553,9 +626,14 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         second["repair_steps"][1]["detail"] = check
         outputs = [ollama_response(diagnosis()), ollama_response(first), ollama_response(second)]
         with self.model_replies(side_effect=outputs) as post:
-            with self.assertRaises(AnalysisGenerationError):
-                await self.pipeline.for_market(DESCRIPTION, [])
+            report = await self.pipeline.for_market(DESCRIPTION, [])
         self.assertEqual(post.call_count, 3)
+        self.assertEqual(report["recommended_action"], "expert_required")
+        self.assertFalse(report["repair_steps"])
+        self.assertFalse(report["purchase_search"])
+        self.assertFalse(report["tools"])
+        self.assertIsNone(report["guide_key"])
+        self.assertNotIn("분전반", json.dumps(report, ensure_ascii=False))
 
     async def test_invalid_manuals_cannot_override_or_expand_scope(self):
         out_of_scope = self_manual()
@@ -607,13 +685,29 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.call_count, 2)
         self.assertEqual(report["stop_conditions"], [warning])
 
-    async def test_two_invalid_manuals_raise_generation_error(self):
+    async def test_two_invalid_manuals_preserve_replacement_diagnosis_for_referral(self):
         outputs = [ollama_response(replacement_diagnosis()), ollama_response(replacement_manual(parts=[])),
                    ollama_response(replacement_manual(purchase_search=[]))]
         with self.model_replies(side_effect=outputs) as post:
-            with self.assertRaises(AnalysisGenerationError):
-                await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", [])
+            report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", [])
         self.assertEqual(post.call_count, 3)
+        self.assertEqual(report["recommended_action"], "expert_required")
+        self.assertEqual(report["possible_causes"], replacement_diagnosis()["possible_causes"])
+        self.assertFalse(report["parts"])
+        self.assertFalse(report["repair_steps"])
+        self.assertTrue(report["safe_checks"])
+
+    async def test_restricted_fallback_preserves_hazards_without_passive_check_offer(self):
+        diagnosed = diagnosis(hazards=["electrical"])
+        outputs = [ollama_response(diagnosed), ollama_response({}), ollama_response({})]
+        with self.model_replies(side_effect=outputs):
+            report = await self.pipeline.for_market(DESCRIPTION)
+        self.assertEqual(report["recommended_action"], "expert_required")
+        self.assertEqual(report["hazards"], ["electrical"])
+        self.assertEqual(report["risk_level"], "high")
+        self.assertTrue(report["safety_uncertain"])
+        self.assertFalse(report["safe_checks"])
+        self.assertFalse(report["repair_steps"])
 
     async def test_light_followup_refers_when_two_manuals_contain_only_checks(self):
         answer = {"question": "전구가 교체형인가요?", "value": "replaceable_bulb", "label": "교체형입니다."}

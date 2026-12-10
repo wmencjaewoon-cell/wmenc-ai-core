@@ -22,7 +22,12 @@ class _InstalledModels(BaseModel):
     models: list[InstalledModel]
 
 
-class _ChatChunk(ChatCompletion):
+class OllamaCompletion(ChatCompletion):
+    prompt_eval_count: int | None = Field(default=None, ge=0)
+    eval_count: int | None = Field(default=None, ge=0)
+
+
+class _ChatChunk(OllamaCompletion):
     done: StrictBool
 
 
@@ -75,15 +80,16 @@ class OllamaChat:
         self._deadline = deadline
         self.stream = stream
 
-    async def complete(self) -> ChatCompletion:
+    async def complete(self) -> OllamaCompletion:
         with _handle_ollama_errors():
             async with asyncio.timeout_at(self._deadline):
                 raw = await self._response.aread()
             result = _parse_chunk(raw)
         if not result.done:
             raise _invalid_response()
-        return ChatCompletion(
-            model=result.model, message=result.message, done_reason=result.done_reason
+        return OllamaCompletion(
+            model=result.model, message=result.message, done_reason=result.done_reason,
+            prompt_eval_count=result.prompt_eval_count, eval_count=result.eval_count,
         )
 
     async def chunks(self) -> AsyncIterator[_ChatChunk]:
@@ -164,7 +170,7 @@ class OllamaClient:
         images: tuple[str, ...] = (), temperature: float = 0.0, repeat_penalty: float | None = None,
         queue_timeout: float | None = None, think: bool | None = None,
         num_ctx: int | None = None,
-    ) -> ChatCompletion:
+    ) -> OllamaCompletion:
         async with self.open_chat(
             chat, system_prompt=system_prompt, output_format=output_format, num_predict=num_predict,
             images=images, temperature=temperature, repeat_penalty=repeat_penalty,

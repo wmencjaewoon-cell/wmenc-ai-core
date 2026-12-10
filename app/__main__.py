@@ -1,6 +1,7 @@
 import argparse
 
 import uvicorn
+from uvicorn.config import LOGGING_CONFIG
 
 DEFAULT_PORT = 8100
 
@@ -19,6 +20,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="루프백에서 WM AI Core를 실행합니다.")
     parser.add_argument("--port", type=listen_port, default=DEFAULT_PORT)
     args = parser.parse_args()
+    log_config = {
+        **LOGGING_CONFIG,
+        "loggers": {
+            **LOGGING_CONFIG["loggers"],
+            "app.as_analysis": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        },
+    }
     uvicorn.run(
         "app.main:app",
         host="127.0.0.1",
@@ -26,6 +34,7 @@ def main() -> None:
         workers=1,
         proxy_headers=False,
         access_log=False,
+        log_config=log_config,
     )
 
 

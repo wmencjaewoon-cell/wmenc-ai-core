@@ -205,11 +205,65 @@ class MarketAPITests(unittest.IsolatedAsyncioTestCase):
                                     "status": "failed", "error_message": "AI 분석 시간이 너무 오래 걸렸습니다."})
         self.assertFalse(worker._active)
 
-    async def test_existing_local_form_returns_detail_when_text_manual_fails_validation(self):
+    async def test_manual_deadline_delivers_completed_diagnosis_before_job_timeout(self):
+        ollama = app.state.ollama
+        generate = ollama.structured
+
+        async def stall_manual(*args, **kwargs):
+            if "assessment" not in kwargs["output_format"].get("properties", {}):
+                await asyncio.Event().wait()
+            return await generate(*args, **kwargs)
+
+        self.responses.append(ollama_response(diagnosis()))
+        with (patch.object(ollama, "structured", side_effect=stall_manual),
+              patch("app.as_analysis.analysis_job._JOB_TIMEOUT", 0.8),
+              patch("app.as_analysis.analysis_job._FINALIZE_RESERVE_SECONDS", 0.75)):
+            response = await self.http.post(START, json=self.job(), headers=HEADERS)
+            self.assertEqual(response.status_code, 202)
+            callback = await self.await_callback()
+        self.assertEqual(callback["status"], "completed")
+        self.assertEqual(callback["lease_id"], LEASE)
+        self.assertEqual(callback["raw_result"]["problem_summary"], diagnosis()["problem_summary"])
+        self.assertEqual(callback["raw_result"]["recommended_action"], "expert_required")
+        self.assertFalse(callback["raw_result"]["repair_steps"])
+
+    async def test_followup_logs_lifecycle_and_metrics_without_private_input_or_model_text(self):
+        diagnosed = ollama_response(diagnosis())
+        diagnosed.update(prompt_eval_count=300, eval_count=90)
+        rejected = ollama_response({"status": "ok", "private-model-property": "private-model-value"},
+                                   done_reason="private-stop-string")
+        self.responses.extend([diagnosed, rejected, rejected])
+        answer = {**ANSWER, "question": "추가 점검 private-question", "label": "응답 private-answer"}
+        payload = self.job(description=f"{DESCRIPTION} private-customer-text", clarification_answer=answer)
+        with self.assertLogs("app.as_analysis", level="INFO") as records:
+            response = await self.http.post(START, json=payload, headers=HEADERS)
+            self.assertEqual(response.status_code, 202)
+            callback = await self.await_callback()
+        log = "\n".join(records.output)
+        for event in ("accepted", "model_start", "model_done", "diagnosis_done", "manual_attempt",
+                      "validation_rejected", "manual_fallback", "analysis_done", "callback_done"):
+            self.assertIn(f"A/S {event} analysis_id={ANALYSIS}", log)
+        self.assertIn("clarification_received=True", log)
+        self.assertIn("clarification_included=True", log)
+        self.assertIn("prompt_eval_count=300 eval_count=90 done_reason=stop", log)
+        self.assertIn("done_reason=other", log)
+        self.assertIn("stage=manual attempt=2 code=manual_schema_invalid", log)
+        self.assertIn("analysis_status=completed delivery=accepted", log)
+        for private in (*HEADERS.values(), OWNER, LEASE, "private-customer-text", "private-question", "private-answer",
+                        "private-model-property", "private-model-value", "private-stop-string", "fixture-callback-secret"):
+            self.assertNotIn(private, log)
+        self.assertEqual(callback["status"], "completed")
+        self.assertEqual(set(callback["raw_result"]), REPORT_FIELDS)
+        self.assertIsNone(callback["raw_result"]["clarification"])
+        self.assertEqual(callback["raw_result"]["possible_causes"], diagnosis()["possible_causes"])
+
+    async def test_existing_local_form_returns_safe_referral_when_text_manual_fails_validation(self):
         self.responses.extend([ollama_response(diagnosis()), *[ollama_response({"status": "ok"})] * 2])
         response = await self.http.post("/analyze-text", data={"description": DESCRIPTION})
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(set(response.json()), {"detail"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.json()), {"success", "input", "report"})
+        self.assertEqual(response.json()["report"]["recommended_action"], "expert_required")
+        self.assertFalse(response.json()["report"]["repair_steps"])
 
     async def test_market_job_waits_for_the_live_chat_slot(self):
         self.model_wait.clear()

@@ -290,6 +290,10 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 콜백에는 같은 `analysis_id`, `user_id`, `lease_id`와 `status`, `raw_result`·`model` 또는 `error_message`를 넣습니다. 수신 Edge Function이 소유자, 현재 lease, 최종 안전 정책을 검사한 후 저장합니다. 만료 전에 전송될 수 있도록 분석 전체 제한은 480초이며 콜백은 최대 3회 시도합니다. 실행 중인 작업과 재전송 상태는 프로세스 메모리에 유지됩니다.
 
+상세 안내는 최대 두 번 검증합니다. 상세 안내가 검증을 통과하지 못하거나 1차 진단 후 모델에 응답 문제가 생기면, 진단과 원인 후보를 보존해 전문가 점검 결과로 완료합니다. 안전 조건이 확인된 경우 이미 관찰한 증상을 기록하는 점검을 표시합니다. 텍스트 후속 질문에 `unknown`을 고르면 셀프수리 범위를 확정하지 않습니다.
+
+`python -m app --port 8100` 터미널의 `A/S` 로그를 `analysis_id`로 연결해 접수부터 콜백까지 확인할 수 있습니다. `model_done`은 입력·출력 토큰 수, `num_ctx`, `num_predict`, `done_reason`과 소요 시간을 기록합니다. `validation_rejected`에서 거절 코드와 해당 단계 번호 또는 스키마 필드를 봅니다. `callback_done`의 `analysis_status`와 `delivery`는 분석 상태와 Edge의 수신 여부를 각각 나타냅니다. 로그에는 구조화된 상태와 타이밍만 남깁니다. [추가 질문 재현 및 로그 코드](reports/as-followup-validation-2026-12-10.md)
+
 주변 업체 검색은 마켓 앱의 기존 `nearby-as-places` 호출을 사용합니다. Edge Function이 본인 분석과 분석에 연결된 `user_homes`의 소유권을 확인한 뒤, 최종 허용된 `purchase_search`·`service_search`를 기존 Kakao 검색으로 전달합니다. 주소·좌표와 Kakao 키는 Supabase 함수에서 처리합니다.
 
 | 이전 용도 | Core 경로 |

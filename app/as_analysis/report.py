@@ -7,11 +7,11 @@ from typing import Any, get_args
 from pydantic import ValidationError
 
 from app.as_analysis.analysis_schema import (
-    MANUAL_ADAPTERS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
+    MANUAL_ADAPTERS, MANUAL_MODELS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
 )
 from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
 from app.as_analysis.repair_validation import (
-    BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, REPAIR_ACTIONS, ManualValidationError,
+    BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, PASSIVE_OBSERVATION_CHECK, REPAIR_ACTIONS, ManualValidationError,
     RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
     validate_self_repair, validate_specifications, validate_store_types,
 )
@@ -953,6 +953,7 @@ LIGHT_SCOPE_QUERY = re.compile(
 
 
 ELECTRICAL_SAFETY_QUERY = re.compile(r"스파크|불꽃|연기|과열|탄냄새|타는냄새|반복차단")
+REPEATED_MODEL_WORD = re.compile(r"\b([가-힣A-Za-z]{2,})(?:\s+\1){4,}\b", re.IGNORECASE)
 
 
 def _safe_clarification(raw: dict | None, *, safety_question: bool) -> dict | None:
@@ -1026,7 +1027,7 @@ def process_diagnosis(
         allowed_scope = [permission.model_dump() for permission in output.allowed_scope]
         preconditions = output.preconditions
         for field in ("observations", "possible_causes", "limitations"):
-            seed[field] = [text for text in seed[field] if not contains_unsafe_work(text)]
+            seed[field] = [text for text in seed[field] if not contains_unsafe_work(text) and not REPEATED_MODEL_WORD.search(text)]
         for field in ("issue_area", "problem_summary", "reason"):
             if contains_unsafe_work(seed[field]):
                 seed.pop(field)
@@ -1086,7 +1087,10 @@ def process_diagnosis(
     elif assessment in {"self_repair", "self_replace"}:
         has_replacement_scope = any(item["operation"] == "replace" for item in allowed_scope)
         uses_choice_code = any(re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", item["target"]) for item in allowed_scope)
-        if (
+        if not has_image and (clarification_answer or {}).get("value") == "unknown":
+            assessment = "expert_required"
+            seed["reason"] = "추가 확인에서 작업 조건을 확정하기 어려워 전문가 점검을 권장합니다."
+        elif (
             not allowed_scope or not preconditions or not seed["possible_causes"] or uses_choice_code
             or (assessment == "self_replace" and not has_replacement_scope)
         ):
@@ -1140,20 +1144,26 @@ def complete_diagnosis_report(
         report["risk_level"] != "low" or report["safety_uncertain"] or report["hazards"]
         or report["repairability"] not in {"repair_possible", "replacement_possible"}
     ):
-        raise ManualValidationError("1차 진단에서 안전한 직접 수리 범위를 확인해야 합니다.")
+        raise ManualValidationError("1차 진단에서 안전한 직접 수리 범위를 확인해야 합니다.", code="unsafe_self_repair_scope")
 
     kind = get_manual_kind(report)
     try:
         manual = MANUAL_ADAPTERS[kind].validate_json(raw_manual_text or "")
     except ValidationError as error:
+        issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+        schema_issue = issue["type"]
+        known_fields = MANUAL_MODELS[kind].model_fields
+        field = next((name for name in issue["loc"] if name in known_fields), None)
         raise ManualValidationError(
-            "판정에 해당하는 JSON의 필수 필드와 배열의 최소 개수 및 문자열 길이를 지키세요."
+            "판정에 해당하는 JSON의 필수 필드와 배열의 최소 개수 및 문자열 길이를 지키세요.",
+            code="manual_json_invalid" if schema_issue == "json_invalid" else "manual_schema_invalid",
+            field=field, schema_issue=schema_issue,
         ) from error
     if isinstance(manual, ManualUnavailable):
         message = "허용 범위에서 근거 있는 안내를 작성할 수 있는지 다시 판단하세요."
         if action == "self_repair":
-            raise RepairMethodError(message, [])
-        raise ManualValidationError(message)
+            raise RepairMethodError(message, [], code="manual_unavailable")
+        raise ManualValidationError(message, code="manual_unavailable")
     if isinstance(manual, SelfRepairManual):
         tools = [tool for tool in manual.tools if compact(tool) not in BARE_HANDS]
         manual = manual.model_copy(update={"tools": tools})
@@ -1170,7 +1180,7 @@ def complete_diagnosis_report(
     if isinstance(manual, SelfRepairManual):
         instructions += [f"{step.title}. {step.detail}" for step in manual.repair_steps]
     if any(contains_unsafe_work(item) for item in instructions):
-        raise ManualValidationError("사용자에게 위험 설비의 조작·분해·수리 방법을 제공하지 마세요.")
+        raise ManualValidationError("사용자에게 위험 설비의 조작·분해·수리 방법을 제공하지 마세요.", code="unsafe_procedure")
     validate_specifications(
         "\n".join(instructions),
         "\n".join([description, (clarification_answer or {}).get("label", ""), *report["observations"]]),
@@ -1195,35 +1205,40 @@ def complete_diagnosis_report(
         for field, items in fields.items()
         if field not in {"safe_checks", "professional_tools"}
     ):
-        raise ManualValidationError("목록의 빈 문구, 중복 항목, 잘못된 검색어를 정리하세요.")
+        raise ManualValidationError("목록의 빈 문구, 중복 항목, 잘못된 검색어를 정리하세요.", code="manual_list_invalid")
 
     result["service_search"] = filter_service_search(result["service_search"])
     if not result["service_search"]:
-        raise ManualValidationError("service_search에 증상을 실제로 수리하는 전문 업종을 넣으세요.")
+        raise ManualValidationError("service_search에 증상을 실제로 수리하는 전문 업종을 넣으세요.", code="service_search_invalid")
     allowed_items = set(result["tools"] + result["parts"] if action == "self_repair" else result["likely_parts"])
     for original, purchase in zip(fields.get("purchase_search", []), result["purchase_search"], strict=True):
         if purchase["item"] not in allowed_items or len(purchase["store_types"]) != len(original["store_types"]):
-            raise ManualValidationError("구매처는 물품 목록의 정확한 이름과 유효한 판매 업종으로 작성하세요.")
+            raise ManualValidationError("구매처는 물품 목록의 정확한 이름과 유효한 판매 업종으로 작성하세요.",
+                                        code="purchase_item_mismatch")
         validate_store_types(purchase["store_types"])
     if not required_purchases.issubset({purchase["item"] for purchase in result["purchase_search"]}):
-        raise ManualValidationError("교체품과 수리 자재마다 국내에서 취급할 가능성이 높은 판매 업종을 입력하세요.")
+        raise ManualValidationError("교체품과 수리 자재마다 국내에서 취급할 가능성이 높은 판매 업종을 입력하세요.",
+                                    code="purchase_parts_missing")
 
     result = apply_no_image_rules(result, has_image)
     return apply_user_facing_text_rules(result)
 
 
 def build_repair_referral_report(diagnosis: dict[str, Any], service_search: list[str]) -> dict[str, Any]:
-    """직접 수리 절차를 확인하지 못하면 1차 진단으로 점검 안내를 작성한다."""
+    """Preserve the diagnosis and use observation-only guidance after manual failure."""
     report = diagnosis["report"]
-    targets = ", ".join(dict.fromkeys(item["target"] for item in diagnosis["allowed_scope"]))
-    return normalize_report({
+    restricted = bool(report["hazards"] or report["safety_uncertain"] or report["risk_level"] in {"high", "unknown"})
+    result = normalize_report({
         **report,
         "recommended_action": "expert_required",
         "repairability": "unknown",
         "guide_key": None,
-        "reason": "이 증상에 맞는 셀프수리 절차를 확인하기 어려워 전문가 점검을 권장합니다.",
-        "professional_checks": [
-            f"전문가가 {targets}의 상태와 실제 고장 원인을 확인하고 조정이나 교체가 필요한지 판단합니다."
-        ],
-        "service_search": filter_service_search(normalize_search_terms(service_search)),
+        "reason": report["reason"] if restricted else "이 증상에 맞는 상세 작업을 확인하기 어려워 전문가 점검을 권장합니다.",
+        "limitations": [*report["limitations"], "상세 작업은 현장 확인이 필요합니다."],
+        "safe_checks": [] if restricted else [PASSIVE_OBSERVATION_CHECK],
+        "professional_checks": ["전문가가 확인된 증상과 원인 후보를 대조하고 수리가 필요한 범위를 판단합니다."],
+        "service_search": [] if restricted else filter_service_search(normalize_search_terms(service_search)),
+        "repair_steps": [], "stop_conditions": [], "repair_overview": [], "purchase_search": [],
+        "tools": [], "parts": [], "likely_parts": [], "professional_tools": [],
     })
+    return apply_user_facing_text_rules(result)

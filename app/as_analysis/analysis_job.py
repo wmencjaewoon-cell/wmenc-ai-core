@@ -16,6 +16,7 @@ from app.errors import ApiError
 logger = logging.getLogger(__name__)
 JobKey = tuple[UUID, UUID, UUID]
 _JOB_TIMEOUT = 480
+_FINALIZE_RESERVE_SECONDS = 1
 _LEASE_HISTORY_SECONDS = 10 * 60
 _LEASE_HISTORY_SIZE = 256
 
@@ -40,14 +41,17 @@ class AnalysisJobs:
         self._finished: OrderedDict[JobKey, PriorDelivery] = OrderedDict()
         self._closing = False
 
-    async def analyze(self, payload: MarketAnalysisRequest, *, queued: bool = False) -> MediaAnalysis:
+    async def analyze(
+        self, payload: MarketAnalysisRequest, *, queued: bool = False, manual_deadline: float | None = None,
+    ) -> MediaAnalysis:
         photos, videos = [], []
         if payload.media:
             if not self.storage:
                 raise ApiError(503, "as_storage_unconfigured", "분석 첨부파일을 읽을 Supabase 설정이 필요합니다.")
             photos, videos = await self.storage.download(payload.media)
         return await analyze_media(self.pipeline, payload.analysis_description(), photos, videos,
-                                   clarification_answer=payload.selected_answer(), queued=queued)
+                                   clarification_answer=payload.selected_answer(), queued=queued,
+                                   analysis_id=payload.analysis_id, manual_deadline=manual_deadline)
 
     def submit(self, job: MarketJobRequest) -> None:
         if not self.callback or self._closing:
@@ -70,38 +74,50 @@ class AnalysisJobs:
     async def _run(
         self, key: JobKey, job: MarketJobRequest, callback: CallbackClient, previous: PriorDelivery | None,
     ) -> None:
+        started = monotonic()
         try:
             payload = previous.retry_payload if previous else None
             if payload is None:
                 payload = await self._result(job)
+                report = payload.get("raw_result", {})
+                logger.info("A/S analysis_done analysis_id=%s status=%s action=%s elapsed_seconds=%.3f",
+                            job.analysis_id, payload["status"], report.get("recommended_action"), monotonic() - started)
+            else:
+                logger.info("A/S callback_replay analysis_id=%s analysis_status=%s", job.analysis_id, payload["status"])
+            callback_started = monotonic()
             delivery = await callback.send(payload)
-            if delivery == "retryable":
-                logger.error("A/S callback delivery exhausted for analysis_id=%s", job.analysis_id)
+            level = {"accepted": logging.INFO, "rejected": logging.WARNING, "retryable": logging.ERROR}[delivery]
+            logger.log(level, "A/S callback_done analysis_id=%s analysis_status=%s delivery=%s elapsed_seconds=%.3f total_seconds=%.3f",
+                       job.analysis_id, payload["status"], delivery, monotonic() - callback_started, monotonic() - started)
             self._finished[key] = PriorDelivery(monotonic() + _LEASE_HISTORY_SECONDS,
                                                 payload if delivery == "retryable" else None)
             self._finished.move_to_end(key)
             if len(self._finished) > _LEASE_HISTORY_SIZE:
                 self._finished.popitem(last=False)
+        except asyncio.CancelledError:
+            logger.warning("A/S job_cancelled analysis_id=%s elapsed_seconds=%.3f", job.analysis_id, monotonic() - started)
+            raise
         finally:
             self._active.pop(key, None)
 
     async def _result(self, job: MarketJobRequest) -> dict:
         identifiers = {"analysis_id": str(job.analysis_id), "user_id": str(job.user_id), "lease_id": str(job.lease_id)}
+        deadline = asyncio.get_running_loop().time() + _JOB_TIMEOUT
         try:
-            async with asyncio.timeout(_JOB_TIMEOUT):
-                analysis = await self.analyze(job, queued=True)
+            async with asyncio.timeout_at(deadline):
+                analysis = await self.analyze(job, queued=True, manual_deadline=deadline - _FINALIZE_RESERVE_SECONDS)
         except ApiError as error:
-            message = error.detail.message
+            code, message = error.detail.code, error.detail.message
         except AnalysisGenerationError as error:
-            message = str(error)
+            code, message = "diagnosis_unusable", str(error)
         except TimeoutError:
-            message = "AI 분석 시간이 너무 오래 걸렸습니다."
+            code, message = "analysis_timeout", "AI 분석 시간이 너무 오래 걸렸습니다."
         except Exception as error:
-            logger.warning("A/S worker failed error_type=%s", type(error).__name__)
-            message = "AI 분석에 실패했습니다."
+            code, message = type(error).__name__, "AI 분석에 실패했습니다."
         else:
             return {**identifiers, "status": "completed", "raw_result": analysis.result,
                     "model": self.pipeline.ollama.settings.ollama_model}
+        logger.warning("A/S analysis_failed analysis_id=%s code=%s", job.analysis_id, code)
         return {**identifiers, "status": "failed", "error_message": message[:500]}
 
     async def aclose(self) -> None:

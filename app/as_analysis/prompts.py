@@ -106,7 +106,8 @@ DIAGNOSIS_BRANCH_GUIDANCE = {
     "door_sagging": "문짝 처짐을 관찰했다는 답변이다. 나사 풀림을 확정하지 않는다.",
     "frame_or_floor_contact": "문틀·바닥 간섭 위치에 대한 답변이다. 원인은 따로 판단한다.",
     "friction_issue": "바닥 마찰 증상에 대한 답변이다. 안전하게 개선할 수 있는 원인이 있는지 판단한다.",
-    "unknown": "상태를 모른다는 답변이다. 실제 위험과 안전하게 정할 수 있는 작업 범위를 판단한다.",
+    "unknown": "상태를 모른다는 답변이다. 다른 입력에서 작업 부위와 안전 조건을 확인할 근거가 충분한지 평가한다. "
+               "위치나 구조가 불확실하면 직접 수리 범위를 추정하지 않는다.",
 }
 
 
@@ -185,11 +186,13 @@ SELF_REPAIR_GUIDANCE = """
 처음 하는 사람이 따라 할 수 있도록 준비부터 정상 작동 확인까지 작업에 맞게 보통 4~7단계로 작성한다.
 각 단계에는 짧은 title과 구체적인 detail을 넣는다. 단계 번호는 쓰지 않는다.
 prepare로 시작해 실제 조치를 repair에 쓰고 verify로 마친다. 일반적인 외부 상태 확인은 prepare에 적는다.
-prepare와 verify의 target은 null이다. 작업 단계에는 허용된 target을 고르고 detail에도 같은 이름을 쓴다.
+prepare와 verify의 target은 null이다. 작업 단계는 allowed_scope의 target 값을 그대로 사용한다.
+호환 확인, 분리, 실제 작업을 쓰는 문장마다 그 단계의 target 전체 이름을 detail에 글자 그대로 넣는다.
+예를 들어 target이 '서랍 손잡이'라면 조치 문장에도 '서랍 손잡이'를 그대로 쓴다.
 preconditions는 안내에 별도 표시된다. 준비 단계에는 작업에 필요한 안전 확보 행동을 구체적으로 적는다.
 
 어느 부분을 잡고 어디에 공구를 대는지, 확인된 방식에서 어떻게 풀고 조정·장착하는지 설명한다.
-repair 단계의 detail에 target에서 고른 대상 이름을 그대로 적고 구체적인 조치를 쓴다. adjust는 조정·조임, clean은 원인 물질 제거,
+repair의 조치 문장에는 전체 대상명과 구체적인 조치 동사를 함께 쓴다. adjust는 조정·조임, clean은 원인 물질 제거,
 restore는 기존 부품의 복구·재장착, replace는 새 부품 교체다. 상태 확인은 prepare나 verify에 쓴다.
 필요하면 여러 작업 지점을 각각 안내한다. 조건부 작업은 관찰 가능한 적용 조건을 먼저 밝혀 실제 조치를
 안내한다. 안전하지 않거나 실제 구조가 다르면 중단한다. 수치 규격이나 조임 방향은 설명에 명시된 경우에만 쓴다.
@@ -226,8 +229,9 @@ MANUAL_SYSTEM_PROMPTS = {
 새 자재가 필요 없는 조정이나 재장착은 parts=[]이다.
 """,
     "self_replace": MANUAL_COMMON + SELF_REPAIR_GUIDANCE + """
-이 유형은 실제 교체 안내다. 붙어 있는 기존 부품의 분리는 remove, 모델 표기·연결부·구성품의
-호환 확인은 compatibility, 새 교체품 장착·고정은 repair에 적는다.
+순서는 prepare, compatibility, remove(분리가 필요한 경우), repair, verify다.
+교체할 대상마다 compatibility를 먼저 작성한다. 확인 가능한 모델 표기나 연결부, 구성품의 호환 확인을 쓴다.
+remove에는 기존 부품 분리, repair에는 새 교체품 장착과 고정을 적는다.
 교체품은 허용 대상명을 포함해 parts와 purchase_search에 기재한다.
 """,
     "complex": MANUAL_COMMON + PROFESSIONAL_GUIDANCE + PASSIVE_CHECK_GUIDANCE + """
@@ -274,4 +278,6 @@ def build_manual_prompt(
     prompt = json.dumps(data, ensure_ascii=False)
     if validation_feedback:
         prompt += "\n이전 안내 검증에 실패했다. 다음 문제를 바로잡아 전체 안내를 다시 작성한다. " + validation_feedback
+    if report["recommended_action"] == "self_repair":
+        prompt += "\n작업 문장마다 해당 단계의 target 전체 이름과 허용된 조치를 함께 쓴다."
     return prompt

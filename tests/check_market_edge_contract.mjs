@@ -9,15 +9,18 @@ const source = name => execFileSync('git', ['-C', market, 'show', `1b7ddbd:supab
 const sharedCode = stripTypeScriptTypes(source('_shared/asAnalysis.ts'), { mode: 'transform' })
 const shared = await import(`data:text/javascript;base64,${Buffer.from(sharedCode).toString('base64')}`)
 const python = process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python'
-const raw = JSON.parse(execFileSync(python, ['-c', `
+const { raw, referral } = JSON.parse(execFileSync(python, ['-c', `
 import json, sys
 sys.path.insert(0, 'tests')
-from app.as_analysis.report import process_diagnosis, complete_diagnosis_report
+from app.as_analysis.report import process_diagnosis, complete_diagnosis_report, build_repair_referral_report
 from test_market_analysis_pipeline import DESCRIPTION, diagnosis, self_manual
 initial = process_diagnosis(json.dumps(diagnosis(preconditions=[
     '서랍 안쪽의 손잡이 고정 나사에 안전하게 접근할 수 있는지 확인하세요.'
 ]), ensure_ascii=False), DESCRIPTION, False)
-print(json.dumps(complete_diagnosis_report(initial, json.dumps(self_manual(), ensure_ascii=False), DESCRIPTION, False)))
+print(json.dumps({
+    'raw': complete_diagnosis_report(initial, json.dumps(self_manual(), ensure_ascii=False), DESCRIPTION, False),
+    'referral': build_repair_referral_report(initial, []),
+}))
 `], { encoding: 'utf8' }))
 
 const analysis = '03966876-2958-4de0-a2d8-baca32f4beb5'
@@ -125,6 +128,17 @@ assert.equal((await nearby(request({ analysis_id: analysis, home_id: home }, { A
 assert.deepEqual(kakaoQueries, [])
 assert.equal((await nearby(request({ analysis_id: analysis, home_id: home }, session))).status, 200)
 assert.deepEqual(new Set(kakaoQueries), new Set([...raw.purchase_search.flatMap(item => item.store_types), ...raw.service_search]))
+
+row = { ...row, status: 'processing' }
+const referred = await complete(request({ ...completion, raw_result: referral }, callbackHeaders))
+assert.equal(referred.status, 200)
+assert.equal((await referred.json()).completed, true)
+assert.equal(row.result.schema_version, 3)
+assert.equal(row.result.recommended_action, 'expert_required')
+assert.deepEqual(row.result.possible_causes, referral.possible_causes)
+assert.deepEqual(row.result.safe_checks, referral.safe_checks)
+assert.deepEqual(row.result.repair_steps, [])
+assert.deepEqual(row.result.purchase_search, [])
 
 // The checked-in older RPC rejects the v3 output. Exercise how the Edge handler reports that outcome.
 const sql = execFileSync('git', ['-C', market, 'show',

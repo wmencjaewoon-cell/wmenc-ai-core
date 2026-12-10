@@ -1,6 +1,7 @@
 """Edge-compatible analysis routes and local analysis uploads."""
 
 import hmac
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Annotated
@@ -16,6 +17,7 @@ from app.as_analysis.market import MIME_EXTENSIONS, MarketAnalysisRequest, Marke
 from app.errors import ApiError
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 _secret_header = APIKeyHeader(name=SECRET_HEADER, scheme_name="MarketWorkerSecret", auto_error=False)
 WORKER_START_PATH = "/analyze-supabase/start"
 WORKER_ID_HEADER = "X-WM-AI-Backend"
@@ -57,6 +59,8 @@ async def analyze_supabase_start(payload: MarketJobRequest, worker: Worker) -> d
     with legacy_errors():
         worker.project.validate_media(payload, payload.user_id)
         worker.submit(payload)
+    logger.info("A/S accepted analysis_id=%s clarification_received=%s attachments=%d",
+                payload.analysis_id, payload.clarification_answer is not None, len(payload.media))
     return {"accepted": True, "analysis_id": str(payload.analysis_id), "status": "processing"}
 
 
