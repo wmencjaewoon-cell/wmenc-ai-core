@@ -10,8 +10,11 @@ from app.search_query import normalize_query
 _DOMAIN_PATTERNS = tuple((name, re.compile(pattern)) for name, pattern in (
     ("shower", r"샤워\s*(?:기|헤드|호스|수전)"),
     ("toilet", r"변기|물\s*내림"),
+    ("drain", r"배수(?:구|망|관)?|거름망|물\s*빠짐"),
     ("washbasin", r"세면(?:대|기)"),
-    ("door", r"(?<![가-힣])문(?:이|을|에|에서|은|는)|경첩|문짝|문틀|현관문|중문|미닫이|여닫이"),
+    ("cabinet", r"(?:가구|수납장|서랍|싱크대).{0,14}(?:손잡이|경첩|힌지)"),
+    ("door", r"(?<![가-힣])문(?:이|을|에|에서|은|는)|문\s*손잡이|방문|경첩|문짝|문틀|현관문|중문|미닫이|여닫이"),
+    ("wallpaper", r"벽지|도배"),
     ("light", r"전등|조명|전구"),
     ("faucet", r"수전|수도꼭지"),
 ))
@@ -24,6 +27,14 @@ _EMERGENCY = re.compile(
     r"천장.{0,12}(?:처지|무너)|대량\s*누수|침수|gas.{0,10}(?:smell|leak)|smoke|sparks", re.I,
 )
 _MARKET_HAZARDS = frozenset(get_args(Hazard))
+_DOMAIN_TRADES = {
+    "shower": "욕실 수전 수리", "toilet": "변기 수리", "drain": "배수구 막힘 수리", "washbasin": "세면대 설비 수리",
+    "cabinet": "가구 부속 수리", "door": "방문 수리", "wallpaper": "벽지 부분 보수", "light": "조명 수리", "faucet": "수전 점검",
+}
+_HAZARD_TRADES = {
+    "electrical": "전기 안전 점검", "electrical_leak": "누전 안전 점검", "hidden_pipe": "누수 탐지 설비", "major_leak": "누수 탐지 설비",
+    "gas": "가스 설비 안전 점검", "structural": "건축 구조 안전 점검", "heating": "보일러 안전 점검",
+}
 
 
 def detect_domain(description: str, clarification_answer: dict[str, str] | None = None) -> str:
@@ -34,6 +45,16 @@ def detect_domain(description: str, clarification_answer: dict[str, str] | None 
             if pattern.search(evidence):
                 return domain
     return "general"
+
+
+def diagnosis_service_terms(description: str, answer: dict[str, str] | None, hazards: list[str]) -> list[str]:
+    if hazards:
+        return list(dict.fromkeys(_HAZARD_TRADES[hazard] for hazard in hazards if hazard in _HAZARD_TRADES))[:4]
+    domain = detect_domain((answer or {}).get("label", ""))
+    if domain == "general":
+        domain = detect_domain(description)
+    trade = _DOMAIN_TRADES.get(domain)
+    return [trade] if trade else []
 
 
 def observed_safety(text: str) -> dict | None:

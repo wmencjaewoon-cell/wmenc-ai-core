@@ -14,6 +14,7 @@ from app.as_analysis.analysis_pipeline import AnalysisPipeline
 from app.as_analysis.api import router as as_router
 from app.as_analysis.callback_client import CallbackClient
 from app.as_analysis.market import MEDIA_PREFIX, MarketProject, MediaStorage
+from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.config import load_settings
 from app.errors import ApiError
 from app.ollama import OllamaClient
@@ -22,6 +23,7 @@ from app.schemas import ErrorResponse
 from app.searxng import SearXNGClient
 from app.supabase import SupabaseClient
 from app.user_api import router as user_router
+from app.web_api import router as web_router
 
 
 def _without_signed_media(record: logging.LogRecord) -> bool:
@@ -39,7 +41,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         aclosing(ProductSearchService(settings, SearXNGProductProvider(searxng))) as products,
         AsyncExitStack() as stack,
     ):
-        pipeline = AnalysisPipeline(ollama)
+        pipeline = AnalysisPipeline(ollama, ReviewedGuides.load(settings.as_reviewed_guides_file))
         project = MarketProject.from_settings(settings)
         storage = callback = None
         if project.origin and settings.as_backend_secret:
@@ -56,6 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             pipeline, project, storage, callback, settings.as_pending_jobs,
         )))
         app.state.ollama = ollama
+        app.state.settings = settings
         app.state.searxng = searxng
         app.state.products = products
         app.state.supabase = SupabaseClient(settings)
@@ -69,6 +72,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost
 app.include_router(router)
 app.include_router(user_router)
 app.include_router(as_router)
+app.include_router(web_router)
 
 
 @app.exception_handler(ApiError)

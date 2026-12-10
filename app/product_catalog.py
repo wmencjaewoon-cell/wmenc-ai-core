@@ -43,6 +43,18 @@ _BRANDS = re.compile(r"\b(?:blum|hettich|bahco|stanley|knipex|wera|bosch|makita|
 _PURCHASE = re.compile(r"구매|구입|구매처|판매처|살\s*수|어디(?:에서|서)?\s*사|파는\s*(?:곳|데)|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
 _LOCAL = re.compile(r"근처|주변\s*(?:가게|판매)|동네|오프라인|방문\s*구매")
 _BENCH_TOOL = re.compile(r"^\s*손(?:\s*으로)?\s*$")
+_TOOL_STORES = ("공구점", "철물점")
+_HARDWARE_STORES = ("철물점", "가구 부속 전문점")
+_PLUMBING_STORES = ("수도 자재점", "욕실용품점")
+_STORE_TYPES = {
+    "몽키스패너": _TOOL_STORES, "십자 드라이버": _TOOL_STORES, "일자 드라이버": _TOOL_STORES,
+    "드라이버": _TOOL_STORES, "육각 렌치": _TOOL_STORES, "줄자": _TOOL_STORES, "수평계": _TOOL_STORES,
+    "샤워기 호스": _PLUMBING_STORES, "샤워기 헤드": _PLUMBING_STORES, "샤워기 호스 고무 패킹": _PLUMBING_STORES,
+    "싱크대 수전": _PLUMBING_STORES, "세면대 배수 트랩": _PLUMBING_STORES, "수전 에어레이터": _PLUMBING_STORES,
+    "배수구 거름망": ("주방용품점", "수도 자재점"),
+    "싱크대 경첩": _HARDWARE_STORES, "가구 손잡이": _HARDWARE_STORES, "가구 보호 패드": _HARDWARE_STORES,
+    "나사": ("철물점",),
+}
 
 
 def wants_purchase(text: str) -> bool:
@@ -71,6 +83,12 @@ def product_kind(item: str, context: str = "") -> ProductKind | None:
     if not matches and re.fullmatch(r"경첩|힌지", item.strip()) and re.search(r"싱크|가구|수납장", context):
         return KINDS[2]
     return next(iter(matches), None)
+
+
+def verified_item_store_types(item: str) -> tuple[str, ...]:
+    """Supply trades for a named item already verified in a repair step."""
+    kind = product_kind(item)
+    return _STORE_TYPES.get(kind.name, ()) if kind else ()
 
 
 def product_query(kind: ProductKind, text: str = "") -> str:

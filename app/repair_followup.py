@@ -35,15 +35,21 @@ def _sign(data: str) -> str:
     return _encode(hmac.digest(_SIGNING_KEY, data.encode("ascii"), "sha256"))
 
 
-def issue_clarification(card: ClarificationDraft, user_turns: list[str]) -> Clarification:
+def sign_choices(question: str, choices: list[dict[str, str]], user_turns: list[str]) -> tuple[str, list[dict[str, str]]]:
     question_id = secrets.token_urlsafe(18)
     context = _conversation_digest(user_turns)
     options = []
-    for choice in card.options:
-        payload = [question_id, context, card.question, choice.value, choice.label]
+    for choice in choices:
+        payload = [question_id, context, question, choice["value"], choice["label"]]
         encoded = _encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
-        options.append(ClarificationOption(id=f"{encoded}.{_sign(encoded)}", value=choice.value, label=choice.label))
-    return Clarification(id=question_id, question=card.question, options=options, photo_requested=card.photo_requested)
+        options.append({**choice, "id": f"{encoded}.{_sign(encoded)}"})
+    return question_id, options
+
+
+def issue_clarification(card: ClarificationDraft, user_turns: list[str]) -> Clarification:
+    question_id, options = sign_choices(card.question, [choice.model_dump() for choice in card.options], user_turns)
+    return Clarification(id=question_id, question=card.question, photo_requested=card.photo_requested,
+                         options=[ClarificationOption(**option) for option in options])
 
 
 def read_selection(selection: ClarificationSelection, previous_user_turns: list[str]) -> SelectedOption:

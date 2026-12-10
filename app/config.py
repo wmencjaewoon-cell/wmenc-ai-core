@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from uuid import UUID
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_validator
@@ -70,14 +71,31 @@ class Settings(BaseModel):
     as_callback_url: HttpUrl | None = Field(default=None, validation_alias="AS_AI_CALLBACK_URL")
     as_callback_secret: SecretStr | None = Field(default=None, validation_alias="AS_AI_CALLBACK_SECRET")
     as_pending_jobs: int = Field(default=2, ge=1, le=8, validation_alias="AS_AI_MAX_PENDING_JOBS")
+    as_reviewed_guides_file: Path | None = Field(default=None, validation_alias="AS_REVIEWED_GUIDES_FILE")
+    as_image_trusted_domains: frozenset[str] = Field(default_factory=frozenset, validation_alias="AS_IMAGE_TRUSTED_DOMAINS")
+    web_test_enabled: bool = Field(default=False, validation_alias="WM_AI_WEB_TEST_ENABLED")
+    web_test_user_ids: frozenset[UUID] = Field(default_factory=frozenset, validation_alias="WM_AI_WEB_TEST_USER_IDS")
 
     @field_validator(
         "supabase_url", "supabase_publishable_key", "supabase_anon_key", "as_backend_secret",
-        "as_callback_url", "as_callback_secret", mode="before",
+        "as_callback_url", "as_callback_secret", "as_reviewed_guides_file", mode="before",
     )
     @classmethod
     def blank_optional_setting(cls, value: object) -> object:
         return (value.strip() or None) if isinstance(value, str) else value
+
+    @field_validator("web_test_user_ids", "as_image_trusted_domains", mode="before")
+    @classmethod
+    def parse_comma_separated_values(cls, value: object) -> object:
+        return [item.strip() for item in value.split(",") if item.strip()] if isinstance(value, str) else value
+
+    @field_validator("as_image_trusted_domains")
+    @classmethod
+    def validate_image_domains(cls, domains: frozenset[str]) -> frozenset[str]:
+        if any(not domain or "." not in domain or not all(char.isascii() and (char.isalnum() or char in ".-")
+                                                         for char in domain) for domain in domains):
+            raise ValueError("AS_IMAGE_TRUSTED_DOMAINS must contain hostnames")
+        return frozenset(domain.lower().rstrip(".") for domain in domains)
 
     @field_validator("ollama_model")
     @classmethod

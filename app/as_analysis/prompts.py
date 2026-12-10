@@ -3,6 +3,7 @@
 import json
 
 from app.as_analysis.rules import detect_domain
+from app.as_analysis.targets import target_identity
 
 
 DIAGNOSIS_SYSTEM_PROMPT = """
@@ -17,6 +18,7 @@ limitations에는 확인되지 않은 구조, 원인, 모델이나 규격을 기
 기록한다. 배선·전기 내부, 가스·보일러 내부, 매립 배관, 구조체 작업은 전문가 범위다.
 safety_evidence에는 현재 작업 위험의 근거가 되는 사용자 설명·답변·observations의 문구를 그대로 옮긴다.
 구체적인 위험 근거가 없으면 safety_evidence=[]이다. 안전 판단의 근거는 safety_basis에 쓴다.
+수전을 잠갔을 때 물이 멎음, 제품의 사용자 탈착 여부처럼 이미 확인한 안전 조건은 safety_basis에 쓴다.
 safety_uncertain은 차단 불가, 접근 시 위험, 위험 설비와의 접촉 등 구체적인 안전 문제가 해결되지 않는 경우다.
 사진·위치·고장·규격의 미확인은 limitations에 쓴다. 확인하지 못한 구조를 외부에서 확인 불가하다고 추정하지 않는다.
 
@@ -186,9 +188,8 @@ SELF_REPAIR_GUIDANCE = """
 처음 하는 사람이 따라 할 수 있도록 준비부터 정상 작동 확인까지 작업에 맞게 보통 4~7단계로 작성한다.
 각 단계에는 짧은 title과 구체적인 detail을 넣는다. 단계 번호는 쓰지 않는다.
 prepare로 시작해 실제 조치를 repair에 쓰고 verify로 마친다. 일반적인 외부 상태 확인은 prepare에 적는다.
-prepare와 verify의 target은 null이다. 작업 단계는 allowed_scope의 target 값을 그대로 사용한다.
-호환 확인, 분리, 실제 작업을 쓰는 문장마다 그 단계의 target 전체 이름을 detail에 글자 그대로 넣는다.
-예를 들어 target이 '서랍 손잡이'라면 조치 문장에도 '서랍 손잡이'를 그대로 쓴다.
+prepare와 verify의 target은 null이다. 나머지 단계의 target은 allowed_scope의 target_id를 사용한다.
+detail의 조치 문장에는 그 ID의 대상 전체 이름 또는 제공된 동의어와 실제 조치 동사를 함께 쓴다.
 preconditions는 안내에 별도 표시된다. 준비 단계에는 작업에 필요한 안전 확보 행동을 구체적으로 적는다.
 
 어느 부분을 잡고 어디에 공구를 대는지, 확인된 방식에서 어떻게 풀고 조정·장착하는지 설명한다.
@@ -231,6 +232,7 @@ MANUAL_SYSTEM_PROMPTS = {
     "self_replace": MANUAL_COMMON + SELF_REPAIR_GUIDANCE + """
 순서는 prepare, compatibility, remove(분리가 필요한 경우), repair, verify다.
 교체할 대상마다 compatibility를 먼저 작성한다. 확인 가능한 모델 표기나 연결부, 구성품의 호환 확인을 쓴다.
+사용자가 확인한 제품 표기와 실제 연결 형식을 대조한다. 사용자가 보고하지 않은 일반 규격 예시도 쓰지 않는다.
 remove에는 기존 부품 분리, repair에는 새 교체품 장착과 고정을 적는다.
 교체품은 허용 대상명을 포함해 parts와 purchase_search에 기재한다.
 """,
@@ -270,7 +272,10 @@ def build_manual_prompt(
         "repairability": report["repairability"],
         "limitations": report["limitations"],
         "safety_basis": diagnosis["safety_basis"],
-        "allowed_scope": diagnosis["allowed_scope"],
+        "allowed_scope": [
+            {**permission, "target_id": target.id, "names": target.names}
+            for permission in diagnosis["allowed_scope"] if (target := target_identity(permission["target"]))
+        ],
         "preconditions": diagnosis["preconditions"],
     }
     if report["recommended_action"] != "self_repair":
@@ -279,5 +284,5 @@ def build_manual_prompt(
     if validation_feedback:
         prompt += "\n이전 안내 검증에 실패했다. 다음 문제를 바로잡아 전체 안내를 다시 작성한다. " + validation_feedback
     if report["recommended_action"] == "self_repair":
-        prompt += "\n작업 문장마다 해당 단계의 target 전체 이름과 허용된 조치를 함께 쓴다."
+        prompt += "\n작업 단계에는 허용 대상 ID를 쓰고 상세 문장에는 그 대상의 전체 이름과 실제 조치를 함께 쓴다."
     return prompt

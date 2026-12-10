@@ -6,12 +6,15 @@ from time import monotonic
 from uuid import UUID
 
 from app.as_analysis.analysis_schema import MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema
+from app.as_analysis.diagnostics import AnalysisTrace, ModelAttempt
 from app.as_analysis.prompts import (
     DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt,
 )
 from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError
 from app.as_analysis.report import build_repair_referral_report, complete_diagnosis_report, normalize_report, process_diagnosis
-from app.as_analysis.rules import observed_safety
+from app.as_analysis.reviewed_guides import ReviewedGuides
+from app.as_analysis.rules import diagnosis_service_terms, observed_safety
+from app.as_analysis.targets import approved_targets, target_identity
 from app.as_analysis.text import RepairCompletion, RepairContext, complete_repair
 from app.errors import ApiError
 from app.ollama import OllamaClient
@@ -42,8 +45,9 @@ def _log_validation_failure(analysis_id: UUID | None, stage: str, attempt: int, 
 
 
 class AnalysisPipeline:
-    def __init__(self, ollama: OllamaClient) -> None:
+    def __init__(self, ollama: OllamaClient, guides: ReviewedGuides | None = None) -> None:
         self.ollama = ollama
+        self.guides = guides or ReviewedGuides()
 
     async def for_chat(
         self, context: RepairContext, search: SearchMetadata, images: ImageSearchMetadata,
@@ -54,7 +58,7 @@ class AnalysisPipeline:
     async def _generate(
         self, prompt: str, *, system: str, schema: dict, tokens: int, images: tuple[str, ...] = (),
         temperature: float = 0.0, queued: bool, num_ctx: int, analysis_id: UUID | None,
-        stage: str, attempt: int,
+        stage: str, attempt: int, trace: AnalysisTrace | None,
     ) -> str:
         started = monotonic()
         logger.info("A/S model_start analysis_id=%s stage=%s attempt=%d num_ctx=%d num_predict=%d",
@@ -68,16 +72,24 @@ class AnalysisPipeline:
                 num_ctx=num_ctx,
             )
         except ApiError as error:
+            if trace is not None:
+                trace.attempts.append(ModelAttempt(stage=stage, attempt=attempt, num_ctx=num_ctx, num_predict=tokens,
+                                                   error_code=error.detail.code, elapsed_seconds=monotonic() - started))
             logger.info("A/S model_error analysis_id=%s stage=%s attempt=%d code=%s elapsed_seconds=%.3f",
                         analysis_id, stage, attempt, error.detail.code, monotonic() - started)
             raise
         done_reason = response.done_reason
+        reason = done_reason if done_reason in _LOGGED_DONE_REASONS else "other" if done_reason else "missing"
+        if trace is not None:
+            trace.attempts.append(ModelAttempt(
+                stage=stage, attempt=attempt, num_ctx=num_ctx, num_predict=tokens, elapsed_seconds=monotonic() - started,
+                input_tokens=response.prompt_eval_count, output_tokens=response.eval_count, done_reason=reason,
+            ))
         logger.info(
             "A/S model_done analysis_id=%s stage=%s attempt=%d num_ctx=%d num_predict=%d "
             "prompt_eval_count=%s eval_count=%s done_reason=%s elapsed_seconds=%.3f",
             analysis_id, stage, attempt, num_ctx, tokens, response.prompt_eval_count, response.eval_count,
-            done_reason if done_reason in _LOGGED_DONE_REASONS else "other" if done_reason else "missing",
-            monotonic() - started,
+            reason, monotonic() - started,
         )
         if done_reason in _OUTPUT_LIMIT_REASONS:
             raise AnalysisOutputLimit("분석 응답이 최대 출력 길이에 도달했습니다.", code="output_limit")
@@ -89,10 +101,13 @@ class AnalysisPipeline:
         self, description: str, images: tuple[str, ...] = (), *, clarification_answer: dict[str, str] | None = None,
         source_image_count: int = 0, video_frame_counts: list[int] | None = None, queued: bool = False,
         analysis_id: UUID | None = None, manual_deadline: float | None = None,
+        trace: AnalysisTrace | None = None,
     ) -> dict:
         diagnosis_started = monotonic()
         safety = observed_safety(f"{description} {(clarification_answer or {}).get('label', '')}")
         if safety is not None:
+            if trace is not None:
+                trace.diagnosis_type = "observed_safety"
             logger.info("A/S diagnosis_done analysis_id=%s source=rule clarification_received=%s action=%s elapsed_seconds=%.3f",
                         analysis_id, clarification_answer is not None, safety["recommended_action"], monotonic() - diagnosis_started)
             return normalize_report(safety)
@@ -107,13 +122,29 @@ class AnalysisPipeline:
             raw_diagnosis = await self._generate(
                 build_diagnosis_prompt(description, has_image, clarification_answer, source_image_count, video_frame_counts),
                 system=DIAGNOSIS_SYSTEM_PROMPT, schema=_DIAGNOSIS_SCHEMA, tokens=1536, images=images, queued=queued,
-                num_ctx=num_ctx, analysis_id=analysis_id, stage="diagnosis", attempt=1,
+                num_ctx=num_ctx, analysis_id=analysis_id, stage="diagnosis", attempt=1, trace=trace,
             )
         except ManualValidationError as error:
+            if trace is not None:
+                trace.validation_failure_codes.append(error.code)
             _log_validation_failure(analysis_id, "diagnosis", 1, error)
             raise AnalysisGenerationError("1차 진단 결과를 확인할 수 없습니다.") from error
         diagnosis = process_diagnosis(raw_diagnosis, description, has_image, clarification_answer=clarification_answer)
         report = diagnosis["report"]
+        targets = approved_targets(diagnosis["allowed_scope"])
+        if trace is not None:
+            trace.diagnosis_type = diagnosis["assessment"]
+            trace.model_assessment = diagnosis["model_assessment"]
+            trace.target_ids = list(targets)
+            for permission in diagnosis["allowed_scope"]:
+                target_id = target_identity(permission["target"]).id
+                trace.target_operations.setdefault(target_id, []).append(permission["operation"])
+            if diagnosis["model_assessment"] == "invalid":
+                trace.validation_failure_codes.append("diagnosis_schema_invalid")
+            if report["recommended_action"] == "self_repair":
+                trace.difficulty = "easy"
+            elif report["recommended_action"] == "complex":
+                trace.difficulty = "moderate"
         logger.info(
             "A/S diagnosis_done analysis_id=%s source=model clarification_received=%s model_assessment=%s "
             "assessment=%s action=%s manual_required=%s elapsed_seconds=%.3f",
@@ -124,6 +155,24 @@ class AnalysisPipeline:
             return report
 
         kind = get_manual_kind(report)
+        validated_steps = trace.steps if trace is not None else None
+        if kind in {"self_repair", "self_replace"}:
+            for guide in self.guides.applicable(diagnosis["allowed_scope"], description, clarification_answer):
+                try:
+                    completed = complete_diagnosis_report(
+                        diagnosis, guide.manual.model_dump_json(), description, has_image,
+                        clarification_answer=clarification_answer, steps=validated_steps,
+                    )
+                except ManualValidationError as error:
+                    _log_validation_failure(analysis_id, "reviewed_guide", 1, error)
+                    if trace is not None:
+                        trace.validation_failure_codes.append(error.code)
+                    continue
+                if trace is not None:
+                    trace.manual_status = "reviewed_guide"
+                    trace.guide_id = guide.id
+                logger.info("A/S reviewed_guide analysis_id=%s guide_id=%s", analysis_id, guide.id)
+                return completed
         schema = manual_response_schema(kind, diagnosis["allowed_scope"])
         tokens = _MANUAL_TOKENS[kind]
         feedback = None
@@ -137,15 +186,20 @@ class AnalysisPipeline:
                         build_manual_prompt(diagnosis, description, clarification_answer, validation_feedback=feedback),
                         system=MANUAL_SYSTEM_PROMPTS[kind], schema=schema, tokens=tokens,
                         temperature=0.0 if attempt == 1 else 0.2, queued=queued, num_ctx=num_ctx,
-                        analysis_id=analysis_id, stage="manual", attempt=attempt,
+                        analysis_id=analysis_id, stage="manual", attempt=attempt, trace=trace,
                     )
                 completed = complete_diagnosis_report(
                     diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
+                    steps=validated_steps,
                 )
+                if trace is not None:
+                    trace.manual_status = "validated"
                 logger.info("A/S manual_validated analysis_id=%s kind=%s attempt=%d", analysis_id, kind, attempt)
                 return completed
             except ManualValidationError as error:
                 _log_validation_failure(analysis_id, "manual", attempt, error)
+                if trace is not None:
+                    trace.validation_failure_codes.append(error.code)
                 if isinstance(error, RepairMethodError):
                     method_errors.append(error)
                 if isinstance(error, AnalysisOutputLimit):
@@ -154,16 +208,24 @@ class AnalysisPipeline:
                 else:
                     feedback = str(error)
             except ApiError as error:
+                if trace is not None:
+                    trace.validation_failure_codes.append(error.detail.code)
                 if error.detail.code != "ollama_invalid_response":
                     break
                 feedback = "필수 필드가 포함된 완전한 JSON으로 응답하세요."
             except TimeoutError:
+                if trace is not None:
+                    trace.validation_failure_codes.append("manual_deadline")
                 logger.info("A/S manual_deadline analysis_id=%s attempt=%d", analysis_id, attempt)
                 break
 
-        service_search = []
+        service_search = diagnosis_service_terms(description, clarification_answer, report["hazards"])
+        if not report["hazards"]:
+            service_search = [*(target.trade for target in targets.values() if target.trade), *service_search]
         if len(method_errors) == 2:
             first, second = method_errors
-            service_search = second.service_search or first.service_search
+            service_search = [*(second.service_search or first.service_search), *service_search]
+        if trace is not None:
+            trace.manual_status = "unavailable"
         logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required", analysis_id, kind, attempt)
         return build_repair_referral_report(diagnosis, service_search)

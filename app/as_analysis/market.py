@@ -40,19 +40,15 @@ class ClarificationAnswer(BaseModel):
     label: str = Field(min_length=1, max_length=120)
 
 
-class MarketAnalysisRequest(BaseModel):
-    # Model selection and home_context belong to the deployment and the Edge Function respectively.
-    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+class AnalysisSymptoms(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
 
-    analysis_id: UUID
     description: str = Field(max_length=MAX_DESCRIPTION_LENGTH)
     categories: list[Annotated[str, StringConstraints(max_length=80)]] = Field(default_factory=list, max_length=15)
     symptoms: list[Annotated[str, StringConstraints(max_length=100)]] = Field(default_factory=list, max_length=10)
-    media: list[MediaItem] = Field(default_factory=list, max_length=MAX_IMAGES + 1)
-    clarification_answer: ClarificationAnswer | None = None
 
     @model_validator(mode="after")
-    def require_symptoms(self) -> "MarketAnalysisRequest":
+    def require_symptoms(self) -> "AnalysisSymptoms":
         if not (self.description.strip() or any(symptom.strip() for symptom in self.symptoms)):
             raise ValueError("Enter a description or select symptoms")
         return self
@@ -63,6 +59,15 @@ class MarketAnalysisRequest(BaseModel):
             ("선택한 증상", ", ".join(self.symptoms)),
             ("사용자 설명", self.description.strip()),
         ) if text)
+
+
+class MarketAnalysisRequest(AnalysisSymptoms):
+    # Model selection and home_context belong to the deployment and the Edge Function respectively.
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    analysis_id: UUID
+    media: list[MediaItem] = Field(default_factory=list, max_length=MAX_IMAGES + 1)
+    clarification_answer: ClarificationAnswer | None = None
 
     def selected_answer(self) -> dict[str, str] | None:
         return self.clarification_answer.model_dump() if self.clarification_answer else None

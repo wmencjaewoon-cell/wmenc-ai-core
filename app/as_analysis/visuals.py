@@ -1,0 +1,183 @@
+"""Attach reviewed assets and tightly matched public images to validated specialist steps."""
+
+import asyncio
+import re
+from dataclasses import dataclass, field
+from typing import Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+from app.as_analysis.diagnostics import AnalysisTrace, ValidatedStep
+from app.as_analysis.repair_validation import HAZARDOUS_TARGET, contains_unsafe_work
+from app.as_analysis.reviewed_guides import AssetKind, ReviewedGuides, public_https
+from app.as_analysis.targets import TARGET_BY_ID, compact, mentions_target
+from app.errors import ApiError
+from app.product_catalog import ProductKind, product_kind
+from app.repair_schema import ImageLinks, RepairItem
+from app.schemas import ImageResult
+from app.search_results import authoritative_domain, url_key
+from app.searxng import SearXNGClient
+
+_ACTIONS = {"adjust": ("조정", "조임"), "clean": ("청소", "세척"), "restore": ("보수", "복구"), "replace": ("교체", "장착")}
+_GENERIC_TERMS = {"작업", "방법", "확인", "정상", "수리", "참고", "단계", "교체", "사용"}
+
+
+class SpecialistStep(ValidatedStep, ImageLinks):
+    step_id: str
+
+
+class RepairImage(BaseModel):
+    id: int
+    kind: AssetKind
+    image_url: str
+    source_url: str
+    description: str
+    related_step_ids: list[str]
+    verification_status: Literal["reviewed", "metadata_matched"]
+
+
+class RepairImageSearch(BaseModel):
+    query: str
+    result_count: int = 0
+    linked_count: int = 0
+    status: str
+
+
+class RepairVisuals(BaseModel):
+    steps: list[SpecialistStep] = Field(default_factory=list)
+    tools: list[RepairItem] = Field(default_factory=list)
+    parts: list[RepairItem] = Field(default_factory=list)
+    images: list[RepairImage] = Field(default_factory=list)
+    searches: list[RepairImageSearch] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class ImagePlan:
+    kind: AssetKind
+    subject: str
+    steps: tuple[str, ...]
+    target_id: str | None = None
+    action_words: tuple[str, ...] = ()
+    step_words: frozenset[str] = field(default_factory=frozenset)
+    product: ProductKind | None = None
+    item: RepairItem | None = None
+
+    @property
+    def query(self) -> str:
+        suffix = self.action_words[0] if self.action_words else "형태"
+        return f"{self.subject} {suffix}"
+
+
+def _plans(visuals: RepairVisuals, trace: AnalysisTrace) -> list[ImagePlan]:
+    plans = []
+    for target_id in trace.target_ids:
+        target = TARGET_BY_ID.get(target_id)
+        steps = [step for step in visuals.steps if step.target_id == target_id]
+        if target is None or not steps:
+            continue
+        operations = set(trace.target_operations.get(target_id, ()))
+        work = [step for step in steps if step.phase == "repair"]
+        if len(work) == 1 and len(operations) == 1:
+            words = frozenset(re.findall(r"[가-힣A-Za-z]{2,}", work[0].title)) - _GENERIC_TERMS
+            if words:
+                plans.append(ImagePlan("repair_step", target.name, (work[0].step_id,), target_id,
+                                       _ACTIONS[next(iter(operations))], words))
+        plans.append(ImagePlan("target", target.name, tuple(step.step_id for step in steps), target_id))
+    for kind, items in (("tool", visuals.tools), ("part", visuals.parts)):
+        for item in items:
+            product = product_kind(item.name)
+            steps = tuple(step.step_id for step in visuals.steps if compact(item.name) in compact(step.detail))
+            if steps and product and product.name != "나사":
+                plans.append(ImagePlan(kind, product.name, steps, product=product, item=item))
+    return plans
+
+
+def _matches(plan: ImagePlan, image: ImageResult, trusted_domains: frozenset[str]) -> bool:
+    if not image.source_url:
+        return False
+    text = f"{image.title or ''} {image.description or ''}"
+    if contains_unsafe_work(text) or HAZARDOUS_TARGET.search(text):
+        return False
+    if plan.product:
+        return plan.product.aliases.search(text) is not None
+    if not plan.target_id or not mentions_target(text, TARGET_BY_ID[plan.target_id]):
+        return False
+    if plan.kind != "repair_step":
+        return True
+    host = urlsplit(image.source_url).hostname or ""
+    return (any(host == domain or host.endswith("." + domain) for domain in trusted_domains)
+            and any(word in text for word in plan.action_words) and any(word in text for word in plan.step_words))
+
+
+async def build_visuals(
+    test_id: UUID, report: dict, trace: AnalysisTrace, guides: ReviewedGuides, searxng: SearXNGClient, *, include_images: bool,
+) -> RepairVisuals:
+    visuals = RepairVisuals(
+        steps=[SpecialistStep(**step.model_dump(), step_id=f"{test_id.hex}-{index}")
+               for index, step in enumerate(trace.steps, 1)],
+        tools=[RepairItem(id=f"tool-{index}", name=name) for index, name in enumerate(report["tools"], 1)],
+        parts=[RepairItem(id=f"part-{index}", name=name) for index, name in enumerate(report["parts"], 1)],
+    )
+    if (not include_images or not visuals.steps or report["recommended_action"] != "self_repair"
+            or report["risk_level"] != "low" or report["safety_uncertain"] or report["hazards"]):
+        return visuals
+    used = set()
+
+    def attach(kind, image_url, source_url, description, step_ids, status, item=None):
+        key = (kind, url_key(image_url), url_key(source_url))
+        if not step_ids or key in used or len(visuals.images) >= searxng.settings.image_search_max_total:
+            return False
+        used.add(key)
+        image_id = len(visuals.images) + 1
+        visuals.images.append(RepairImage(id=image_id, kind=kind, image_url=image_url, source_url=source_url,
+                                          description=description, related_step_ids=list(step_ids), verification_status=status))
+        for step in visuals.steps:
+            if step.step_id in step_ids:
+                step.image_ids.append(image_id)
+        if item:
+            item.image_ids.append(image_id)
+        return True
+
+    guide = next((entry for entry in guides.guides if entry.id == trace.guide_id), None)
+    if guide:
+        guide_steps = visuals.steps[1:]
+        for asset in guide.images:
+            steps = [step.step_id for index, step in enumerate(guide_steps, 1)
+                     if step.phase == asset.phase and asset.step_number in {None, index}]
+            items = visuals.tools if asset.kind == "tool" else visuals.parts if asset.kind == "part" else []
+            item = next((candidate for candidate in items if candidate.name == asset.item), None)
+            if len(steps) == 1 and (asset.kind not in {"tool", "part"} or item is not None):
+                attach(asset.kind, asset.image_url, asset.source_url, asset.description, steps, "reviewed", item)
+    if not searxng.image_enabled:
+        return visuals
+
+    plans = [plan for plan in _plans(visuals, trace) if not any(
+        image.kind == plan.kind and set(image.related_step_ids).intersection(plan.steps) for image in visuals.images
+    )][:searxng.settings.image_search_max_queries]
+
+    async def lookup(plan: ImagePlan) -> None:
+        audit = RepairImageSearch(query=plan.query, status="no_results")
+        visuals.searches.append(audit)
+        try:
+            response = await searxng.search_images(plan.query)
+        except ApiError as error:
+            audit.status = error.detail.code
+            return
+        audit.result_count, audit.status = len(response.results), response.status
+        images = sorted(response.results, key=lambda image: not authoritative_domain(image.source_domain or ""))
+        for image in images:
+            try:
+                source_url = public_https(image.source_url or "")
+                image_url = public_https(image.image_url)
+            except ValueError:
+                continue
+            if _matches(plan, image, searxng.settings.as_image_trusted_domains) and attach(
+                plan.kind, image_url, source_url, f"{plan.subject} 참고 이미지", plan.steps, "metadata_matched", plan.item,
+            ):
+                audit.linked_count += 1
+                break
+
+    await asyncio.gather(*(lookup(plan) for plan in plans))
+    return visuals

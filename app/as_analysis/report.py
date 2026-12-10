@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
 )
+from app.as_analysis.diagnostics import ValidatedStep
 from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
 from app.as_analysis.repair_validation import (
     BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, PASSIVE_OBSERVATION_CHECK, REPAIR_ACTIONS, ManualValidationError,
@@ -16,6 +17,8 @@ from app.as_analysis.repair_validation import (
     validate_self_repair, validate_specifications, validate_store_types,
 )
 from app.as_analysis.rules import detect_domain
+from app.as_analysis.targets import approved_targets, target_reference
+from app.product_catalog import verified_item_store_types
 
 
 ALLOWED_HAZARDS = set(get_args(Hazard))
@@ -1134,6 +1137,7 @@ def complete_diagnosis_report(
     has_image: bool,
     *,
     clarification_answer: dict[str, str] | None = None,
+    steps: list[ValidatedStep] | None = None,
 ) -> dict[str, Any]:
     """검증된 안내만 기존 report에 합친다. 실패하면 호출자가 한 번 재생성할 수 있다."""
     report = normalize_report(diagnosis["report"])
@@ -1216,11 +1220,27 @@ def complete_diagnosis_report(
             raise ManualValidationError("구매처는 물품 목록의 정확한 이름과 유효한 판매 업종으로 작성하세요.",
                                         code="purchase_item_mismatch")
         validate_store_types(purchase["store_types"])
-    if not required_purchases.issubset({purchase["item"] for purchase in result["purchase_search"]}):
-        raise ManualValidationError("교체품과 수리 자재마다 국내에서 취급할 가능성이 높은 판매 업종을 입력하세요.",
-                                    code="purchase_parts_missing")
+    if action == "self_repair":
+        items = {purchase["item"] for purchase in result["purchase_search"]}
+        for item in [*result["parts"], *result["tools"]]:
+            if item in items or len(result["purchase_search"]) >= 6:
+                continue
+            stores = verified_item_store_types(item)
+            if stores:
+                result["purchase_search"].append({"item": item, "store_types": list(stores)})
+                items.add(item)
+        if not required_purchases.issubset(items):
+            raise ManualValidationError("교체품과 수리 자재마다 국내에서 취급할 가능성이 높은 판매 업종을 입력하세요.",
+                                        code="purchase_parts_missing")
 
     result = apply_no_image_rules(result, has_image)
+    if steps is not None and isinstance(manual, SelfRepairManual):
+        targets = approved_targets(diagnosis["allowed_scope"])
+        steps.append(ValidatedStep(phase="prepare", title="작업 가능 조건 확인", detail=conditions))
+        for step in manual.repair_steps:
+            target = target_reference(step.target, targets)
+            steps.append(ValidatedStep(phase=step.phase, target_id=target.id if target else None,
+                                       title=step.title, detail=step.detail))
     return apply_user_facing_text_rules(result)
 
 
@@ -1233,11 +1253,11 @@ def build_repair_referral_report(diagnosis: dict[str, Any], service_search: list
         "recommended_action": "expert_required",
         "repairability": "unknown",
         "guide_key": None,
-        "reason": report["reason"] if restricted else "이 증상에 맞는 상세 작업을 확인하기 어려워 전문가 점검을 권장합니다.",
+        "reason": report["reason"] if restricted else "상세 안내를 검증하지 못했습니다. 확인된 증상과 원인 후보를 바탕으로 전문가 점검을 권장합니다.",
         "limitations": [*report["limitations"], "상세 작업은 현장 확인이 필요합니다."],
         "safe_checks": [] if restricted else [PASSIVE_OBSERVATION_CHECK],
         "professional_checks": ["전문가가 확인된 증상과 원인 후보를 대조하고 수리가 필요한 범위를 판단합니다."],
-        "service_search": [] if restricted else filter_service_search(normalize_search_terms(service_search)),
+        "service_search": filter_service_search(normalize_search_terms(service_search)),
         "repair_steps": [], "stop_conditions": [], "repair_overview": [], "purchase_search": [],
         "tools": [], "parts": [], "likely_parts": [], "professional_tools": [],
     })

@@ -284,6 +284,8 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 `analyze-as-issue`가 `POST /analyze-supabase/start`에 `X-WMENC-AI-SECRET`을 보내면 Core가 `202`와 `{ "accepted": true, "analysis_id": "…", "status": "processing" }`를 반환합니다. 접수 후 서명 파일을 받고 A/S를 분석합니다. 같은 `analysis_id`, `user_id`, `lease_id`로 반복 접수되면 진행 중인 작업이나 기존 콜백 결과를 재사용합니다.
 
+별도 AI 웹 테스트는 Supabase 계정 허용 목록을 사용하는 `/api/v1/web`에서 실행합니다. 일반 대화·검색과 함께 Market과 같은 전문 A/S 분석을 테스트할 수 있습니다. [웹 API·인증·React 연동](docs/web-ai-api.md)
+
 요청은 기존 `description`, `categories`, `symptoms`, `clarification_answer`와 `media` 형식을 받습니다. 파일은 설정한 Supabase 프로젝트의 비공개 `as-analysis-media` 버킷에 있는 해당 사용자·분석 경로에서 받습니다. 사진 5장과 영상 1개까지 받을 수 있으며 사진 10MB, 영상 30MB·60초 제한을 적용합니다. 실제 영상 길이를 검사하고 대표 프레임을 시간순으로 사용합니다. 사진과 영상 프레임을 합쳐 모델 입력은 최대 8개입니다. [Ollama 이미지 입력](https://docs.ollama.com/capabilities/vision)
 
 마켓 경로는 한 번 진단한 뒤 추가 질문, 즉시 안전 안내, 상세 안내 중 필요한 응답을 만듭니다. 상세 안내는 앞선 진단을 사용하며 검증 실패 시 한 번 보완합니다. 작업 조건을 확인하지 못한 시각 분석은 검증된 판단 범위와 전문가 안내를 반환합니다. 채팅의 텍스트 A/S는 기존 `repair_result`를 유지하고 같은 모델 실행 슬롯으로 필요한 구조화 응답을 생성합니다. 마켓이 보내는 `model`은 수용하며 실제 모델은 Core의 `OLLAMA_MODEL` 설정에서 선택합니다.

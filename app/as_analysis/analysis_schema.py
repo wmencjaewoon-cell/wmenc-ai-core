@@ -4,6 +4,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
+from app.as_analysis.targets import approved_targets
+
 
 Hazard = Literal[
     "electrical", "gas", "electrical_leak", "hidden_pipe", "structural", "major_leak", "heating",
@@ -141,7 +143,7 @@ def manual_response_schema(kind: ManualKind, allowed_scope: list[dict]) -> dict:
     schema = MANUAL_ADAPTERS[kind].json_schema()
     targets = list(dict.fromkeys(permission["target"] for permission in allowed_scope))
     step_properties = schema["$defs"]["RepairStep"]["properties"]
-    step_properties["target"] = {"enum": [None, *targets]}
+    step_properties["target"] = {"enum": [None, *targets, *approved_targets(allowed_scope)]}
     phases = step_properties["phase"]["enum"]
     if kind == "self_repair":
         phases.remove("compatibility")

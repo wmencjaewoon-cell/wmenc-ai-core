@@ -11,6 +11,7 @@ from pillow_heif import register_heif_opener
 
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
 from app.as_analysis.analysis_schema import MAX_VISUAL_INPUTS
+from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.video import MAX_IMAGE_PIXELS, extract_video_frames
 from app.errors import ApiError
 from app.search_query import normalize_query
@@ -78,6 +79,7 @@ async def analyze_media(
     pipeline: AnalysisPipeline, description: str, photos: list[bytes], videos: list[bytes], *,
     clarification_answer: dict[str, str] | None = None, queued: bool = False,
     analysis_id: UUID | None = None, manual_deadline: float | None = None,
+    trace: AnalysisTrace | None = None,
 ) -> MediaAnalysis:
     context_limit = MAX_DESCRIPTION_LENGTH + 15 * 82 + 10 * 102 + 100
     description = checked_description(description, limit=context_limit)
@@ -85,6 +87,6 @@ async def analyze_media(
     report = await pipeline.for_market(
         description, images, clarification_answer=clarification_answer,
         source_image_count=len(photos), video_frame_counts=frame_counts, queued=queued,
-        analysis_id=analysis_id, manual_deadline=manual_deadline,
+        analysis_id=analysis_id, manual_deadline=manual_deadline, trace=trace,
     )
     return MediaAnalysis(description, report, len(photos), sum(frame_counts))

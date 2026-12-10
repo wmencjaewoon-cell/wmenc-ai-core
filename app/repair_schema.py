@@ -94,16 +94,18 @@ class RepairDraft(RepairData):
     source_ids: SourceIDs = Field(default_factory=list)
 
 
-class RepairItem(RepairData):
-    name: str
+class ImageLinks(RepairData):
     image_ids: list[int] = Field(default_factory=list)
+
+
+class RepairItem(ImageLinks):
+    name: str
     id: str | None = None
     product_ids: list[int] = Field(default_factory=list)
 
 
-class RepairStep(StepDraft):
+class RepairStep(StepDraft, ImageLinks):
     step_id: str
-    image_ids: list[int] = Field(default_factory=list)
 
 
 class RepairSource(RepairData):

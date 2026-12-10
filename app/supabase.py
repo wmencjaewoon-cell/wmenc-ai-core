@@ -95,11 +95,14 @@ def _claims_for_project(token: str, issuer: str) -> tuple[UUID, int]:
 
 async def _read_json(
     http: httpx.AsyncClient, path: str, timeout: float, *, params: Mapping[str, str] | None = None,
-    authentication: bool = False, expires_at: int,
+    authentication: bool = False, expires_at: int, body: dict[str, str] | None = None,
 ) -> object:
     try:
         async with asyncio.timeout(timeout):
-            response = await http.get(path, params=params)
+            if body is None:
+                response = await http.get(path, params=params)
+            else:
+                response = await http.post(path, json=body)
     except (TimeoutError, httpx.TimeoutException):
         raise ApiError(504, "supabase_timeout", "Supabase 응답 대기 시간이 초과됐습니다.") from None
     except httpx.RequestError:
@@ -113,6 +116,9 @@ async def _read_json(
         if authentication:
             raise invalid_token()
         raise ApiError(403, "supabase_read_forbidden", "이 사용자 정보에 접근할 수 없습니다.")
+    if body is not None and response.status_code in {400, 404, 422}:
+        raise ApiError(response.status_code, "nearby_analysis_or_home_unavailable",
+                       "완료된 본인 분석과 해당 분석에 연결된 집 위치를 확인해 주세요.")
     if not response.is_success:
         raise ApiError(502, "supabase_read_failed", "Supabase 조회를 완료하지 못했습니다.")
     try:
@@ -134,6 +140,10 @@ class SupabaseSession:
 
     async def select(self, table: UserTable, params: Mapping[str, str]) -> object:
         return await _read_json(self._http, f"rest/v1/{table}", self._timeout, params=params, expires_at=self._expires_at)
+
+    async def nearby_as_places(self, analysis_id: UUID, home_id: UUID) -> object:
+        return await _read_json(self._http, "functions/v1/nearby-as-places", self._timeout, expires_at=self._expires_at,
+                                body={"analysis_id": str(analysis_id), "home_id": str(home_id)})
 
 
 class SupabaseClient:

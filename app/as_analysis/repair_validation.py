@@ -1,7 +1,6 @@
 """구조화된 출력의 작업 범위, 설명 및 검색어를 검증한다."""
 
 import re
-import unicodedata
 from collections import defaultdict
 
 from app.as_analysis.analysis_schema import (
@@ -11,6 +10,7 @@ from app.as_analysis.analysis_schema import (
     RestrictedExpertManual,
     SelfRepairManual,
 )
+from app.as_analysis.targets import Target, approved_targets, compact, mentions_target, target_identity, target_reference
 from app.repair_safety import valid_supply_sequence
 from app.work_guidance import safety_risk, unsafe_guidance
 
@@ -35,10 +35,6 @@ class RepairMethodError(ManualValidationError):
 
 BARE_HANDS = {"손", "두손", "손가락", "맨손"}
 PASSIVE_OBSERVATION_CHECK = "이미 확인한 증상의 위치와 발생 상황을 기록해 전문가에게 전달해 주세요."
-
-
-def compact(text: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
 
 
 HAZARDOUS_TARGET = re.compile(
@@ -162,12 +158,11 @@ def _used_in_steps(item: str, details: list[str]) -> bool:
     return False
 
 
-def _target_clauses(detail: str, target: str) -> list[str]:
+def _target_clauses(detail: str, target: Target) -> list[str]:
     clauses = []
-    target_key = compact(target)
     previous_names_target = False
     for clause in REPAIR_CLAUSE_BOUNDARY.split(detail):
-        names_target = target_key in compact(clause)
+        names_target = mentions_target(clause, target)
         if names_target or (previous_names_target and TARGET_REFERENCE.match(clause)):
             clauses.append(clause)
         previous_names_target = names_target
@@ -196,8 +191,9 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
         raise ManualValidationError("stop_conditions에 실제 작업을 멈춰야 하는 조건과 대응을 넣으세요.", code="procedure_stop_missing")
 
     operations = defaultdict(set)
+    targets = approved_targets(allowed_scope)
     for permission in allowed_scope:
-        operations[permission["target"]].add(permission["operation"])
+        operations[target_identity(permission["target"]).id].add(permission["operation"])
 
     repaired_targets = set()
     replaced_targets = set()
@@ -215,38 +211,38 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
                 raise ManualValidationError("준비와 시험 단계에서 부품을 교체하거나 대상 범위를 변경하지 마세요.",
                                             code="scope_prepare_or_verify", step=index)
             continue
-        if step.target not in operations:
-            raise ManualValidationError("각 작업 단계의 target에는 allowed_scope에서 고른 대상명을 그대로 쓰세요.",
+        target = target_reference(step.target, targets)
+        if target is None:
+            raise ManualValidationError("각 작업 단계의 target에는 allowed_scope에서 고른 대상 ID를 쓰세요.",
                                         code="scope_unapproved_target", step=index)
-        if compact(step.target) not in compact(step.detail):
+        if not mentions_target(step.detail, target):
             raise ManualValidationError(
-                f"{index}번째 단계의 detail에 그 단계 target의 전체 이름을 글자 그대로 쓰세요. "
-                "별칭이나 줄임말 대신 전체 이름을 사용하고 같은 문장에 실제 조치를 적으세요.",
+                f"{index}번째 단계의 detail에 대상의 전체 이름 또는 허용 동의어와 실제 조치를 함께 쓰세요.",
                 code="scope_target_detail_mismatch", step=index,
             )
 
-        permitted = operations[step.target]
+        permitted = operations[target.id]
         if step.phase == "compatibility":
             if (
-                "replace" not in permitted or step.target in repaired_targets or REPLACE_ACTION.search(step.detail)
+                "replace" not in permitted or target.id in repaired_targets or REPLACE_ACTION.search(step.detail)
                 or not re.search(r"호환|규격|표기|모델|같은|크기|치수|맞는", step.detail)
             ):
                 raise ManualValidationError("호환 확인은 교체 승인 대상에 대해 실제 장착 전에 설명하세요.",
                                             code="procedure_compatibility", step=index)
-            compatibility_targets.add(step.target)
+            compatibility_targets.add(target.id)
         elif step.phase == "remove":
             if (
-                step.target in repaired_targets or not permitted.intersection(DETACHMENT_OPERATIONS)
+                target.id in repaired_targets or not permitted.intersection(DETACHMENT_OPERATIONS)
                 or not MANIPULATION.search(step.detail) or REPLACE_ACTION.search(step.detail)
             ):
                 raise ManualValidationError("1차에서 허용된 사용자 탈착 범위와 분리 순서만 사용하세요.",
                                             code="scope_disassembly", step=index)
-            removed_targets.add(step.target)
+            removed_targets.add(target.id)
         else:
             allowed_operations = permitted
-            if "replace" in permitted and step.target in compatibility_targets:
+            if "replace" in permitted and target.id in compatibility_targets:
                 allowed_operations = permitted | {"adjust", "restore"}
-            target_sentences = _target_clauses(step.detail, step.target)
+            target_sentences = _target_clauses(step.detail, target)
             replace_sentences = [
                 text for text in re.split(r"[.!?。\n]", step.detail) if _performs_action(REPLACE_ACTION, text)
             ]
@@ -256,10 +252,10 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
                         f"{index}번째 작업 단계에서 교체 권한이 없는 대상을 교체했습니다. 허용된 작업만 설명하세요.",
                         manual.service_search, code="scope_unapproved_replacement", step=index,
                     )
-                if any(compact(step.target) not in compact(text) for text in replace_sentences):
+                if any(not mentions_target(text, target) for text in replace_sentences):
                     raise ManualValidationError("실제 교체하는 문장 안에 그 단계의 target 전체 이름을 그대로 쓰세요.",
                                                 code="scope_replacement_target_missing", step=index)
-                replaced_targets.add(step.target)
+                replaced_targets.add(target.id)
             elif not any(
                 _performs_action(REPAIR_ACTIONS[operation], text)
                 for text in target_sentences
@@ -275,7 +271,7 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
             if VAGUE_METHOD.search(step.detail) and not SPECIFIC_METHOD.search(step.detail):
                 raise ManualValidationError("설명서나 공구 언급에 그치지 말고 어디를 어떻게 조작하는지 설명하세요.",
                                             code="procedure_unspecific", step=index)
-            repaired_targets.add(step.target)
+            repaired_targets.add(target.id)
             repair_details.append(step.detail)
 
     if not repaired_targets or (replacement and not replaced_targets):
@@ -291,7 +287,7 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
                                     code="procedure_compatibility_missing")
 
     details = [step.detail for step in steps]
-    if any(PRESSURIZED_PART.search(target) for target in repaired_targets) and not valid_supply_sequence(
+    if any(PRESSURIZED_PART.search(targets[target_id].name) for target_id in repaired_targets) and not valid_supply_sequence(
         details[0], details[:-1], details[-1],
     ):
         raise ManualValidationError("급수 부품 작업 전 물을 잠가 멎는지 확인하고, 작업 후에만 재급수와 누수를 확인하세요.",
@@ -308,8 +304,8 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
     if any(HAZARDOUS_TARGET.search(item) for item in [*manual.tools, *manual.parts]):
         raise ManualValidationError("위험 작업 전용 공구·부품은 셀프수리에 포함하지 마세요.", code="unsafe_tools_or_parts")
 
-    for target in replaced_targets:
-        if not any(compact(target) in compact(part) for part in manual.parts):
+    for target_id in replaced_targets:
+        if not any(mentions_target(part, targets[target_id]) for part in manual.parts):
             raise ManualValidationError("교체 대상의 명칭을 포함한 실제 교체품을 parts에 넣으세요.",
                                         code="parts_replacement_missing")
 

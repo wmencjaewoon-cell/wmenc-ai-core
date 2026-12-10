@@ -300,7 +300,7 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(diy_schema["required"])
         self.assertFalse(diy_schema["additionalProperties"])
         step_schema = second["format"]["$defs"]["RepairStep"]["properties"]
-        self.assertEqual(step_schema["target"]["enum"], [None, "서랍 손잡이"])
+        self.assertEqual(step_schema["target"]["enum"], [None, "서랍 손잡이", "cabinet_handle"])
         self.assertEqual(step_schema["phase"]["enum"], ["prepare", "repair", "verify"])
         self.assertLess(diy_schema["required"].index("repair_steps"), diy_schema["required"].index("tools"))
         self.assertEqual(report["recommended_action"], "self_repair")
@@ -486,7 +486,6 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
             stop_conditions=["수전 몸체가 같이 움직이거나 너트가 손으로 풀리지 않으면 작업을 중단하세요."],
             purchase_search=[
                 {"item": "샤워 호스", "store_types": ["욕실용품점", "철물점"]},
-                {"item": "고무 패킹", "store_types": ["수도 자재점"]},
             ],
         )
         outputs = [ollama_response(diagnosed), ollama_response(manual)]
@@ -495,6 +494,7 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(report["repair_steps"]), 8)
         self.assertEqual(report["parts"], ["샤워 호스", "고무 패킹"])
         self.assertEqual(len(report["purchase_search"]), 2)
+        self.assertEqual(report["purchase_search"][1]["item"], "고무 패킹")
 
     async def test_empty_ok_and_refusal_retry_once_then_succeed(self):
         for first_manual in (
