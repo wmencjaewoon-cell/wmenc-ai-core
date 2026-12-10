@@ -12,19 +12,39 @@
 
 ## 활성화와 인증
 
-Windows의 Core `.env`에서 다음 값을 설정한 뒤 Core를 재시작합니다. 허용 목록에는 운영자가 승인한 기존 계정의 Supabase 사용자 UUID를 넣습니다. 빈 목록이면 모든 계정의 접근이 거부됩니다.
+Windows의 Core `.env`에서 접근 모드와 사용량을 설정한 뒤 Core를 재시작합니다. `WM_AI_WEB_TEST_ENABLED`는 웹 API 전체의 활성화 설정이며 기본값은 `false`입니다.
 
 ```dotenv
 SUPABASE_ENABLED=true
 SUPABASE_URL=https://<프로젝트>.supabase.co
 SUPABASE_PUBLISHABLE_KEY=<프로젝트 공개 키>
 WM_AI_WEB_TEST_ENABLED=true
+WM_AI_WEB_ALLOW_ALL_USERS=false
 WM_AI_WEB_TEST_USER_IDS=<승인된 UUID>,<승인된 UUID>
 ```
 
-브라우저는 기존 Supabase 로그인에서 받은 **access token**을 `Authorization: Bearer <access_token>`으로 보냅니다. Core는 프로젝트·토큰 형식과 만료를 확인하고, 설정한 Supabase Auth의 `/auth/v1/user`로 인증한 뒤 사용자의 UUID를 허용 목록과 대조합니다. 관리자 역할 표시나 본문으로 보낸 역할을 접근 권한으로 쓰지 않습니다. 브라우저에는 프로젝트 공개 키만 설정합니다. [Supabase 사용자 확인](https://supabase.com/docs/reference/javascript/auth-getuser), [Supabase JWT](https://supabase.com/docs/guides/auth/jwts)
+- `WM_AI_WEB_ALLOW_ALL_USERS=false`는 기존 UUID 허용 목록을 적용합니다. 이 모드에서 목록이 비어 있으면 모든 계정의 접근을 거부합니다.
+- `WM_AI_WEB_ALLOW_ALL_USERS=true`는 같은 Supabase 프로젝트에서 인증을 완료한 모든 로그인 계정에 웹 API를 허용합니다. 이 모드에서 UUID 허용 목록은 비워도 됩니다.
+
+브라우저는 기존 Supabase 로그인에서 받은 **access token**을 `Authorization: Bearer <access_token>`으로 보냅니다. 두 모드 모두 Core가 토큰의 프로젝트·형식·만료를 확인하고, 설정한 Supabase Auth의 `/auth/v1/user`에서 인증을 확인합니다. 본인 데이터와 주변 검색에는 같은 사용자 토큰을 사용하며 기존 소유권 확인과 RLS가 적용됩니다. 브라우저의 Supabase 클라이언트에는 프로젝트 공개 키를 사용합니다. [Supabase 사용자 확인](https://supabase.com/docs/reference/javascript/auth-getuser), [Supabase JWT](https://supabase.com/docs/guides/auth/jwts)
 
 Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버의 동일 출처 프록시는 승인받은 배포에서 `/api/v1/web/*`만 `http://127.0.0.1:8100`으로 전달하고 원본 `Host`를 `127.0.0.1`로 설정합니다. React 개발 서버도 같은 경로를 로컬 Core로 프록시할 수 있습니다. 기존 Market HTTPS 경로에는 기존 서버 간 헤더를 사용합니다. Mac에서 React를 개발할 때는 Mac에서 실행한 Core를 프록시 대상으로 사용할 수 있습니다.
+
+## 계정별 요청 제한
+
+| 환경변수 | 기본값 | 적용 방식 |
+| --- | --- | --- |
+| `WM_AI_WEB_MAX_CONCURRENT_REQUESTS_PER_USER` | `2` | 한 계정에서 동시에 처리할 웹 요청 수 |
+| `WM_AI_WEB_RATE_LIMIT_REQUESTS` | `30` | 한 계정이 최근 제한 시간 동안 처리 허가를 받을 수 있는 웹 요청 수 |
+| `WM_AI_WEB_RATE_LIMIT_WINDOW_SECONDS` | `60` | 요청 횟수를 계산하는 이동 구간의 길이(초) |
+
+웹 경로 전체에서 인증된 사용자 UUID별로 한도를 적용합니다. NDJSON 스트리밍은 응답이 종료되거나 연결이 끊길 때까지 동시 요청 한 자리를 사용합니다. 사용량은 처리 허가를 받을 때 요청당 한 번 기록합니다. 전문 A/S에서 여러 번 모델을 호출해도 한 웹 요청으로 집계됩니다. 계정별 제한 단계에서 거절된 요청은 횟수에 추가되지 않습니다.
+
+- 동시 요청 한도에 도달하면 HTTP 429와 `error.code=web_user_busy`를 반환합니다. 진행 중인 요청이 끝난 뒤 다시 호출할 수 있습니다.
+- 요청 횟수 한도에 도달하면 HTTP 429와 `error.code=web_rate_limited`, 재시도까지 남은 초를 담은 `Retry-After` 헤더를 반환합니다.
+- 전체 모델 실행 한도는 기존 `WM_AI_MAX_CONCURRENT_CHATS`가 적용되며 기본값은 `1`입니다. 이 한도에 도달한 모델 요청은 기존 `chat_busy` 오류를 받습니다.
+
+계정별 한도는 Core 프로세스의 메모리에 저장되며 재시작할 때 초기화됩니다. 기본 실행 명령은 단일 워커를 사용합니다. 여러 프로세스로 확장할 때 전체 서버에 동일한 계정별 한도를 적용하려면 공용 사용량 저장소가 필요합니다.
 
 ## 엔드포인트
 
@@ -69,7 +89,7 @@ Market `1b7ddbd`의 `nearby-as-places`는 현재 사용자의 완료 분석, 그
 
 ## React에서 호출하는 예
 
-아래 코드는 승인된 사용자 세션이 있는 `supabase` 클라이언트를 사용합니다. 웹 프록시를 적용하면 동일한 상대 경로를 개발과 운영에 사용할 수 있습니다.
+아래 코드는 웹 접근 권한이 있는 사용자의 `supabase` 세션을 사용합니다. 웹 프록시를 적용하면 동일한 상대 경로를 개발과 운영에 사용할 수 있습니다.
 
 ```ts
 async function core(path: string, init: RequestInit = {}) {

@@ -75,6 +75,12 @@ class Settings(BaseModel):
     as_image_trusted_domains: frozenset[str] = Field(default_factory=frozenset, validation_alias="AS_IMAGE_TRUSTED_DOMAINS")
     web_test_enabled: bool = Field(default=False, validation_alias="WM_AI_WEB_TEST_ENABLED")
     web_test_user_ids: frozenset[UUID] = Field(default_factory=frozenset, validation_alias="WM_AI_WEB_TEST_USER_IDS")
+    web_allow_all_users: bool = Field(default=False, validation_alias="WM_AI_WEB_ALLOW_ALL_USERS")
+    web_max_concurrent_requests_per_user: int = Field(
+        default=2, ge=1, validation_alias="WM_AI_WEB_MAX_CONCURRENT_REQUESTS_PER_USER",
+    )
+    web_rate_limit_requests: int = Field(default=30, ge=1, validation_alias="WM_AI_WEB_RATE_LIMIT_REQUESTS")
+    web_rate_limit_window_seconds: int = Field(default=60, ge=1, validation_alias="WM_AI_WEB_RATE_LIMIT_WINDOW_SECONDS")
 
     @field_validator(
         "supabase_url", "supabase_publishable_key", "supabase_anon_key", "as_backend_secret",

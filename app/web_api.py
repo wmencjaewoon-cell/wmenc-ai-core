@@ -1,6 +1,6 @@
 """JWT-gated web testing routes. Specialist analyses do not create Market jobs."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from hashlib import sha256
 from time import monotonic
 from typing import Annotated, Literal
@@ -38,18 +38,23 @@ def _enabled(request: Request) -> Settings:
     return settings
 
 
-def _tester(
-    response: Response, settings: Annotated[Settings, Depends(_enabled)],
+async def _web_user(
+    request: Request, response: Response, settings: Annotated[Settings, Depends(_enabled)],
     session: Annotated[SupabaseSession, Depends(require_session)],
-) -> SupabaseSession:
-    if session.user_id not in settings.web_test_user_ids:
+) -> AsyncIterator[SupabaseSession]:
+    if not settings.web_allow_all_users and session.user_id not in settings.web_test_user_ids:
         raise ApiError(403, "web_test_forbidden", "승인된 테스트 계정으로 로그인해 주세요.")
-    response.headers.update(_CACHE_HEADERS)
-    return session
+    with request.app.state.web_limits.reserve(session.user_id):
+        response.headers.update(_CACHE_HEADERS)
+        yield session
 
 
-WebTester = Annotated[SupabaseSession, Depends(_tester)]
-router = APIRouter(prefix="/api/v1/web", tags=["웹 테스트"], dependencies=[Depends(_tester)], responses=AUTH_RESPONSES)
+_web_access = Depends(_web_user, scope="request")
+WebUser = Annotated[SupabaseSession, _web_access]
+router = APIRouter(
+    prefix="/api/v1/web", tags=["웹 테스트"], dependencies=[_web_access],
+    responses={**AUTH_RESPONSES, 429: {"model": ErrorResponse, "description": "계정별 웹 요청 한도 또는 모델 실행 한도 초과"}},
+)
 router.add_api_route("/chat", api.chat, methods=["POST"], response_model=ChatResponse, summary="웹 테스트 채팅 및 NDJSON",
                      responses={200: {"content": {api.NDJSON: {"schema": {"type": "string"}}}},
                                 **api.OLLAMA_ERROR_RESPONSES})
@@ -116,7 +121,7 @@ class WebAnalysisResult(RepairVisuals):
 _ANALYSIS_RESPONSES = {
     status: {"model": WebAnalysisResult | ErrorResponse, "description": description}
     for status, description in (
-        (400, "첨부 또는 분석 입력 오류"), (429, "모델 실행 중"), (502, "진단 결과 또는 연결 오류"),
+        (400, "첨부 또는 분석 입력 오류"), (429, "계정별 웹 요청 한도 또는 모델 실행 한도 초과"), (502, "진단 결과 또는 연결 오류"),
         (503, "인증 서버 또는 모델 사용 불가"), (504, "응답 제한 시간 초과"),
     )
 }
@@ -167,7 +172,7 @@ async def _analyze(
 @router.post("/as/analyze", summary="텍스트 전문 A/S 테스트", response_model=WebAnalysisResult,
              responses=_ANALYSIS_RESPONSES)
 async def analyze_text(
-    payload: WebAnalysisRequest, response: Response, analysis: api.SpecializedAnalysis, search: api.Search, session: WebTester,
+    payload: WebAnalysisRequest, response: Response, analysis: api.SpecializedAnalysis, search: api.Search, session: WebUser,
 ) -> WebAnalysisResult:
     return await _analyze(payload, [], [], response, analysis, search, session)
 
@@ -225,7 +230,7 @@ async def _read_media(request: Request) -> tuple[WebAnalysisRequest, list[bytes]
     }}}}}, responses={**_ANALYSIS_RESPONSES, 413: {"model": ErrorResponse}, 415: {"model": ErrorResponse}},
 )
 async def analyze_media_files(
-    request: Request, response: Response, analysis: api.SpecializedAnalysis, search: api.Search, session: WebTester,
+    request: Request, response: Response, analysis: api.SpecializedAnalysis, search: api.Search, session: WebUser,
 ) -> WebAnalysisResult:
     payload, photos, videos = await _read_media(request)
     return await _analyze(payload, photos, videos, response, analysis, search, session)
@@ -264,7 +269,7 @@ class NearbyPlaces(BaseModel):
 
 
 @router.post("/as/nearby", summary="완료된 본인 Market 분석의 주변 업체 조회")
-async def nearby(payload: NearbyRequest, session: WebTester) -> NearbyPlaces:
+async def nearby(payload: NearbyRequest, session: WebUser) -> NearbyPlaces:
     result = await session.nearby_as_places(payload.analysis_id, payload.home_id)
     try:
         return NearbyPlaces.model_validate(result)

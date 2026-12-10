@@ -1,5 +1,7 @@
+import asyncio
 import json
 import unittest
+from time import time
 from unittest.mock import patch
 from uuid import UUID
 
@@ -8,6 +10,7 @@ import httpx
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.config import Settings
 from app.main import app
+from app.web_limits import WebRequestLimiter
 from test_image_search import image
 from test_market_analysis_api import picture
 from test_market_analysis_pipeline import DESCRIPTION, QUESTION, diagnosis, ollama_response, self_manual
@@ -15,6 +18,24 @@ from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, beare
 
 BASE = "/api/v1/web"
 ANALYZE = BASE + "/as/analyze"
+IMAGES = BASE + "/search/images"
+CHAT = BASE + "/chat"
+CHAT_BODY = {
+    "messages": [{"role": "user", "content": "안녕하세요."}], "stream": True,
+    "web_search": "off", "image_search": "off", "product_search": "off",
+}
+
+
+class PausedChat(httpx.AsyncByteStream):
+    def __init__(self):
+        self.streaming = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    async def __aiter__(self):
+        yield b'{"model":"fixture","done":false,"message":{"role":"assistant","content":"Hello."}}\n'
+        self.streaming.set()
+        await self.finish.wait()
+        yield b'{"model":"fixture","done":true,"done_reason":"stop","message":{"role":"assistant","content":""}}\n'
 
 
 class WebAPITests(unittest.IsolatedAsyncioTestCase):
@@ -24,6 +45,10 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
                           WM_AI_WEB_TEST_ENABLED=True, WM_AI_WEB_TEST_USER_IDS=_USER_A,
                           AS_IMAGE_TRUSTED_DOMAINS="maker.example.com")
         self.allowed, self.other = bearer(token_for(_USER_A)), bearer(token_for(_USER_B))
+        self.auth_subjects = {self.allowed["Authorization"]: _USER_A, self.other["Authorization"]: _USER_B}
+        self.anonymous_users = set()
+        self.foreign_profile = False
+        self.profile_filters = []
         self.auth_requests, self.model_requests, self.search_queries, self.nearby_requests = [], [], [], []
         self.responses = []
         http_class = httpx.AsyncClient
@@ -43,13 +68,24 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
     async def supabase(self, request):
         self.assertEqual(request.headers["apikey"], _PUBLISHABLE)
         self.assertNotIn("x-wmenc-ai-secret", request.headers)
-        user = {_USER_A: self.allowed, _USER_B: self.other}
-        subject = next((uid for uid, headers in user.items() if headers["Authorization"] == request.headers["Authorization"]), None)
+        subject = self.auth_subjects.get(request.headers["Authorization"])
         if request.url.path == "/auth/v1/user":
             self.auth_requests.append(subject)
             if subject is None:
                 return httpx.Response(401, json={"internal": "sensitive-auth-reply"})
-            return httpx.Response(200, json={"id": subject, "app_metadata": {"role": "admin"}})
+            return httpx.Response(200, json={"id": subject, "app_metadata": {"role": "admin"},
+                                             "is_anonymous": subject in self.anonymous_users})
+        if request.url.path == "/rest/v1/profiles":
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.params["id"], f"eq.{subject}")
+            self.profile_filters.append(request.url.params["id"])
+            return httpx.Response(200, json=[{"id": _USER_A if self.foreign_profile else subject, "status": "active",
+                                              "display_name": None, "role": "user", "user_type": "personal",
+                                              "business_verified": False, "store_verification_status": "none"}])
+        if request.url.path in {"/rest/v1/user_region_settings", "/rest/v1/user_regions"}:
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.params["user_id"], f"eq.{subject}")
+            return httpx.Response(200, json=[])
         self.assertEqual((request.method, request.url.path, subject), ("POST", "/functions/v1/nearby-as-places", _USER_A))
         self.nearby_requests.append(json.loads(request.content))
         return httpx.Response(200, json={"internal": [], "external": [], "warning": "시험 응답"})
@@ -87,6 +123,115 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
             disabled = await self.post_analysis()
         self.assertEqual(disabled.status_code, 404)
         self.assertFalse(self.model_requests)
+
+    async def test_allow_all_admits_project_accounts_and_keeps_auth_checks(self):
+        with (patch.object(app.state.settings, "web_allow_all_users", True),
+              patch.object(app.state.settings, "web_test_user_ids", frozenset())):
+            permitted = ((self.allowed, "십자 드라이버 모양"), (self.other, "십자 드라이버 형태"))
+            for headers, query in permitted:
+                response = await self.http.get(IMAGES, headers=headers, params={"query": query})
+                self.assertEqual(response.status_code, 200)
+            before = len(self.auth_requests)
+            for headers, code in (
+                ({}, "auth_required"),
+                (bearer(token_for(_USER_A, exp=int(time()) - 10)), "expired_access_token"),
+                (bearer(token_for(_USER_A, iss="https://other-project.test/auth/v1")), "token_project_mismatch"),
+            ):
+                response = await self.http.get(IMAGES, headers=headers, params={"query": "십자 드라이버"})
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.json()["error"]["code"], code)
+            self.assertEqual(len(self.auth_requests), before)
+            bad_signature = bearer(token_for(_USER_A, key=b"invalid"))
+            response = await self.http.get(IMAGES, headers=bad_signature, params={"query": "십자 드라이버"})
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.json()["error"]["code"], "invalid_access_token")
+            self.anonymous_users.add(_USER_B)
+            response = await self.http.get(IMAGES, headers=self.other, params={"query": "십자 드라이버"})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json()["error"]["code"], "auth_user_not_allowed")
+            with patch.object(app.state.settings, "web_test_enabled", False):
+                response = await self.http.get(IMAGES, headers=self.allowed, params={"query": "십자 드라이버"})
+            self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.search_queries, ["십자 드라이버 모양", "십자 드라이버 형태"])
+
+    async def test_allow_all_keeps_private_data_scoped_to_the_verified_user(self):
+        endpoint = BASE + "/user/context"
+        with patch.object(app.state.settings, "web_allow_all_users", True):
+            for uid, headers in ((_USER_A, self.allowed), (_USER_B, self.other)):
+                response = (await self.http.get(endpoint, headers=headers)).raise_for_status()
+                self.assertEqual(response.json()["user_id"], uid)
+            response = await self.http.get(endpoint, headers=self.other, params={"user_id": _USER_A})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.profile_filters, [f"eq.{_USER_A}", f"eq.{_USER_B}"])
+            self.foreign_profile = True
+            response = await self.http.get(endpoint, headers=self.other)
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json()["error"]["code"], "user_scope_violation")
+
+    async def test_request_rate_uses_a_rolling_window_and_verified_user_id(self):
+        limiter = WebRequestLimiter(max_concurrent=2, max_requests=2, window_seconds=60)
+        rotated = bearer(token_for(_USER_A, jti="rotated-token"))
+        self.auth_subjects[rotated["Authorization"]] = _USER_A
+        query = {"query": "십자 드라이버"}
+        rejected_query = {"query": "십자 드라이버 손잡이"}
+        with (patch.object(app.state, "web_limits", limiter), patch.object(app.state.settings, "web_allow_all_users", True),
+              patch("app.web_limits.monotonic", return_value=100.0) as clock):
+            self.assertEqual((await self.http.get(IMAGES, headers=self.allowed, params=query)).status_code, 200)
+            clock.return_value = 114.0
+            # This handler uses the authorization dependency as an argument as well as at router level.
+            self.assertEqual((await self.post_analysis(description="가스 냄새가 강하게 납니다.")).status_code, 200)
+            rejected = await self.http.get(IMAGES, headers=rotated, params=rejected_query)
+            self.assertEqual(rejected.status_code, 429)
+            self.assertEqual(rejected.json()["error"]["code"], "web_rate_limited")
+            self.assertEqual(rejected.headers["retry-after"], "46")
+            self.assertEqual(rejected.headers["cache-control"], "no-store")
+            self.assertEqual((await self.http.get(IMAGES, headers=self.other,
+                                                  params={"query": "십자 드라이버 종류"})).status_code, 200)
+            clock.return_value = 160.0
+            self.assertEqual((await self.http.get(IMAGES, headers=self.allowed, params=query)).status_code, 200)
+            rejected = await self.http.get(IMAGES, headers=self.allowed, params=rejected_query)
+            self.assertEqual(rejected.status_code, 429)
+            self.assertEqual(rejected.headers["retry-after"], "14")
+        self.assertEqual(self.search_queries, ["십자 드라이버", "십자 드라이버 종류"])
+
+    async def test_stream_holds_one_user_slot_and_shares_the_existing_model_limit(self):
+        limiter = WebRequestLimiter(max_concurrent=1, max_requests=2, window_seconds=60)
+        paused = PausedChat()
+        self.responses = [httpx.Response(200, stream=paused)]
+        query = {"query": "십자 드라이버"}
+        with patch.object(app.state, "web_limits", limiter), patch.object(app.state.settings, "web_allow_all_users", True):
+            running = asyncio.create_task(self.http.post(CHAT, headers=self.allowed, json=CHAT_BODY))
+            try:
+                await asyncio.wait_for(paused.streaming.wait(), timeout=2)
+                rejected = await self.http.get(IMAGES, headers=self.allowed, params=query)
+                self.assertEqual(rejected.status_code, 429)
+                self.assertEqual(rejected.json()["error"]["code"], "web_user_busy")
+                self.assertEqual((await self.http.get(IMAGES, headers=self.other, params=query)).status_code, 200)
+                model_busy = await self.http.post(CHAT, headers=self.other, json=CHAT_BODY)
+                self.assertEqual(model_busy.status_code, 429)
+                self.assertEqual(model_busy.json()["error"]["code"], "chat_busy")
+                self.assertEqual(len(self.model_requests), 1)
+            finally:
+                paused.finish.set()
+                completed = await asyncio.wait_for(running, timeout=2)
+            self.assertEqual(json.loads(completed.text.splitlines()[-1])["type"], "done")
+            self.assertEqual((await self.http.get(IMAGES, headers=self.allowed, params=query)).status_code, 200)
+
+    async def test_cancelled_stream_releases_user_and_model_slots(self):
+        limiter = WebRequestLimiter(max_concurrent=1, max_requests=2, window_seconds=60)
+        paused = PausedChat()
+        self.responses = [httpx.Response(200, stream=paused), ollama_response("안녕하세요.")]
+        with patch.object(app.state, "web_limits", limiter):
+            running = asyncio.create_task(self.http.post(CHAT, headers=self.allowed, json=CHAT_BODY))
+            try:
+                await asyncio.wait_for(paused.streaming.wait(), timeout=2)
+            finally:
+                running.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(running, timeout=2)
+            retried = await self.http.post(CHAT, headers=self.allowed, json={**CHAT_BODY, "stream": False})
+            self.assertEqual(retried.status_code, 200)
+            self.assertEqual(len(self.model_requests), 2)
 
     async def test_web_chat_keeps_ndjson_and_validates_token_once(self):
         chunks = [{"model": "fixture", "done": False, "message": {"role": "assistant", "content": "안녕하세요."}},

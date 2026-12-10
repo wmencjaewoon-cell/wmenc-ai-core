@@ -24,6 +24,7 @@ from app.searxng import SearXNGClient
 from app.supabase import SupabaseClient
 from app.user_api import router as user_router
 from app.web_api import router as web_router
+from app.web_limits import WebRequestLimiter
 
 
 def _without_signed_media(record: logging.LogRecord) -> bool:
@@ -59,6 +60,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )))
         app.state.ollama = ollama
         app.state.settings = settings
+        app.state.web_limits = WebRequestLimiter(
+            max_concurrent=settings.web_max_concurrent_requests_per_user,
+            max_requests=settings.web_rate_limit_requests,
+            window_seconds=settings.web_rate_limit_window_seconds,
+        )
         app.state.searxng = searxng
         app.state.products = products
         app.state.supabase = SupabaseClient(settings)
@@ -77,7 +83,9 @@ app.include_router(web_router)
 
 @app.exception_handler(ApiError)
 async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
-    headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else {}
+    headers = dict(exc.headers)
+    if exc.status_code == 401:
+        headers["WWW-Authenticate"] = "Bearer"
     if exc.status_code in {401, 403} or "authorization" in request.headers or request.url.path == "/api/v1/user/context":
         headers.update({"Cache-Control": "no-store", "Vary": "Authorization"})
     return JSONResponse(
