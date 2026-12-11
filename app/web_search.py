@@ -6,11 +6,13 @@ from app.chat_intent import Question
 from app.citations import CitationFilter
 from app.errors import ApiError
 from app.fresh_search import FreshSearch
+from app.news import search_news
 from app.ollama import OllamaClient
-from app.schemas import ChatRequest, SearchMetadata, SearchStatus
+from app.schemas import ChatRequest, SearchMetadata, SearchSource, SearchStatus
 from app.search_query import build_search_query, check_search_privacy, local_only
 from app.searxng import SearXNGClient
 from app.system_context import SystemContext
+from app.tool_schema import NewsResult
 
 _SEARCH_ERROR_STATUS: dict[str, SearchStatus] = {
     "web_search_disabled": "disabled",
@@ -28,18 +30,22 @@ _INSTRUCTIONS_IN_SNIPPET = re.compile(
 )
 
 
+def _safe_source(source: SearchSource) -> bool:
+    return not (_INSTRUCTIONS_IN_SNIPPET.search(source.title) or _INSTRUCTIONS_IN_SNIPPET.search(source.content))
+
+
 async def prepare_web_search(
     body: ChatRequest, question: Question, search: SearXNGClient, ollama: OllamaClient,
     *, system_context: SystemContext, freshness: FreshSearch | None = None,
-) -> SearchMetadata:
+) -> tuple[SearchMetadata, NewsResult | None]:
     if body.web_search == "off" or (freshness is not None and local_only(question.text)):
-        return SearchMetadata()
+        return SearchMetadata(), None
 
     decision = True if body.web_search == "on" else question.web
     if decision is False:
-        return SearchMetadata()
+        return SearchMetadata(), None
     if not search.enabled:
-        return SearchMetadata(search_status="disabled")
+        return SearchMetadata(search_status="disabled"), None
 
     try:
         check_search_privacy(question.text)
@@ -51,7 +57,7 @@ async def prepare_web_search(
         if freshness is not None:
             query = freshness.dated_query(query)
     except ApiError as exc:
-        return SearchMetadata(search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error"))
+        return SearchMetadata(search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error")), None
 
     if decision is None:
         try:
@@ -59,24 +65,26 @@ async def prepare_web_search(
         except ApiError as exc:
             if exc.detail.code == "chat_busy":
                 raise
-            return SearchMetadata(search_status="error")
+            return SearchMetadata(search_status="error"), None
         if not decision:
-            return SearchMetadata()
+            return SearchMetadata(), None
+
+    if freshness and freshness.topic == "news":
+        return await search_news(query, question.text, freshness, search, _safe_source)
 
     try:
         result = await search.search(
             query, time_range=freshness.time_range if freshness else None,
-            category="news" if freshness and freshness.topic == "news" else "general",
             accept_source=freshness.accepts if freshness else None,
         )
     except ApiError as exc:
         return SearchMetadata(
             search_status=_SEARCH_ERROR_STATUS.get(exc.detail.code, "error"),
             search_query=query,
-        )
+        ), None
     sources = []
     for source in result.results:
-        if _INSTRUCTIONS_IN_SNIPPET.search(source.title) or _INSTRUCTIONS_IN_SNIPPET.search(source.content):
+        if not _safe_source(source):
             continue
         sources.append(source.model_copy(update={"id": len(sources) + 1}))
     return SearchMetadata(
@@ -84,7 +92,7 @@ async def prepare_web_search(
         search_status=result.status if sources else "no_results",
         search_query=result.query,
         sources=sources,
-    )
+    ), None
 
 
 def search_evidence(metadata: SearchMetadata, context_length: int) -> tuple[str, dict[int, str]]:

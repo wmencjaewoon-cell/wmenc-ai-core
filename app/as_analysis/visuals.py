@@ -113,6 +113,7 @@ def _matches(plan: ImagePlan, image: ImageResult, trusted_domains: frozenset[str
 
 async def build_visuals(
     test_id: UUID, report: dict, trace: AnalysisTrace, guides: ReviewedGuides, searxng: SearXNGClient, *, include_images: bool,
+    allow_search: bool = True,
 ) -> RepairVisuals:
     visuals = RepairVisuals(
         steps=[SpecialistStep(**step.model_dump(), step_id=f"{test_id.hex}-{index}")
@@ -126,7 +127,7 @@ async def build_visuals(
     used = set()
 
     def attach(kind, image_url, source_url, description, step_ids, status, item=None):
-        key = (kind, url_key(image_url), url_key(source_url))
+        key = url_key(image_url)
         if not step_ids or key in used or len(visuals.images) >= searxng.settings.image_search_max_total:
             return False
         used.add(key)
@@ -150,7 +151,7 @@ async def build_visuals(
             item = next((candidate for candidate in items if candidate.name == asset.item), None)
             if len(steps) == 1 and (asset.kind not in {"tool", "part"} or item is not None):
                 attach(asset.kind, asset.image_url, asset.source_url, asset.description, steps, "reviewed", item)
-    if not searxng.image_enabled:
+    if not allow_search or not searxng.image_enabled:
         return visuals
 
     plans = [plan for plan in _plans(visuals, trace) if not any(

@@ -18,7 +18,7 @@ from app.errors import ApiError
 
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 _PUBLISHABLE = re.compile(r"sb_publishable_[A-Za-z0-9_-]+")
-UserTable = Literal["profiles", "user_regions", "user_region_settings"]
+UserTable = Literal["profiles", "user_regions", "user_region_settings", "user_homes"]
 
 
 def _jwt_claims(token: str) -> dict:

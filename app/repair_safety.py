@@ -161,21 +161,21 @@ def valid_supply_sequence(preparation: str, pre_verify: list[str], verification:
                 and _FLOW_ON.search(verification) and _LEAK_TEST.search(verification))
 
 
-def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -> bool:
+def guide_validation_error(guide: GuideDraft, report: str, stop_conditions: list[str]) -> str | None:
     target = guide.target
     if not eligible_scope(guide, report):
-        return False
+        return "scope_unapproved_target"
     if not stop_conditions or not any(_STOP.search(item) for item in stop_conditions):
-        return False
+        return "procedure_stop_missing"
 
     steps = guide.steps
     phases = [step.phase for step in steps]
     if not 3 <= len(steps) <= 6 or phases[0] != "prepare" or phases[-1] != "verify" or phases.count("verify") != 1:
-        return False
+        return "procedure_phase_order"
     if "repair" not in phases or phases != sorted(phases, key=_ORDER.__getitem__):
-        return False
+        return "procedure_phase_order"
     if "remove" in phases and guide.operation == "adjust":
-        return False
+        return "scope_disassembly"
 
     texts = [target, *guide.tools, *guide.parts]
     descriptions = [step.description for step in steps]
@@ -183,16 +183,16 @@ def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -
         texts.extend([step.title, step.description, step.precautions, step.completion_check])
         if len(step.description) < 20 or len({compact(step.description), compact(step.precautions),
                                              compact(step.completion_check)}) != 3:
-            return False
+            return "procedure_step_quality"
     if not all(public_text(text, latest=report) for text in texts):
-        return False
+        return "procedure_unverified_detail"
     if len({compact(item) for item in descriptions}) != len(descriptions):
-        return False
+        return "procedure_repeated_step"
     if any(_HIGH_RISK_WORK.search(item) or _UNSAFE_TOOLS.search(item) for item in [target, *guide.tools, *guide.parts]):
-        return False
+        return "unsafe_tools_or_parts"
     if any(_instruction(text, _UNSAFE_TOOLS) for step in steps
            for text in (step.title, step.description, step.precautions, step.completion_check)):
-        return False
+        return "unsafe_tool_instruction"
 
     repair_text = " ".join(step.description for step in steps if step.phase == "repair")
     before_work = " ".join(
@@ -200,24 +200,28 @@ def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -
     )
     final_check = f"{steps[-1].description} {steps[-1].completion_check}"
     if not (_related_target(repair_text, target) or any(part in target and part in repair_text for part in _TARGET_PARTS)):
-        return False
+        return "scope_target_detail_mismatch"
     if not _ACTION.search(repair_text) or not _CHECK.search(final_check):
-        return False
+        return "procedure_action_or_check_missing"
     if _LOOSE_TIGHTEN.search(repair_text):
-        return False
+        return "procedure_incorrect_adjustment"
     if guide.operation == "replace":
         if not guide.parts or not _COMPATIBLE.search(before_work) or not _FIT_REPLACEMENT.search(repair_text):
-            return False
+            return "procedure_compatibility_missing"
     if _instruction(steps[-1].description, _VERIFY_REWORK):
-        return False
+        return "procedure_verify_rework"
     if _WATER.search(target):
         pre_verify = [text for step in steps[:-1] for text in (step.description, step.precautions, step.completion_check)]
         if _instruction(repair_text, _OVER_TIGHTEN) or not valid_supply_sequence(before_work, pre_verify, final_check):
-            return False
+            return "procedure_water_supply_sequence"
         work = " ".join(step.description for step in steps if step.phase in {"remove", "repair"})
         if guide.operation == "replace" and not _REMOVE_EXISTING.search(work):
-            return False
-    return True
+            return "procedure_removal_missing"
+    return None
+
+
+def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -> bool:
+    return guide_validation_error(guide, report, stop_conditions) is None
 
 
 def eligible_scope(guide: GuideDraft, report: str) -> bool:

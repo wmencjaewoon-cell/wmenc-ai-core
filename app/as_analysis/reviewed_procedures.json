@@ -1,0 +1,84 @@
+{
+  "guides": [
+    {
+      "id": "shower_hose_threaded_replace",
+      "status": "published",
+      "reviewed_at": "2026-12-10",
+      "source": "manufacturer",
+      "source_url": "https://mall.iroyalbath.com/board/view?id=magazine&seq=1339",
+      "target_id": "shower_hose",
+      "operation": "replace",
+      "general_procedure": true,
+      "applicability": ["수전과 손샤워기 양끝에 나사로 연결된 외부 샤워기 호스", "수전을 잠그면 물이 완전히 멎고 수전이 흔들리지 않는 상태"],
+      "manual": {
+        "status": "ok",
+        "service_search": ["욕실 수전 수리"],
+        "limitations": ["호스 양끝의 모양과 패킹의 장착 방식은 제품마다 다르므로 제품 설명서를 함께 확인하세요."],
+        "tools": ["마른 천"],
+        "parts": ["샤워기 호스", "고무 패킹"],
+        "repair_steps": [
+          {"phase": "prepare", "target": null, "title": "물을 잠그고 작업 준비", "detail": "수전을 잠그고 샤워기에서 물이 완전히 멎었는지 확인합니다. 마른 천을 바닥에 깔아 흘러내릴 잔수를 받습니다."},
+          {"phase": "compatibility", "target": "shower_hose", "title": "연결 방식과 호환 확인", "detail": "기존 샤워기 호스 양쪽 너트의 모양, 연결 규격, 필요한 길이와 패킹의 구성품을 새 제품 설명서와 비교합니다."},
+          {"phase": "remove", "target": "shower_hose", "title": "기존 호스 분리", "detail": "샤워기 호스 너트만 잡고 천천히 풀어 수전과 손샤워기에서 분리하세요. 연결면에 남아 있는 기존 패킹은 빼고 연결면을 마른 천으로 닦습니다."},
+          {"phase": "repair", "target": "shower_hose", "title": "양쪽 너트의 패킹 확인", "detail": "샤워기 호스 양끝에서 고무 패킹이 필요한 위치에 제품에 맞는 패킹을 평평하게 넣으세요. 패킹이 내장된 너트에는 겹쳐 넣지 마세요."},
+          {"phase": "repair", "target": "shower_hose", "title": "수전에 새 호스 연결", "detail": "새 샤워기 호스의 수전 쪽 너트를 연결면과 똑바로 맞춘 뒤 손으로 돌려 체결합니다. 손으로 처음부터 부드럽게 돌아가는지 확인하세요."},
+          {"phase": "repair", "target": "shower_hose", "title": "손샤워기 쪽 연결", "detail": "샤워기 호스의 반대쪽 너트도 패킹이 밀리지 않도록 손샤워기 연결면에 똑바로 맞춰 손으로 체결합니다."},
+          {"phase": "verify", "target": null, "title": "급수 후 두 연결부 확인", "detail": "조립을 마친 후 수전을 천천히 다시 열어 물을 흘립니다. 양쪽에 새 물방울이 맺히는지 확인하고, 누수가 보이면 바로 수전을 잠급니다."}
+        ],
+        "stop_conditions": ["물을 잠가도 흐르거나 수전이 움직이면 작업을 중단하세요.", "손으로 풀리지 않거나 나사산이 맞지 않으면 강제로 돌리지 말고 중단하세요.", "연결부가 깨졌거나 물을 열었을 때 누수가 이어지면 사용을 중단하세요."],
+        "purchase_search": [
+          {"item": "샤워기 호스", "store_types": ["수도 자재점", "욕실용품점"]},
+          {"item": "고무 패킹", "store_types": ["수도 자재점"]}
+        ]
+      },
+      "step_notes": [
+        {"precautions": "물이 멎기 전에는 호스 연결부를 풀지 마세요.", "completion_check": "수전을 닫은 뒤 손샤워기에서 물이 계속 흐르지 않습니다."},
+        {"precautions": "비슷해 보여도 다른 규격이면 장착을 시작하지 마세요.", "completion_check": "수전과 손샤워기 양쪽에 사용할 너트가 구분됩니다."},
+        {"precautions": "너트를 풀 때 수전 몸통을 돌리지 마세요.", "completion_check": "호스가 빠졌고 연결면에 낡은 패킹이 남아 있지 않습니다."},
+        {"precautions": "내장 패킹은 그대로 두고 추가 패킹을 겹치지 마세요.", "completion_check": "패킹이 너트의 바닥에 기울거나 접히지 않고 놓여 있습니다."},
+        {"precautions": "제품이 손 조임형이면 조임에 도구를 사용하지 마세요.", "completion_check": "너트가 비스듬하지 않고 끝까지 손으로 맞물립니다."},
+        {"precautions": "호스를 비틀어 장력을 준 상태로 고정하지 마세요.", "completion_check": "샤워헤드를 움직여도 호스가 꼬이거나 당겨지지 않습니다."},
+        {"precautions": "물이 새면 조이는 대신 먼저 수전을 잠그세요.", "completion_check": "물이 흐르는 동안 수전 쪽과 손샤워기 쪽에 새 물방울이 생기지 않습니다."}
+      ],
+      "images": [
+        {"kind": "repair_step", "phase": "repair", "step_number": 4, "description": "호스 너트 안에 고무 패킹을 맞추는 모습", "image_url": "https://mall.iroyalbath.com/data/skin/responsive_ver1_default_gl_1/images/royal/discover/book/07/img_08.png", "source_url": "https://mall.iroyalbath.com/board/view?id=magazine&seq=1339"},
+        {"kind": "repair_step", "phase": "repair", "step_number": 5, "description": "수전 아래에 호스 너트를 맞춰 연결하는 모습", "image_url": "https://mall.iroyalbath.com/data/skin/responsive_ver1_default_gl_1/images/royal/discover/book/07/img_09.png", "source_url": "https://mall.iroyalbath.com/board/view?id=magazine&seq=1339"},
+        {"kind": "repair_step", "phase": "repair", "step_number": 6, "description": "손샤워기 손잡이 아래에 호스를 연결하는 모습", "image_url": "https://mall.iroyalbath.com/data/skin/responsive_ver1_default_gl_1/images/royal/discover/book/07/img_11.png", "source_url": "https://mall.iroyalbath.com/board/view?id=magazine&seq=1339"}
+      ]
+    },
+    {
+      "id": "wood_door_passage_lever_replace",
+      "status": "published",
+      "reviewed_at": "2026-12-10",
+      "source": "manufacturer",
+      "source_url": "https://commercial.schlage.com/content/dam/allegion-us-2/web-documents-2/InstallInstructions/Schlage_LT-Series_Passage_%26_Privacy_Installation_Instruction_110395.pdf",
+      "target_id": "wood_door_handle",
+      "operation": "replace",
+      "general_procedure": true,
+      "applicability": ["잠금 장치가 없는 실내 방문 손잡이", "기존 타공과 문 두께에 맞는 교체용 손잡이 세트"],
+      "manual": {
+        "status": "ok",
+        "service_search": ["방문 손잡이 수리"],
+        "limitations": ["타공 위치와 고정 방식은 제품마다 다르므로 호환되는 통로용 제품의 설명서를 확인하세요."],
+        "tools": ["십자 드라이버"],
+        "parts": ["방문 손잡이 세트"],
+        "repair_steps": [
+          {"phase": "prepare", "target": null, "title": "문 열어 두기", "detail": "문을 충분히 열고 작업 중 움직이지 않게 고정합니다. 실내 통로용 레버의 고정 나사에 맞는 십자 드라이버를 준비합니다."},
+          {"phase": "compatibility", "target": "wood_door_handle", "title": "기존 타공과 호환 확인", "detail": "방문 손잡이의 문 두께, 고정 나사 위치, 문 가장자리부터 손잡이 축까지의 거리와 레버 방향을 새 제품의 치수표와 비교합니다."},
+          {"phase": "remove", "target": "wood_door_handle", "title": "기존 손잡이 탈거", "detail": "방문 손잡이 양쪽을 받친 채 십자 드라이버로 고정 나사를 풀어 양쪽 손잡이를 분리하세요. 세트에 래치가 포함돼 있으면 문 옆면의 래치 고정 나사도 풀어 기존 래치를 빼세요."},
+          {"phase": "repair", "target": "wood_door_handle", "title": "래치와 손잡이 장착", "detail": "방문 손잡이 세트에 들어 있는 래치의 경사진 면이 문이 닫힐 때 문틀에 닿도록 기존 홈에 끼웁니다. 방문 손잡이 세트의 양쪽 축을 맞추고 십자 드라이버로 고정 나사를 번갈아 조여 방문 손잡이를 교체합니다."},
+          {"phase": "verify", "target": null, "title": "문을 연 채 작동 시험", "detail": "문을 계속 열어 둔 상태에서 양쪽 레버를 차례로 눌러 래치가 들어갔다가 끝까지 나오는지 확인합니다. 정상일 때만 문을 천천히 닫고 다시 열어 봅니다."}
+        ],
+        "stop_conditions": ["현관문이나 방화문, 전자 잠금장치에 해당하면 작업을 시작하지 마세요.", "타공이 맞지 않거나 문이 갈라지면 작업을 중단하세요.", "래치가 되돌아오지 않거나 걸리면 문을 닫지 말고 중단하세요."],
+        "purchase_search": [{"item": "방문 손잡이 세트", "store_types": ["철물점"]}]
+      },
+      "step_notes": [
+        {"precautions": "작업 중 손잡이가 빠져도 문을 닫지 마세요.", "completion_check": "문이 움직이지 않고 양쪽 손잡이에서 작업할 수 있습니다."},
+        {"precautions": "호환되지 않는 경우 임의로 구멍을 늘리지 마세요.", "completion_check": "새 레버와 래치가 기존 타공에 들어가는 구성이 확인됩니다."},
+        {"precautions": "반대쪽 레버를 손으로 받쳐 바닥에 떨어뜨리지 마세요.", "completion_check": "기존 고정부를 분리해도 문 가장자리와 타공이 손상되지 않았습니다."},
+        {"precautions": "나사를 한쪽만 과도하게 조이지 마세요.", "completion_check": "손잡이 양쪽이 문에 고르게 맞닿고 흔들리지 않습니다."},
+        {"precautions": "래치가 걸리면 문을 닫아서 시험하지 마세요.", "completion_check": "양쪽에서 레버를 놓으면 래치와 손잡이가 원위치로 돌아옵니다."}
+      ]
+    }
+  ]
+}

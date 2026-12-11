@@ -30,6 +30,7 @@ _FULL_DATE = re.compile(
 )
 _EFFECTIVE_DATE = re.compile(r"시행\s*(?:일\s*[:：]?\s*)?" + _FULL_DATE.pattern)
 _POSTED_DATE = re.compile(r"(?:게시|발행|입력|보도|등록|공고)\s*(?:일(?:시)?\s*)?[:：]?\s*" + _FULL_DATE.pattern)
+_EVENT_DATE = re.compile(r"(?:개최일|발생일|사건일|행사일)\s*[:：]?\s*" + _FULL_DATE.pattern)
 _NEWS_EDITION = re.compile(r"주요뉴스|오늘의\s*뉴스|뉴스\s*(?:투데이|현장|데스크)|아침\s*뉴스|헤드라인|신문\s*1면|일\s+[^…]{1,20}\s+1면")
 _WEATHER_CONDITIONS = re.compile(r"맑|구름|흐림|흐리고|비가|비\s*(?:예보|또는)|눈이|강수\s*확률|폭염|기온[^.!?]{0,16}\d+\s*(?:도|℃)")
 _WEATHER_REGIONS = re.compile(
@@ -39,7 +40,7 @@ _WEATHER_REGIONS = re.compile(
 _PLACE_BEFORE_WEATHER = re.compile(r"(?<!\w)([가-힣]{2,}?)(?:의)?\s+(?:날씨|일기\s*예보|기상\s*(?:특보|예보))")
 
 
-def _publication_date(value: str | None, context: SystemContext) -> date | None:
+def publication_date(value: str | None, context: SystemContext) -> date | None:
     if not value:
         return None
     try:
@@ -69,6 +70,19 @@ def _dates(text: str, pattern: re.Pattern[str] = _FULL_DATE) -> set[date]:
         except ValueError:
             continue
     return dates
+
+
+def news_dates(source: SearchSource, context: SystemContext) -> tuple[date | None, date | None, date | None]:
+    published = publication_date(source.published_date, context)
+    if source.published_date and published is None:
+        return None, None, None
+    summary = f"{source.title} {source.content}"
+    if published is None:
+        published = max((day for day in _dates(summary, _POSTED_DATE) if day <= context.today), default=None)
+    edition = (max((day for day in _dates(source.title) if day <= context.today), default=None)
+               if _NEWS_EDITION.search(source.title) else None)
+    events = _dates(summary, _EVENT_DATE)
+    return published, edition, next(iter(events)) if len(events) == 1 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +117,7 @@ class FreshSearch:
 
     def accepts(self, source: SearchSource) -> bool:
         today = self.context.today
-        published = _publication_date(source.published_date, self.context)
+        published = publication_date(source.published_date, self.context)
         summary = f"{source.title} {source.content}"
         if not source.content:
             return False
@@ -152,7 +166,7 @@ class FreshSearch:
         return "웹 검색 요약에서 기사 게시일 또는 뉴스 판본 날짜를 확인했습니다."
 
 
-def fresh_search(question: str, context: SystemContext) -> FreshSearch | None:
+def fresh_search(question: str, context: SystemContext, *, include_weather: bool = True) -> FreshSearch | None:
     if local_task(question) or _EXPLAIN.search(question):
         return None
     relative = _RELATIVE.search(question)
@@ -160,7 +174,7 @@ def fresh_search(question: str, context: SystemContext) -> FreshSearch | None:
     day = min(dates, default=None)
     if day is None and relative:
         day = context.today + timedelta(days=_OFFSETS[relative[0]])
-    if _WEATHER.search(question):
+    if include_weather and _WEATHER.search(question):
         regions = tuple(_WEATHER_REGIONS.findall(question))
         if not regions and (place := _PLACE_BEFORE_WEATHER.search(question)) and not _FRESH.fullmatch(place[1]):
             if place[1] not in _OFFSETS:

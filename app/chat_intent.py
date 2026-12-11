@@ -80,6 +80,10 @@ class Question:
         return self.risk is not None or self.intent in {"repair", "symptom"}
 
 
+def reports_symptom(text: str) -> bool:
+    return bool(_SYMPTOM.search(text))
+
+
 def analyze_question(messages: list[ChatMessage]) -> Question:
     text = normalize_query(messages[-1].content)
     previous_turns = [message for message in messages[:-1] if message.role == "user"][-3:]

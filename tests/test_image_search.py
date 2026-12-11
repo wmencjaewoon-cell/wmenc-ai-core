@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import httpx
 
+from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.main import app
 from repair_fixtures import is_repair_format, repair_draft, shower_guide
 
@@ -65,6 +66,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         lifespan = app.router.lifespan_context(app)
         with patch.dict(os.environ, config), patch.object(httpx, "AsyncClient", side_effect=build_client):
             await lifespan.__aenter__()
+        app.state.analysis.guides = ReviewedGuides()
         self.addAsyncCleanup(lifespan.__aexit__, None, None, None)
         self.client = real_client(base_url="http://127.0.0.1", transport=httpx.ASGITransport(app=app))
         self.addAsyncCleanup(self.client.aclose)
@@ -180,15 +182,18 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         for question in ("안녕하세요. 너는 누구야?", "2+2를 계산해줘.", "오늘 기분이 좋아요."):
             response = (await self.chat(question, web_search="off")).raise_for_status().json()
             self.assertEqual(response["image_search_status"], "skipped")
+            if question.startswith("2+2"):
+                self.assertEqual(response["done_reason"], "calculation")
+                self.assertEqual(response["tools"]["calculations"][0]["values"]["result"], "4")
         self.assertEqual(self.requests, [])
-        self.assertEqual(len(self.ollama), 3)
+        self.assertEqual(len(self.ollama), 2)
         self.generated_answer = "너트 크기에 맞춰 턱 간격을 조절하는 조절식 스패너입니다."
         data = (await self.chat("몽키스패너가 어떻게 생겼는지 보여줘.", web_search="off")).raise_for_status().json()
         self.assertEqual(data["image_groups"][0]["type"], "tool")
         self.assertEqual(data["search_status"], "skipped")
         self.assertEqual(self.requests, [("images", "몽키스패너")])
         self.assertIn("조절식 스패너", data["answer"])
-        self.assertEqual(len(self.ollama), 4)
+        self.assertEqual(len(self.ollama), 3)
         self.generated_answer = "요청하신 스타일의 이미지를 참고 카드에 담았습니다."
         data = (await self.chat("모던한 거실 인테리어 보여줘", web_search="off")).raise_for_status().json()
         self.assertEqual(data["image_groups"][0]["type"], "interior_reference")

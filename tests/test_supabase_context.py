@@ -328,7 +328,7 @@ class SupabaseContextTests(unittest.IsolatedAsyncioTestCase):
         reply = (await self.chat("내 주변에서 샤워기 호스 살 수 있는 곳 알려줘.", self.tokens[_USER_A],
                                  location=candidates, stream=True, web_search="on")).raise_for_status()
         self.assertIn("이번에 선택하신 지역", reply.text)
-        self.assertIn("기준 위치 확인까지", reply.text)
+        self.assertIn("카카오 지역검색이 설정되면", reply.text)
         self.assertNotIn("37.1432", reply.text)
         self.assertEqual(self.supabase_calls, [(_USER_A, "/auth/v1/user", {})])
         self.assertFalse(self.ollama_calls)

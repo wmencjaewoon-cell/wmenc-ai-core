@@ -4,7 +4,7 @@ from decimal import Decimal
 from typing import TypeVar
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from app.errors import ApiError
 from app.search_query import check_search_privacy, normalize_query
@@ -63,6 +63,14 @@ class _RegionRow(_DatabaseRow):
     verified: bool | None
 
 
+class _HomeRow(_DatabaseRow):
+    id: UUID
+    user_id: UUID
+    is_default: StrictBool
+    latitude: float | None = Field(ge=-90, le=90, allow_inf_nan=False, repr=False)
+    longitude: float | None = Field(ge=-180, le=180, allow_inf_nan=False, repr=False)
+
+
 _OwnedRow = TypeVar("_OwnedRow", bound=_DatabaseRow)
 
 
@@ -99,6 +107,17 @@ class UserContextService:
     def _check_account(profile: _AccountRow | None) -> None:
         if profile is not None and profile.status not in {None, "active"}:
             raise ApiError(403, "account_access_denied", "현재 계정 상태에서는 사용자 정보를 이용할 수 없습니다.")
+
+    async def home_coordinates(self, home_id: UUID | None) -> tuple[float, float] | None:
+        row = await self._one(
+            "user_homes", _HomeRow, owner="user_id", columns="id,user_id,is_default,latitude,longitude",
+            filters={"id": f"eq.{home_id}"} if home_id is not None else {"is_default": "eq.true"},
+        )
+        if (home_id is not None and (row is None or row.id != home_id)) or (row is not None and home_id is None and not row.is_default):
+            raise ApiError(403, "home_access_denied", "현재 계정이 소유한 집을 선택해 주세요.")
+        if row is not None and row.latitude is not None and row.longitude is not None:
+            return row.latitude, row.longitude
+        return None
 
     async def profile(self) -> UserContextResponse:
         profile = await self._one(

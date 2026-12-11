@@ -43,6 +43,9 @@ class Settings(BaseModel):
     ollama_num_ctx: int = Field(
         default=4096, gt=0, validation_alias="OLLAMA_NUM_CTX"
     )
+    chat_max_tokens: int = Field(default=2048, ge=64, le=8192, validation_alias="WM_AI_CHAT_MAX_TOKENS")
+    chat_long_max_tokens: int = Field(default=3072, ge=64, le=8192, validation_alias="WM_AI_CHAT_LONG_MAX_TOKENS")
+    chat_repeat_penalty: float = Field(default=1.12, ge=1, le=1.5, validation_alias="WM_AI_CHAT_REPEAT_PENALTY")
     searxng_base_url: HttpUrl | None = Field(default=None, validation_alias="SEARXNG_BASE_URL")
     searxng_language: str = Field(
         default="ko-KR", pattern=r"^[A-Za-z0-9-]{2,20}$", validation_alias="SEARXNG_LANGUAGE"
@@ -54,6 +57,11 @@ class Settings(BaseModel):
         default=5, gt=0, validation_alias="SEARXNG_MAX_RESULTS"
     )
     web_search_enabled: bool = Field(default=True, validation_alias="WEB_SEARCH_ENABLED")
+    construction_news_official_fallback: bool = Field(default=True, validation_alias="WM_AI_CONSTRUCTION_NEWS_OFFICIAL_FALLBACK")
+    kma_service_key: SecretStr | None = Field(default=None, validation_alias="KMA_SERVICE_KEY")
+    kakao_rest_api_key: SecretStr | None = Field(default=None, validation_alias="KAKAO_REST_API_KEY")
+    provider_timeout: float = Field(default=5, gt=0, le=30, validation_alias="WM_AI_PROVIDER_TIMEOUT_SECONDS")
+    nearby_radius_m: int = Field(default=3000, ge=1, le=20000, validation_alias="WM_AI_NEARBY_RADIUS_M")
     image_search_enabled: bool = Field(default=True, validation_alias="IMAGE_SEARCH_ENABLED")
     image_search_max_results: int = Field(default=5, ge=1, le=10, validation_alias="IMAGE_SEARCH_MAX_RESULTS")
     image_search_max_total: int = Field(default=10, ge=1, le=10, validation_alias="IMAGE_SEARCH_MAX_TOTAL")
@@ -88,7 +96,8 @@ class Settings(BaseModel):
 
     @field_validator(
         "supabase_url", "supabase_publishable_key", "supabase_anon_key", "as_backend_secret",
-        "as_callback_url", "as_callback_secret", "as_reviewed_guides_file", mode="before",
+        "as_callback_url", "as_callback_secret", "as_reviewed_guides_file", "kma_service_key", "kakao_rest_api_key",
+        mode="before",
     )
     @classmethod
     def blank_optional_setting(cls, value: object) -> object:

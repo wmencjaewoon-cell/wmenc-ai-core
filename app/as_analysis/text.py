@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -13,7 +14,7 @@ from app.repair_followup import SelectedOption, issue_clarification
 from app.repair_prompt import REPAIR_SYSTEM_PROMPT
 from app.repair_safety import (
     HAZARD_NOTICES, WATER_REPLACEMENT_STOP, compact, contradictory_location, detect_hazards, eligible_scope,
-    mentions_local_scope, protect_water_steps, public_text, validate_guide,
+    guide_validation_error, mentions_local_scope, protect_water_steps, public_text,
 )
 from app.repair_schema import (
     ChoiceDraft, Clarification, ClarificationDraft, GuideDraft, PossibleCause, RepairDraft, RepairHazard,
@@ -22,6 +23,8 @@ from app.repair_schema import (
 from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMetadata
 from app.search_query import normalize_query
 from app.system_context import SystemContext
+
+logger = logging.getLogger(__name__)
 
 _DRAFT_SCHEMA = RepairDraft.model_json_schema()
 _DRAFT_SCHEMA["required"].extend(["possible_causes", "stop_conditions", "guide"])
@@ -92,7 +95,7 @@ _CABINET_HINGE = re.compile(r"(?:싱크(?:대)?|가구|수납장|장롱).{0,16}(
 _HINGE_IDENTIFIED = re.compile(r"(?:모델(?:명|번호)?|형번)\s*[:=]?\s*[A-Z][A-Z-]*\d+[A-Z0-9.-]*|(?:컵|나사).{0,15}\d+\s*(?:mm|밀리미터)", re.I)
 _DOOR_CONTACT = re.compile(r"(?:방문|문짝|문).{0,18}바닥.{0,8}(?:끌려|끌리|닿|걸려)")
 _DIRECT_ASSERTION = re.compile(r"(?:일반적으로|주로).{0,45}(?:경우입니다|때문입니다)|(?:누수|고장).{0,20}(?:해당합니다|확정)")
-_GUIDE_UNVERIFIED = "제품 구조나 작업 순서를 확인할 수 없어 전문가 점검을 권장합니다."
+_GUIDE_UNVERIFIED = "이번 응답에서는 안전한 작업 순서와 확인 절차를 검증하지 못했습니다."
 _CONDITIONAL = "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요."
 
 
@@ -128,6 +131,7 @@ class RepairCompletion:
     done_reason: str | None
     result: RepairResult
     answer: str
+    guide_images: ImageSearchMetadata | None = None
 
 
 def is_repair_question(question: Question, selection: SelectedOption | None) -> bool:
@@ -185,8 +189,12 @@ async def complete_repair(
                 revised = _validate_repair(corrected, context, search, images, excerpts)
                 if revised.recommended_action == "self_repair" or revised.hazards:
                     model, reason, result = retry_model, retry_reason, revised
-            except ApiError:
-                pass
+                else:
+                    result.validation_failure_codes = list(dict.fromkeys([*result.validation_failure_codes, *revised.validation_failure_codes]))
+            except ApiError as error:
+                result.validation_failure_codes.append(error.detail.code)
+    if result.validation_failure_codes:
+        logger.info("chat_repair_validation codes=%s", ",".join(result.validation_failure_codes))
     notice = context.safety_notice or " ".join(HAZARD_NOTICES[item] for item in result.hazards)
     return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts))
 
@@ -458,15 +466,21 @@ def _validate_repair(
         known = " ".join(context.observations or [context.latest_report])
         guide = protect_water_steps(draft.guide)
         stop_conditions = [WATER_REPLACEMENT_STOP] if guide is not draft.guide else result.stop_conditions
-        if may_offer and validate_guide(guide, known, stop_conditions):
+        failure = guide_validation_error(guide, known, stop_conditions) if may_offer else "procedure_scope_unconfirmed"
+        if failure is None:
+            result.procedure_status = "validated"
             result.stop_conditions = stop_conditions
             _attach_guide(result, guide, draft.source_ids, search, images, excerpts)
             result.limitations.append(_CONDITIONAL)
             if not result.sources:
                 result.limitations.append("이 제품에 적용할 수 있는 공식 작업 자료를 검색에서 확인하지 못했습니다.")
             return result
+        result.validation_failure_codes.append(failure)
     if draft.recommended_action == "self_repair":
         result.analysis_status = "limited"
+        result.procedure_status = "validation_failed"
+        if not result.validation_failure_codes:
+            result.validation_failure_codes.append("procedure_missing" if draft.guide is None else "procedure_scope_unconfirmed")
         result.limitations.append(_GUIDE_UNVERIFIED)
         result.risk_level = "unknown" if draft.risk_level == "low" else draft.risk_level
         result.stop_conditions = []
@@ -550,7 +564,7 @@ def _render_answer(result: RepairResult, notice: str, excerpts: dict[int, str]) 
             f"{index}. **{step.title}** — {step.description}\n   주의: {step.precautions}\n   완료 확인: {step.completion_check}"
             for index, step in enumerate(result.repair_steps, 1)
         ))
-    elif result.recommended_action == "complex":
+    elif result.recommended_action == "complex" and result.procedure_status != "validation_failed":
         sections.append("현장에서 구조와 원인을 확인할 수 있는 전문가 점검을 권장합니다.")
     if result.stop_conditions and not result.hazards:
         sections.append("### 작업 중단 조건\n" + "\n".join(f"- {item}" for item in result.stop_conditions))

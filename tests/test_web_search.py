@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.config import Settings
 from app.main import app
 from app.searxng import SearXNGClient
@@ -83,6 +84,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         lifespan = app.router.lifespan_context(app)
         with patch.dict(os.environ, config), patch.object(httpx, "AsyncClient", side_effect=client_factory):
             await lifespan.__aenter__()
+        app.state.analysis.guides = ReviewedGuides()
         self.addAsyncCleanup(lifespan.__aexit__, None, None, None)
         self.client = http_client(
             base_url="http://127.0.0.1",

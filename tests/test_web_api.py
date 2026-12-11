@@ -105,6 +105,8 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.url.params["categories"], "images")
         if "십자 드라이버" in query:
             return httpx.Response(200, json={"results": [image(1, title="십자 드라이버 공구 형태")]})
+        if "서랍 손잡이 형태" == query:
+            return httpx.Response(200, json={"results": [image(4, title="서랍 손잡이 전체 외형", url="https://maker.example.com/handle-overview")]})
         return httpx.Response(200, json={"results": [
             image(2, title="서랍 손잡이 고정 나사 조임", url="https://maker.example.com/handle"),
             image(3, title="서랍 손잡이 전선 분전반 작업", url="https://maker.example.com/unrelated"),

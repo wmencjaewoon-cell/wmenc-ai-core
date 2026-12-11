@@ -17,14 +17,19 @@ from app.as_analysis.market import MEDIA_PREFIX, MarketProject, MediaStorage
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.config import load_settings
 from app.errors import ApiError
+from app.kakao import KakaoLocalClient
+from app.nearby import NearbySearch
 from app.ollama import OllamaClient
 from app.product_search import ProductSearchService, SearXNGProductProvider
+from app.provider_http import without_private_urls
 from app.schemas import ErrorResponse
 from app.searxng import SearXNGClient
 from app.supabase import SupabaseClient
+from app.tool_execution import ToolServices
 from app.user_api import router as user_router
 from app.web_api import router as web_router
 from app.web_limits import WebRequestLimiter
+from app.weather import KMAWeather
 
 
 def _without_signed_media(record: logging.LogRecord) -> bool:
@@ -42,11 +47,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         aclosing(ProductSearchService(settings, SearXNGProductProvider(searxng))) as products,
         AsyncExitStack() as stack,
     ):
+        http_logger = logging.getLogger("httpx")
+        http_logger.addFilter(without_private_urls)
+        stack.callback(http_logger.removeFilter, without_private_urls)
+        kakao = await stack.enter_async_context(aclosing(KakaoLocalClient(settings)))
+        weather = await stack.enter_async_context(aclosing(KMAWeather(settings, kakao)))
         pipeline = AnalysisPipeline(ollama, ReviewedGuides.load(settings.as_reviewed_guides_file))
         project = MarketProject.from_settings(settings)
         storage = callback = None
         if project.origin and settings.as_backend_secret:
-            http_logger = logging.getLogger("httpx")
             http_logger.addFilter(_without_signed_media)
             stack.callback(http_logger.removeFilter, _without_signed_media)
             http = await stack.enter_async_context(httpx.AsyncClient(
@@ -67,6 +76,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         app.state.searxng = searxng
         app.state.products = products
+        app.state.tools = ToolServices(NearbySearch(kakao, settings.nearby_radius_m), weather)
         app.state.supabase = SupabaseClient(settings)
         app.state.analysis = pipeline
         app.state.analysis_jobs = jobs

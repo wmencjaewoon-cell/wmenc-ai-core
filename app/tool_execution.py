@@ -1,0 +1,60 @@
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from time import monotonic
+from typing import TypeVar
+
+from app.chat_intent import Question
+from app.errors import ApiError
+from app.fresh_search import FreshSearch, fresh_search
+from app.nearby import NearbySearch
+from app.system_context import SystemContext
+from app.tool_schema import ToolResults, ToolRun
+from app.user_context_chat import is_local_purchase
+from app.weather import KMAWeather
+
+logger = logging.getLogger(__name__)
+Result = TypeVar("Result")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolServices:
+    nearby: NearbySearch
+    weather: KMAWeather
+
+
+@dataclass(frozen=True, slots=True)
+class ChatToolPlan:
+    freshness: FreshSearch | None = None
+    weather: bool = False
+    nearby: bool = False
+
+
+def plan_tools(question: Question, context: SystemContext, *, repair: bool, restricted: bool) -> ChatToolPlan:
+    if restricted or question.company:
+        return ChatToolPlan()
+    freshness = fresh_search(question.text, context)
+    return ChatToolPlan(freshness if not repair else None, bool(freshness and freshness.topic == "weather"),
+                        is_local_purchase(question.text))
+
+
+class ToolExecution:
+    def __init__(self) -> None:
+        self.results = ToolResults()
+
+    def record(self, name: str, status: str, started: float) -> None:
+        if status == "skipped":
+            return
+        elapsed = round((monotonic() - started) * 1000)
+        self.results.runs.append(ToolRun(name=name, status=status, elapsed_ms=elapsed))
+        logger.info("chat_tool name=%s status=%s elapsed_ms=%d", name, status, elapsed)
+
+    async def run(self, name: str, operation: Callable[[], Awaitable[Result]], status: Callable[[Result], str]) -> Result:
+        started = monotonic()
+        try:
+            result = await operation()
+        except ApiError as error:
+            self.record(name, error.detail.code, started)
+            raise
+        self.record(name, status(result), started)
+        return result

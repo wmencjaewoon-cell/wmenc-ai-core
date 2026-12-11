@@ -20,6 +20,7 @@ _IMAGE_CACHE_SIZE = 128
 
 def _rank_results(
     results: list[object], limit: int, accept_source: Callable[[SearchSource], bool] | None,
+    prefer_source: Callable[[SearchSource], bool] | None,
 ) -> tuple[list[SearchSource], bool]:
     candidates = []
     for index, item in enumerate(results):
@@ -49,7 +50,11 @@ def _rank_results(
 
     sources = []
     seen = set()
-    for _, key, source in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
+    def priority(candidate: tuple) -> tuple[bool, float]:
+        relevance, _, source = candidate
+        return bool(prefer_source and prefer_source(source)), relevance
+
+    for _, key, source in sorted(candidates, key=priority, reverse=True):
         if key in seen or (accept_source is not None and not accept_source(source)):
             continue
         seen.add(key)
@@ -78,10 +83,11 @@ def _search_results(data: object) -> tuple[list[object], list[str], bool]:
 
 def _parse_results(
     query: str, data: object, limit: int, accept_source: Callable[[SearchSource], bool] | None,
+    *, keep_engine_failures: bool = False, prefer_source: Callable[[SearchSource], bool] | None = None,
 ) -> WebSearchResponse:
     results, failed_engines, has_failures = _search_results(data)
-    sources, has_candidates = _rank_results(results, limit, accept_source)
-    if not has_candidates and has_failures:
+    sources, has_candidates = _rank_results(results, limit, accept_source, prefer_source)
+    if not has_candidates and has_failures and not keep_engine_failures:
         raise ApiError(502, "searxng_engines_failed", "일부 검색 엔진에 오류가 발생했고 사용할 결과가 없습니다.")
     if not has_candidates and results:
         raise ApiError(502, "searxng_invalid_response", "SearXNG 결과에서 유효한 출처를 찾을 수 없습니다.")
@@ -128,14 +134,16 @@ class SearXNGClient:
             await self._http.aclose()
 
     async def search(
-        self, query: str, *, time_range: TimeRange | None = None, category: Literal["general", "news"] = "general",
+        self, query: str, *, time_range: TimeRange | None = None, category: Literal["general", "news", "news,general"] = "general",
         accept_source: Callable[[SearchSource], bool] | None = None,
+        keep_engine_failures: bool = False, prefer_source: Callable[[SearchSource], bool] | None = None,
     ) -> WebSearchResponse:
         if not self.enabled:
             raise ApiError(503, "web_search_disabled", "웹 검색이 비활성화되어 있습니다.")
         query = validate_public_query(query)
         data = await self._request(query, category, self.settings.searxng_timeout, time_range=time_range)
-        return _parse_results(query, data, self.settings.searxng_max_results, accept_source)
+        return _parse_results(query, data, self.settings.searxng_max_results, accept_source,
+                              keep_engine_failures=keep_engine_failures, prefer_source=prefer_source)
 
     @property
     def product_enabled(self) -> bool:

@@ -49,12 +49,20 @@ FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.
 | `OLLAMA_METADATA_TIMEOUT_SECONDS` | `5` | Ollama 상태 및 모델 목록 조회 제한 시간(초) |
 | `OLLAMA_CHAT_TIMEOUT_SECONDS` | `180` | 모델 로딩과 생성을 포함한 대화 제한 시간(초) |
 | `WM_AI_MAX_CONCURRENT_CHATS` | `1` | FastAPI 프로세스당 대화·A/S를 합친 동시 생성 수 |
+| `WM_AI_CHAT_MAX_TOKENS` | `2048` | 일반 채팅의 출력 토큰 상한. 질문 유형에 따라 더 짧은 한도 적용 |
+| `WM_AI_CHAT_LONG_MAX_TOKENS` | `3072` | 코드·표·상세 설명 요청의 출력 토큰 상한 |
+| `WM_AI_CHAT_REPEAT_PENALTY` | `1.12` | 일반 채팅의 Ollama 반복 억제 설정 |
 | `OLLAMA_NUM_CTX` | `4096` | 공통 Ollama 컨텍스트 기준값(토큰) |
 | `SEARXNG_BASE_URL` | `http://192.168.0.198:8888` | SearXNG 기본 주소. 설정이 없으면 웹·이미지 검색을 비활성화합니다. |
 | `SEARXNG_LANGUAGE` | `ko-KR` | SearXNG 검색 언어 |
 | `SEARXNG_TIMEOUT` | `20` | SearXNG 검색 제한 시간(초) |
 | `SEARXNG_MAX_RESULTS` | `5` | 검색 API 및 채팅에 사용할 최대 출처 수 |
 | `WEB_SEARCH_ENABLED` | `true` | 검색 API 및 채팅의 웹 검색 활성화 |
+| `WM_AI_CONSTRUCTION_NEWS_OFFICIAL_FALLBACK` | `true` | 건축 뉴스의 날짜가 확인되지 않을 때 국토교통부 공개 자료 조회 |
+| `KMA_SERVICE_KEY` | 빈 값 | 공공데이터포털 기상청 단기예보 조회서비스의 일반 인증키 |
+| `KAKAO_REST_API_KEY` | 빈 값 | 카카오 로컬 키워드 검색과 공개 지역 좌표 조회에 사용할 서버 키 |
+| `WM_AI_PROVIDER_TIMEOUT_SECONDS` | `5` | 기상청·카카오·공식 뉴스 요청 하나의 제한 시간(초) |
+| `WM_AI_NEARBY_RADIUS_M` | `3000` | 채팅 주변 검색의 기본 반경(미터) |
 | `IMAGE_SEARCH_ENABLED` | `true` | 검색 API 및 채팅의 이미지 검색 활성화 |
 | `IMAGE_SEARCH_MAX_RESULTS` | `5` | 이미지 검색어 하나당 기본 반환 개수 |
 | `IMAGE_SEARCH_MAX_TOTAL` | `10` | 채팅 응답당 전체 이미지 상한과 직접 검색의 `limit` 상한 |
@@ -205,6 +213,22 @@ Windows에서는 `requirements.txt`에 포함된 `tzdata`를 설치하면 `zonei
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_system_context.py
 ```
 
+### 계산 도구와 응답 중단
+
+날짜·기간, 사칙연산, 퍼센트와 증감률, 부가가치세, 단위 변환, 자재 수량은 Core에서 계산합니다. `올해 며칠 남았어?`는 연말까지 오늘 제외 일수와 포함 일수를 함께 제공합니다. `내년까지 며칠 남았어?`는 새해 첫날까지의 날짜 차이와 새해 첫날 전까지의 일수를 구분합니다. 월 단위 이동에서 대상 월에 같은 일이 없으면 그달의 마지막 날을 사용합니다.
+
+사칙연산과 단위 환산은 유리수로 계산합니다. 표시값은 사칙연산·금액에 최대 소수 12자리, 단위 환산에 최대 6자리, 달력 경과율에 최대 2자리로 반올림합니다. 자재 개수는 입력한 여유분을 적용한 뒤 올림합니다. 부가가치세 계산의 기본값은 일반 세율 10%이며 입력 금액을 공급가액으로 보는지 세금 포함가로 보는지 답변에 표시합니다. [국세청 일반과세 방식](https://www.nts.go.kr/nts/cm/cntnts/cntntsView.do?cntntsId=7804&mi=2483)
+
+단독 계산은 `done_reason: "calculation"`을 반환합니다. 복합 질문은 계산 결과를 `tools.calculations`에 담고 모델의 시스템 컨텍스트에도 전달합니다. 잘못된 수식, 0으로 나누기, 계산 한도 초과는 해당 계산의 `status`와 `error_code`에 표시합니다. 한 요청에서 계산 항목은 최대 4개입니다.
+
+```bash
+curl -sS -N http://127.0.0.1:8100/api/v1/chat \
+  -H 'Content-Type: application/json' \
+  --data '{"stream":true,"messages":[{"role":"user","content":"올해 몇일 남았어"}]}'
+```
+
+일반 채팅은 JSON과 NDJSON 모두 Ollama 생성 도중 반복 표현을 검사합니다. 최근 문장 10개 사이에서 같은 문장이 세 번째 나오거나 긴 문장 안에서 같은 구절이 세 차례 이어지면 생성을 중단합니다. 표, 코드 블록과 들여쓴 코드는 해당 반복 검사에서 제외합니다. 반복 또는 출력 한도에 도달한 응답은 `completion_status: "incomplete"`이며, NDJSON의 `done`에 `repetition` 또는 `length`와 중단 안내가 들어갑니다. 전문 A/S는 기존 구조화 생성 및 검증 경로를 사용합니다. [Ollama 생성 옵션](https://docs.ollama.com/modelfile)
+
 ### 검색 기반 대화
 
 ```
@@ -219,7 +243,7 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 | `on` | 공개 검색어 검사를 통과하면 웹 검색을 요청합니다. |
 | `off` | 웹 검색을 생략합니다. 최신 정보의 확인이 필요한 질문에는 검색 근거가 없음을 표시합니다. |
 
-검색은 질문당 최대 한 번 실행합니다. 최신 사용자 메시지에서 160자 이내의 공개 검색어를 구성하고, 주소·연락처·자격 증명·내부 문서 등 인식 가능한 개인정보 및 기밀 패턴을 검사합니다. 민감한 대화는 `web_search: "off"`로 요청할 수 있습니다. 검색 API는 설정된 SearXNG 주소에만 접속하고, 출처 URL은 조회 대상 대신 응답 데이터로 사용합니다.
+일반 웹 검색은 질문당 최대 한 번 실행합니다. 뉴스는 날짜가 확인되는 자료를 찾기 위해 검색어를 바꿔 한 번 더 조회할 수 있습니다. 최신 사용자 메시지에서 160자 이내의 공개 검색어를 구성하고 주소·연락처·자격 증명·내부 문서 등 인식 가능한 개인정보 및 기밀 패턴을 검사합니다. `web_search: "off"`는 이 웹 검색을 생략합니다. 검색 결과의 출처 URL은 응답 데이터로 사용합니다.
 
 `search_used`가 `true`이면 Ollama가 공개 검색 요약을 받아 텍스트를 생성했습니다. 모델이 관련 요약을 선택하면 서버는 실제 발췌를 별도 항목에 표시합니다. 인용 번호는 해당 발췌에만 붙고, 링크는 같은 ID의 `sources[].url`에서 가져옵니다. 근거는 검색 요약 범위까지 확인하며, 답변의 일반 설명과 구분합니다.
 
@@ -235,9 +259,17 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 검색 근거가 부족하면 일반 대화와 안전 점검 안내를 제공하며, API는 `search_status`에 검색 상태를 기록합니다. 공식 자료·가격·규격처럼 확인이 필요한 요청은 검색 근거가 없음을 답변에 밝힙니다. `search_query`는 SearXNG에 보낸 공개 검색어이며, 검색 요청을 만들지 않은 경우 `null`입니다.
 
-오늘 뉴스, 날씨, 최신 건축·공사·입찰 정보, 현행 정책·법령, 최신 제품 가격은 요청 시점의 날짜를 기준으로 검색합니다. 뉴스는 게시일이나 제목에 명시된 판본 날짜를 확인합니다. 날씨는 요청 지역과 날짜가 확인되는 기상청 검색 요약을 사용합니다. 날짜가 확인된 검색 요약은 실시간 관측, 판매가·재고, 법령 적용 여부와 구분해 표시합니다.
+오늘 뉴스, 최신 건축·공사·입찰 정보, 현행 정책·법령, 최신 제품 가격은 요청 시점의 날짜를 기준으로 검색합니다. 뉴스는 게시일이나 제목에 명시된 판본 날짜를 확인합니다. 건축 뉴스는 SearXNG에서 당일 근거를 찾지 못하면 국토교통부 RSS와 정책브리핑의 국토교통부 보도자료 목록을 확인합니다. 당일 자료가 없으면 최근 7일 이내에 날짜가 확인된 자료를 표시합니다. [국토교통부 RSS](https://www.molit.go.kr/USR/p_etc_rsssvc/m_123/ers.jsp) · [국토교통부 보도자료](https://www.korea.kr/briefing/pressReleaseList.do?repCode=A00006&repCodeType=A)
 
 현재 정보에 필요한 근거가 없으면 `done_reason: "freshness_unverified"`와 확인하지 못한 이유를 반환합니다. 검색 결과 중 날짜 기준을 충족하는 출처가 없으면 `search_status`는 `no_results`입니다. 검색이 꺼져 있거나 요청이 실패하면 `search_status`에서 그 상태를 확인할 수 있습니다.
+
+### 기상청 날씨와 주변 업체
+
+공공데이터포털의 **기상청 단기예보 조회서비스**를 활용 신청하고 승인된 일반 인증키(Decoding)를 Core 서버 `.env`의 `KMA_SERVICE_KEY`에 설정합니다. Core는 요청 지역의 관측과 단기예보를 조회하고 각각의 관측·발표 시각을 표시합니다. 일 최저·최고는 해당 날짜의 예보값입니다. 기상청 API에서 값을 받지 못한 경우 검증 가능한 공개 기상청 검색 요약만 대체 자료로 사용합니다. [기상청 단기예보 조회서비스](https://www.data.go.kr/data/15084084/openapi.do)
+
+운영자가 Market에서 사용 중인 카카오 앱의 REST API 키를 `KAKAO_REST_API_KEY`에 설정합니다. 주변 검색은 소유한 집, 사용자가 선택한 지역, 동의한 현재 위치를 기준으로 카카오 로컬을 호출합니다. 등록된 집의 좌표는 사용자 토큰으로 조회하며 대표동네는 기존 사용자 컨텍스트에서 별도로 확인합니다. [카카오 로컬 API](https://developers.kakao.com/docs/ko/local/dev-guide)
+
+채팅의 구조화된 `tools` 필드와 별도 주변 검색 요청 예시는 [웹 API 계약](docs/web-ai-api.md#채팅-도구-결과)에서 확인할 수 있습니다.
 
 ### 채팅의 이미지 카드
 

@@ -52,18 +52,65 @@ Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버�
 
 | 메서드 및 경로 | 입력 | 출력 |
 | --- | --- | --- |
-| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location` | JSON의 `answer` 등 기존 채팅 형식. `stream: true`이면 NDJSON `delta`, `done` 또는 `error` |
+| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location`, `home_id` | JSON 또는 NDJSON. `answer`와 도구 결과는 최종 응답에 포함 |
 | `POST /api/v1/web/as/analyze` | `description`, 선택적인 `categories`, `symptoms`, `include_images`, `clarification_answer` | `WebAnalysisResult` |
 | `POST /api/v1/web/as/analyze-media` | `multipart/form-data`의 `payload` JSON 문자열과 반복 `files` | 같은 `WebAnalysisResult`. 사진 최대 5장·각 10MB, 동영상 1개·30MB·60초 |
 | `GET /api/v1/web/search/web?query=…` | 공개 웹 검색어 | 웹 결과, 검색 상태, 실패한 검색 엔진 |
 | `GET /api/v1/web/search/images?query=…&limit=5` | 공개 이미지 검색어 | 원본과 이미지 URL이 있는 검색 후보 |
 | `GET /api/v1/web/search/products?query=…&limit=5` | 공개 공구 또는 부품 이름 | 기존 온라인 구매 후보 |
+| `POST /api/v1/web/search/nearby` | `query`, 선택적인 `scope`, `home_id`, `location`, `radius_m` | 일반 채팅용 카카오 주변 판매점과 수리업체 결과 |
 | `GET /api/v1/web/user/context` | 현재 로그인한 사용자의 토큰 | 본인 프로필, 대표동네와 반경 |
 | `POST /api/v1/web/as/nearby` | 완료된 **기존 Market 분석**의 `analysis_id`와 연관된 `home_id` | `nearby-as-places`의 `internal`, `external`, `warning` |
 
 채팅의 단독 날짜·시간 질문은 Core의 `WM_AI_TIMEZONE`에 맞춰 답합니다. 기본값은 `Asia/Seoul`입니다. JSON과 NDJSON의 `done`에 `done_reason: "system_time"`이 오면 기존 `answer`를 표시하면 됩니다. 날짜, 요일, 남은 일수의 응답 형식과 Windows 검증 명령은 [Core 실행 문서](../README.md#날짜와-시간)에 있습니다.
 
 뉴스, 날씨 등 최신 정보의 시점을 확인하지 못하면 `done_reason: "freshness_unverified"`와 확인 가능한 범위를 설명하는 `answer`가 옵니다. 화면에서 검색 상태를 표시할 때는 기존 `search_status`, `search_used`, `sources`를 사용합니다.
+
+### 채팅 도구 결과
+
+JSON 응답과 NDJSON의 `done`은 동일한 `tools` 객체를 제공합니다. 텍스트 본문은 기존 `answer`를 사용합니다. 구조화된 카드와 검색 실패 이유는 다음 필드에서 읽습니다.
+
+| 필드 | 내용 |
+| --- | --- |
+| `tools.news.articles[]` | 제목, 요약, `publisher`, 원문 `url`, `source_id`, `publication_date`, `published_at`, `edition_date`, `event_date` |
+| `tools.news.status` | `requested_date`는 요청 날짜 자료, `latest_available`은 당일 자료가 없어 찾은 최근 자료, `recent`는 날짜를 지정하지 않은 최근 검색, `unavailable`은 날짜를 확인할 수 있는 결과 없음 |
+| `tools.weather` | 기상청 출처, 지역, 관측 시각과 기온, 일 최저·최고 **예보**와 발표 시각, 시간대별 예보 시각과 강수 확률 |
+| `tools.nearby` | 검색 위치 유형, 반경, 실제 검색 업종, 결과 상태, 거리순 공개 업체 정보 |
+| `tools.calculations[]` | `operation`, `status`, 계산 설명 `answer`, 결과 `values`, 선택적인 `error_code` |
+| `tools.runs[]` | 실제 실행한 도구 이름, 상태, 밀리초 단위 소요 시간 |
+| `repair_result.procedure_status` | `reviewed`는 검토 가이드, `validated`는 검증된 생성 안내, `validation_failed`는 안전한 절차 검증 실패 |
+| `repair_result.applicability`, `validation_failure_codes` | 가이드 사용 조건과 실패한 서버 검증의 코드 |
+
+뉴스에서 `publication_date`와 `edition_date`는 요청 날짜에 해당하는지 표시하는 데 사용합니다. `event_date`는 요약에 행사일이나 발생일이 명시된 경우에만 채워집니다. `latest_available` 카드에는 각 자료에 실제로 표시된 날짜를 함께 표시합니다. `tools.weather.status`가 `partial`이면 있는 관측 및 예보 필드를 표시하고, `unconfigured`, `location_required`, `unavailable`에는 `answer` 또는 해당 상태를 표시합니다.
+
+검토 가이드의 사진은 `images[].origin="reviewed_guide"`로 전달됩니다. 사진 카드 표시는 `images` 배열을 기준으로 하며 `image_search_used`는 SearXNG 이미지 검색 결과에 해당합니다. `repair_result.repair_steps[].image_ids`를 같은 응답의 `images[].id`로 연결합니다. 같은 제조사 원문은 `repair_result.sources`의 링크를 한 번 표시합니다.
+
+### 계산과 미완료 응답 표시
+
+단독 계산은 JSON 또는 NDJSON의 `done`으로 `done_reason: "calculation"`을 반환합니다. 복합 질문에서는 `answer`와 `tools.calculations`가 함께 전달됩니다. 카드의 계산값은 `values`에서 읽습니다. 소수 결과는 자릿수를 보존하는 문자열이고 일수와 자재 개수는 정수입니다. `invalid`, `limit_exceeded`에서는 오류 설명을 표시합니다.
+
+`completion_status: "incomplete"`에는 기존 `answer`와 중단 안내가 포함됩니다. `done_reason`은 반복 중단이면 `repetition`, 모델 출력 한도이면 `length`입니다. `done`은 NDJSON의 종료 이벤트이므로 화면에서 정상 완료 여부를 정할 때 `completion_status`를 사용합니다. 미완료 본문은 `부분 응답`으로 표시하고 다음 질문의 대화 이력을 조립할 때 제외합니다. 이전 서버의 응답에서 `completion_status`를 받지 못하면 기존 종료 처리를 적용할 수 있습니다.
+
+### 일반 채팅의 주변 검색
+
+사용자가 선택한 집이 있으면 `home_id`를 전달합니다. `우리 집` 요청에서 집을 선택하지 않았다면 Core가 본인 소유의 기본 집을 조회합니다. 질문에 명시한 지역이 가장 우선하며, `내 주변` 요청은 사용자가 동의한 `current` 좌표를 사용합니다. 현재 위치가 없으면 지역 또는 위치를 다시 선택하도록 안내합니다.
+
+업체 카드만 갱신할 때는 인증된 `POST /api/v1/web/search/nearby`를 사용할 수 있습니다. `scope`는 `home`, `current`, `area` 중 하나이며 질문에서 기준을 선택할 수 있으면 생략할 수 있습니다.
+
+```json
+{
+  "query": "샤워기 호스 판매점",
+  "scope": "area",
+  "location": {"source": "selected_region", "address": "부산 기장읍"},
+  "radius_m": 3000
+}
+```
+
+응답 `places[]`에 `name`, `category`, `distance_m`, `address`, `phone`, `latitude`, `longitude`, `place_url`이 들어갑니다. `distance_m`은 직선거리입니다. `phone`, `place_url`은 제공된 공개 정보가 있을 때 표시합니다. `location_required`, `unconfigured`, `no_results`, `partial`, `unavailable`로 위치, 서버 설정, 후보 수, 일부 호출 실패, 제공자 연결 상태를 확인할 수 있습니다.
+
+Core는 집의 좌표를 본인 JWT와 RLS가 적용된 `user_homes` 조회에서 가져옵니다. 결과에는 공개 업체의 주소와 좌표가 들어갑니다. `/api/v1/web/as/nearby`는 완료된 본인 분석과 그 분석의 집을 검증하는 기존 Market 경로를 사용합니다.
+
+### 전문 분석 응답
 
 전문 분석의 `status`는 `completed`, `needs_more_info`, `limited`, `emergency`, `failed`입니다. 상세 검증 소진은 HTTP 200 `limited`에 진단, 원인 후보와 안전한 대응을 담습니다. 지원 가능한 조치가 부족하면 `recommended_action`을 `expert_required`로 돌리되 `diagnostics.difficulty`의 진단 추정치와 `diagnostics.manual_status=unavailable`을 별도로 표시합니다. 모델 호출 자체가 실패하면 HTTP 오류와 함께 `status=failed`, `error` 및 수집한 진단 정보가 옵니다. 인증·입력 검증 오류는 Core의 공통 오류 형식을 사용합니다.
 

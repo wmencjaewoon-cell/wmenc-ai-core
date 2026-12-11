@@ -123,6 +123,9 @@ class RepairResult(RepairData):
     difficulty: Difficulty
     recommended_action: RepairAction
     analysis_status: Literal["complete", "limited", "unavailable"] = "complete"
+    procedure_status: Literal["reviewed", "validated", "validation_failed"] | None = None
+    validation_failure_codes: list[str] = Field(default_factory=list)
+    applicability: list[str] = Field(default_factory=list)
     hazards: list[RepairHazard] = Field(default_factory=list)
     safe_checks: list[str] = Field(default_factory=list)
     tools: list[RepairItem] = Field(default_factory=list)

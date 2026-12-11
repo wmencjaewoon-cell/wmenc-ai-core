@@ -1,0 +1,229 @@
+import json
+import unittest
+from datetime import datetime
+from unittest.mock import patch
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from app.config import Settings
+from app.main import app
+from app.news import parse_official_press
+from app.schemas import SearchSource
+from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
+
+HOME = UUID("8e0af108-e142-43fb-964a-802fa1e881a1")
+CLOCK = datetime(2026, 12, 10, 14, 38, tzinfo=ZoneInfo("Asia/Seoul"))
+
+
+class NewsSourceTests(unittest.TestCase):
+    def test_policy_list_reads_only_labeled_ministry_publication_dates_and_real_article_ids(self):
+        row = (
+            '<a href="/briefing/pressReleaseView.do?newsId=123&amp;startDate=2025-12-10">'
+            '<span class="text"><strong>건축 포럼 개최일 2026-12-11</strong><span class="lead">요약</span>'
+            '<span class="source"><span>2026-12-09</span><span>국토교통부</span></span></span></a>'
+        )
+        entries = parse_official_press(row + row.replace("국토교통부", "다른 발행처"))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].published_date, "2026-12-09")
+        self.assertEqual(entries[0].url, "https://www.korea.kr/briefing/pressReleaseView.do?newsId=123")
+
+
+class ChatToolTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.transport_log = []
+        self.news_queries = []
+        self.model_calls = []
+        self.home_owner = _USER_A
+        self.home_exists = True
+        self.kma_code = "00"
+        self.kma = []
+        self.kakao = []
+        self.news_hits = []
+        self.home_queries = []
+        self.settings = Settings(
+            OLLAMA_BASE_URL="http://ollama.test", SEARXNG_BASE_URL="http://searx.test", PRODUCT_SEARCH_ENABLED=False,
+            IMAGE_SEARCH_ENABLED=False, KMA_SERVICE_KEY="sample+weather/key=", KAKAO_REST_API_KEY="sample-kakao-key",
+            SUPABASE_URL=_ORIGIN, SUPABASE_PUBLISHABLE_KEY=_PUBLISHABLE, SUPABASE_ENABLED=True,
+            WM_AI_WEB_TEST_ENABLED=True, WM_AI_WEB_ALLOW_ALL_USERS=True,
+        )
+        actual_client = httpx.AsyncClient
+
+        def factory(**kwargs):
+            return actual_client(transport=httpx.MockTransport(self.external), **kwargs)
+
+        self.enterContext(patch("app.main.load_settings", return_value=self.settings))
+        self.enterContext(patch.object(httpx, "AsyncClient", side_effect=factory))
+        self.enterContext(patch("app.system_context.datetime")).now.return_value = CLOCK
+        await self.enterAsyncContext(app.router.lifespan_context(app))
+        self.http = await self.enterAsyncContext(actual_client(base_url="http://127.0.0.1", transport=httpx.ASGITransport(app=app)))
+        self.auth = bearer(token_for(_USER_A))
+
+    def external(self, request: httpx.Request) -> httpx.Response:
+        host, path = request.url.host, request.url.path
+        params = dict(request.url.params)
+        self.transport_log.append((host, path))
+        if host == "apis.data.go.kr":
+            return self.weather_stub(path, params)
+        if host == "dapi.kakao.com":
+            self.assertEqual(request.headers["Authorization"], "KakaoAK sample-kakao-key")
+            return self.places_stub(path, params)
+        if host == httpx.URL(_ORIGIN).host:
+            self.assertEqual(request.headers["Authorization"], self.auth["Authorization"])
+            if path == "/auth/v1/user":
+                return httpx.Response(200, json={"id": _USER_A, "role": "authenticated"})
+            self.assertEqual((path, request.method), ("/rest/v1/user_homes", "GET"))
+            self.home_queries.append(params)
+            if not self.home_exists:
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[{"id": str(HOME), "user_id": self.home_owner, "is_default": True,
+                                             "latitude": 35.22, "longitude": 129.22}])
+        if host == "searx.test":
+            self.news_queries.append(params)
+            return httpx.Response(200, json={"results": self.news_hits, "unresponsive_engines": [["bing news", "parsing error"]]})
+        self.assertEqual(host, "ollama.test")
+        self.model_calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": "test", "done": True, "done_reason": "stop",
+                                         "message": {"role": "assistant", "content": "[[1]]\n"}})
+
+    def weather_stub(self, path, params):
+        self.assertEqual(params.pop("serviceKey"), "sample+weather/key=")
+        self.kma.append((path.rsplit("/", 1)[-1], params))
+        body = {"header": {"resultCode": self.kma_code}}
+        if self.kma_code == "00":
+            common = {"baseDate": params["base_date"], "baseTime": params["base_time"], "nx": 98, "ny": 76}
+            if path.endswith("getUltraSrtNcst"):
+                items = [{**common, "category": key, "obsrValue": val} for key, val in {"T1H": "11.2", "REH": "68", "PTY": "1"}.items()]
+            else:
+                values = {"TMP": "12", "POP": "80", "PTY": "1", "SKY": "4", "TMX": "13"}
+                if params["base_time"] == "0200":
+                    values["TMN"] = "4"
+                items = [{**common, "fcstDate": "20261210", "fcstTime": "1500", "category": key, "fcstValue": val}
+                         for key, val in values.items()]
+            body["body"] = {"items": {"item": items}}
+        return httpx.Response(200, json={"response": body})
+
+    def places_stub(self, path, params):
+        self.kakao.append((path, params))
+        if path.endswith("address.json"):
+            return httpx.Response(200, json={"documents": [{"x": "129.22", "y": "35.22"}]})
+        place = {"id": "local-1", "place_name": "시험 철물상", "x": "129.221", "y": "35.221",
+                 "road_address_name": "공개 업체 주소", "phone": "051-555-0100", "place_url": "http://place.map.kakao.com/123",
+                 "category_name": "가정,생활 > 철물"}
+        noise = {**place, "id": "noise-2", "place_name": "철물 카페", "category_name": "음식점 > 카페"}
+        outside = {**place, "id": "noise-3", "x": "129.6"}
+        return httpx.Response(200, json={"documents": [place, noise, outside]})
+
+    async def chat(self, question, *, headers=None, **options):
+        endpoint = "/api/v1/web/chat" if headers else "/api/v1/chat"
+        return await self.http.post(endpoint, headers=headers, json={"messages": [{"role": "user", "content": question}], **options})
+
+    async def test_busan_observation_and_forecast_take_precedence_over_passed_position(self):
+        reply = await self.chat("부산 날씨 알려줘.", location={"source": "current", "consent": True, "latitude": 37.3, "longitude": 127.2})
+        data = reply.raise_for_status().json()
+        result = data["tools"]["weather"]
+        self.assertEqual(result["status"], "success")
+        self.assertEqual((result["minimum_c"], result["maximum_c"]), (4, 13))
+        self.assertEqual(result["observation"]["observed_at"], "2026-12-10T14:00:00+09:00")
+        self.assertEqual(result["observation"]["temperature_c"], 11.2)
+        self.assertEqual(result["forecasts"][0]["precipitation_probability_percent"], 80)
+        self.assertEqual({params["nx"] for _, params in self.kma}, {"98"})
+        self.assertEqual({params["ny"] for _, params in self.kma}, {"76"})
+        self.assertEqual(len(self.kma), 3)
+        self.assertIn("강수 확률 80%", data["answer"])
+        self.assertFalse(self.news_queries or self.model_calls or self.kakao)
+        self.assertNotIn("sample", reply.text)
+
+    async def test_weather_credentials_failure_cannot_invent_a_forecast(self):
+        self.kma_code = "30"
+        data = (await self.chat("부산 날씨 알려줘.", web_search="off")).raise_for_status().json()
+        self.assertEqual(data["tools"]["weather"]["errors"], ["kma_credentials", "kma_credentials"])
+        self.assertEqual(data["done_reason"], "freshness_unverified")
+        self.assertNotIn("°C", data["answer"])
+        self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_construction_news_fallback_separates_publication_and_event_and_deduplicates(self):
+        self.news_hits = [{"title": "건축 포럼 2026년 12월 10일 개최", "content": "발행 여부를 확인할 날짜가 없습니다.",
+                           "url": "https://news.example.com/event-only"}]
+        one = SearchSource(id=1, title="녹색 건축 포럼", content="개최일 2026년 12월 10일, 사례를 발표합니다.",
+                           url="https://www.molit.go.kr/news/1", published_date="Wed, 09 Dec 2026 09:00:00 GMT")
+        duplicate = one.model_copy(update={"url": "https://www.molit.go.kr/news/2"})
+        with (patch("app.news._official_feed", return_value=[one, duplicate]), patch("app.news._official_press", return_value=[])):
+            data = (await self.chat("오늘 건축 뉴스 알려줘.")).raise_for_status().json()
+        news = data["tools"]["news"]
+        self.assertEqual(news["status"], "latest_available")
+        self.assertEqual(news["requested_date"], "2026-12-10")
+        self.assertEqual(news["failed_engines"], ["bing news"])
+        self.assertEqual(len(news["articles"]), 1)
+        self.assertEqual(news["articles"][0]["publication_date"], "2026-12-09")
+        self.assertEqual(news["articles"][0]["event_date"], "2026-12-10")
+        self.assertEqual(news["articles"][0]["publisher"], "국토교통부")
+        self.assertIn("2026-12-09", data["answer"])
+        self.assertEqual([q["categories"] for q in self.news_queries], ["news", "news,general"])
+        self.assertEqual(len(self.model_calls), 1)
+
+    async def test_reviewed_hose_photos_link_to_distinct_steps_without_a_model_call(self):
+        reply = (await self.chat("샤워기 호스 교체 방법을 사진과 함께 알려줘.", stream=True)).raise_for_status()
+        *deltas, done = [json.loads(line) for line in reply.text.splitlines()]
+        self.assertEqual(done["answer"], "".join(delta["content"] for delta in deltas))
+        report = done["repair_result"]
+        self.assertEqual(report["procedure_status"], "reviewed")
+        self.assertTrue(report["applicability"] and report["stop_conditions"] and report["sources"])
+        self.assertEqual(len(report["repair_steps"]), 7)
+        self.assertEqual(len({image["image_url"] for image in done["images"]}), 3)
+        self.assertEqual({image["content_verification"] for image in done["images"]}, {"reviewed"})
+        self.assertEqual({image_id for step in report["repair_steps"] for image_id in step["image_ids"]}, {1, 2, 3})
+        self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_reviewed_door_replacement_remains_conditional(self):
+        data = (await self.chat("방문 손잡이 교체 방법 알려줘.")).raise_for_status().json()
+        self.assertEqual(data["done_reason"], "reviewed_guide")
+        self.assertIn("문을 연 채 작동 시험", data["answer"])
+        self.assertIn("방화문", data["answer"])
+        self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_default_home_lookup_enforces_owner_and_uses_only_provider_keywords(self):
+        data = (await self.chat("우리 집 주변 철물점 찾아줘.", headers=self.auth)).raise_for_status().json()
+        nearby = data["tools"]["nearby"]
+        self.assertEqual(nearby["location_source"], "home")
+        self.assertEqual(nearby["status"], "success")
+        self.assertEqual(self.home_queries[0]["is_default"], "eq.true")
+        self.assertEqual(self.home_queries[0]["user_id"], f"eq.{_USER_A}")
+        self.assertNotIn("address", self.home_queries[0]["select"])
+        self.assertEqual([place["name"] for place in nearby["places"]], ["시험 철물상"])
+        self.assertEqual(nearby["places"][0]["place_url"], "https://place.map.kakao.com/123")
+        self.assertEqual([params["query"] for _, params in self.kakao], ["철물점"])
+        self.assertNotIn("35.22", data["answer"])
+        self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_selected_home_belongs_to_authenticated_user_and_never_calls_legacy_edge(self):
+        self.home_owner = _USER_B
+        reply = await self.http.post("/api/v1/web/search/nearby", headers=self.auth,
+                                     json={"query": "철물점", "scope": "home", "home_id": str(HOME)})
+        self.assertEqual(reply.status_code, 403)
+        self.assertEqual(self.home_queries[0]["id"], f"eq.{HOME}")
+        self.assertFalse(self.kakao)
+        self.assertNotIn("nearby-as-places", str(self.transport_log))
+
+    async def test_current_position_needs_consent_and_typed_region_has_precedence(self):
+        location = {"source": "current", "consent": False, "latitude": 37.3, "longitude": 127.2}
+        data = (await self.chat("내 주변 철물점 찾아줘.", headers=self.auth, location=location)).raise_for_status().json()
+        self.assertEqual(data["tools"]["nearby"]["status"], "location_required")
+        self.assertFalse(self.kakao or self.home_queries)
+        data = (await self.chat("부산 기장읍 철물점 찾아줘.", headers=self.auth, location={**location, "consent": True})).raise_for_status().json()
+        self.assertEqual(data["tools"]["nearby"]["area"], "부산 기장읍")
+        self.assertEqual(self.kakao[0][1]["query"], "부산 기장읍")
+        self.assertEqual(self.kakao[1][1]["x"], "129.22")
+        self.assertFalse(self.home_queries)
+
+    async def test_compound_guide_and_nearby_run_without_sending_private_values_to_model(self):
+        reply = (await self.chat("샤워기 호스 교체 방법을 사진과 함께 알려줘. 그리고 샤워기 호스를 살 수 있는 주변 가게 찾아줘.",
+                                 headers=self.auth, home_id=str(HOME), stream=True)).raise_for_status()
+        *deltas, done = [json.loads(line) for line in reply.text.splitlines()]
+        self.assertEqual(done["done_reason"], "reviewed_guide")
+        self.assertEqual(done["answer"], "".join(item["content"] for item in deltas))
+        self.assertIn("시험 철물상", done["answer"])
+        self.assertEqual(done["tools"]["nearby"]["queries"], ["수도 자재점", "욕실용품점"])
+        self.assertEqual({item["name"] for item in done["tools"]["runs"]}, {"repair_procedure", "nearby"})
+        self.assertFalse(self.model_calls)

@@ -61,6 +61,7 @@ router.add_api_route("/chat", api.chat, methods=["POST"], response_model=ChatRes
 router.add_api_route("/search/web", api.search_web, methods=["GET"], responses=api.SEARCH_ERROR_RESPONSES)
 router.add_api_route("/search/images", api.search_images, methods=["GET"], responses=api.SEARCH_ERROR_RESPONSES)
 router.add_api_route("/search/products", api.search_products, methods=["GET"], responses=api.SEARCH_ERROR_RESPONSES)
+router.add_api_route("/search/nearby", api.search_nearby, methods=["POST"], summary="웹 채팅의 주변 판매점·수리업체 검색")
 router.add_api_route("/user/context", user_context, methods=["GET"], summary="웹 테스트의 본인 사용자 정보")
 
 

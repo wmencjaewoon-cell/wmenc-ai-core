@@ -1,20 +1,26 @@
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, replace
-from typing import Annotated
+from contextlib import aclosing
+from dataclasses import dataclass, field, replace
+from time import monotonic
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
+from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
 from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
+from app.calculation import Calculations, plan_calculations
 from app.chat_intent import analyze_question
-from app.date_time import date_time_answer
 from app.errors import ApiError
 from app.fresh_search import fresh_search
 from app.grounded_answer import GroundedAnswer
 from app.image_search import prepare_image_search
+from app.nearby import NearbySearchRequest, nearby_answer, requests_home
+from app.news import news_notice
 from app.ollama import OllamaChat, OllamaClient
 from app.product_catalog import purchase_is_local, wants_purchase
 from app.product_schema import ProductSearchMetadata, ProductSearchResponse
@@ -32,6 +38,7 @@ from app.prompts import (
 )
 from app.repair_followup import read_selection
 from app.repair_schema import RepairResult
+from app.repetition import RepetitionGuard
 from app.schemas import (
     AssistantMessage,
     ChatRequest,
@@ -48,8 +55,12 @@ from app.schemas import (
 from app.search_query import MAX_QUERY_LENGTH, explicit_web_search, local_only
 from app.searxng import SearXNGClient
 from app.system_context import SystemContext
-from app.user_api import AUTH_RESPONSES, OptionalUserSession
+from app.supabase import SupabaseSession
+from app.tool_execution import ToolExecution, ToolServices, plan_tools
+from app.tool_schema import NearbyResult, ToolResults
+from app.user_api import AUTH_RESPONSES, OptionalUserSession, require_session
 from app.user_context_chat import context_answer
+from app.weather import weather_answer
 from app.web_search import prepare_web_search, search_evidence
 from app.work_guidance import SAFETY_PROMPTS
 
@@ -72,17 +83,28 @@ async def get_analysis(request: Request) -> AnalysisPipeline:
     return request.app.state.analysis
 
 
+async def get_tool_services(request: Request) -> ToolServices:
+    return request.app.state.tools
+
+
 Ollama = Annotated[OllamaClient, Depends(get_ollama)]
 Search = Annotated[SearXNGClient, Depends(get_search)]
 Products = Annotated[ProductSearchService, Depends(get_products)]
 SpecializedAnalysis = Annotated[AnalysisPipeline, Depends(get_analysis)]
+Tools = Annotated[ToolServices, Depends(get_tool_services)]
 OLLAMA_ERROR_RESPONSES = {
     502: {"model": ErrorResponse, "description": "Ollama 응답 오류"},
     503: {"model": ErrorResponse, "description": "Ollama 서버 사용 불가"},
     504: {"model": ErrorResponse, "description": "Ollama 타임아웃"},
 }
 NDJSON = "application/x-ndjson"
-_ANSWER_TOKEN_LIMITS = {"symptom": 450, "repair": 720, "visual": 280, "design": 280, "appearance": 360}
+_ANSWER_TOKEN_LIMITS = {"conversation": 768, "web": 1400, "symptom": 450, "repair": 720, "visual": 480, "design": 960, "appearance": 512}
+_LONG_ANSWER = re.compile(r"코드|스크립트|프로그램|정규식|구현|표로|비교\s*표|상세히|자세히|상세\s*설명|\b(?:source code|full code|table)\b", re.I)
+_EARLY_END_NOTICE = {
+    "repetition": "**답변 중단** · 같은 내용이 반복되어 생성을 중단했습니다. 위 내용은 완성된 답변이 아닙니다.",
+    "length": "**답변 중단** · 모델의 출력 한도에 도달했습니다. 위 내용은 완성된 답변이 아닙니다.",
+}
+CompletionStatus = Literal["complete", "incomplete"]
 SEARCH_ERROR_RESPONSES = {
     400: {"model": ErrorResponse, "description": "공개 검색에 사용할 수 없는 검색어"},
     502: {"model": ErrorResponse, "description": "검색 서버 또는 외부 엔진 응답 오류"},
@@ -96,12 +118,18 @@ class PreparedResponse:
     stream: bool
     search: SearchMetadata
     images: ImageSearchMetadata
+    tools: ToolResults | None = field(default=None, kw_only=True)
+    supplement: str = field(default="", kw_only=True)
 
     def fields(self) -> dict[str, object]:
         return {
             **self.search.model_dump(mode="json", by_alias=True),
             **self.images.model_dump(mode="json", by_alias=True),
+            "tools": self.tools.model_dump(mode="json") if self.tools is not None else None,
         }
+
+    def with_supplement(self, answer: str) -> str:
+        return "\n\n".join(part for part in (answer, self.supplement) if part)
 
 
 @dataclass(slots=True)
@@ -109,6 +137,16 @@ class PreparedChat(PreparedResponse):
     generation: OllamaChat
     answer_filter: GroundedAnswer
     products: asyncio.Task[ProductSearchMetadata]
+    execution: ToolExecution
+    started: float
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedChat:
+    model: str
+    reason: str | None
+    status: CompletionStatus
+    answer: str
 
 
 @dataclass(slots=True)
@@ -118,14 +156,27 @@ class PreparedRepair(PreparedResponse):
     evidence: str
     excerpts: dict[int, str]
     products: ProductSearchService
+    search_client: SearXNGClient
+    execution: ToolExecution
+    procedure: ReviewedProcedure | None = None
 
     async def complete(self) -> RepairCompletion:
-        return await self.analysis.for_chat(self.context, self.search, self.images, self.evidence, self.excerpts)
+        if self.procedure is not None:
+            body = self.context.body
+            completion = await self.execution.run("repair_procedure", lambda: complete_procedure(
+                self.procedure, self.analysis.guides, self.search_client,
+                include_images=body.image_search == "on" or (body.image_search == "auto" and self.context.question.visual),
+            ), lambda _: "reviewed")
+            self.images = completion.guide_images or self.images
+            return completion
+        return await self.execution.run("repair_analysis", lambda: self.analysis.for_chat(
+            self.context, self.search, self.images, self.evidence, self.excerpts,
+        ), lambda result: result.result.procedure_status or result.result.analysis_status)
 
     async def find_products(self, report: RepairResult) -> ProductSearchMetadata:
-        return await self.products.for_chat(
+        return await self.execution.run("product_search", lambda: self.products.for_chat(
             self.context.body.product_search, self.context.question.text, history=self.context.user_turns, report=report,
-        )
+        ), lambda result: result.product_search_status)
 
 
 @dataclass(slots=True)
@@ -196,11 +247,22 @@ async def search_products(
     return await products.search_direct(query, limit)
 
 
+@router.post("/api/v1/search/nearby", summary="본인 집 또는 지정한 공개 위치 주변의 판매점·수리업체 검색",
+             responses=AUTH_RESPONSES)
+async def search_nearby(
+    payload: NearbySearchRequest, response: Response, tools: Tools, session: Annotated[SupabaseSession, Depends(require_session)],
+) -> NearbyResult:
+    response.headers.update({"Cache-Control": "no-store", "Vary": "Authorization"})
+    return await tools.nearby.search(payload, session)
+
+
 async def open_chat(
     body: ChatRequest, ollama: Ollama, search: Search, products: Products, user: OptionalUserSession,
-    analysis: SpecializedAnalysis,
+    analysis: SpecializedAnalysis, tools: Tools,
 ) -> AsyncIterator[PreparedChat | PreparedRepair | PreparedText]:
+    started = monotonic()
     system_context = SystemContext.capture(ollama.settings.system_timezone)
+    execution = ToolExecution()
     question = analyze_question(body.messages)
     selection = None
     if body.clarification_answer is not None:
@@ -212,22 +274,68 @@ async def open_chat(
             risk=question.risk or prior.risk, web=question.web if question.intent == "repair" else False,
         )
 
-    if selection is None and (clock_answer := date_time_answer(question.text, system_context)) is not None:
-        yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
-                           clock_answer, ProductSearchMetadata(), "system_time")
-        return
+    calculations = Calculations()
+    if selection is None:
+        calculations = plan_calculations(body.messages[-1].content, system_context)
+        if calculations.results:
+            execution.results.calculations = list(calculations.results)
+            clock_only = all(result.operation == "date_time" for result in calculations.results)
+            status = next((result.status for result in calculations.results if result.status != "success"), "success")
+            execution.record("date_time" if clock_only else "calculation", status, started)
+            if not calculations.remainder:
+                yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                                   calculations.answer, ProductSearchMetadata(), "system_time" if clock_only else "calculation",
+                                   tools=execution.results)
+                return
 
     repair = repair_context(body, question, selection, system_context) if is_repair_question(question, selection) else None
+    restricted = bool(question.risk or (repair and repair.hazards))
+    plan = plan_tools(question, system_context, repair=bool(repair), restricted=restricted)
     private_answer = await context_answer(
-        question.text, body.location, user, allow_local=not (question.risk or (repair and repair.hazards)),
+        question.text, body.location, user, allow_local=plan.nearby and not tools.nearby.enabled
+        and body.home_id is None and not requests_home(question.text),
     )
     if private_answer is not None:
         text, reason = private_answer
+        if reason == "location_context":
+            execution.results.nearby = NearbyResult(status="unconfigured", errors=["kakao_unconfigured"])
+        execution.record("user_context", reason, started)
         yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
-                           text, ProductSearchMetadata(), reason)
+                           text, ProductSearchMetadata(), reason, tools=execution.results, supplement=calculations.answer)
         return
 
-    freshness = fresh_search(question.text, system_context) if not (repair or question.risk or question.company) else None
+    procedure = select_procedure(repair, analysis.guides, ollama.settings.ollama_model) if repair else None
+    freshness = plan.freshness
+    supplements = [calculations.answer] if calculations.results else []
+    if plan.weather and not local_only(question.text):
+        weather = await execution.run("weather", lambda: tools.weather.report(question.text, body.location, system_context),
+                                      lambda result: result.status)
+        execution.results.weather = weather
+        other = fresh_search(question.text, system_context, include_weather=False)
+        if other is not None and other.topic == "news":
+            freshness = other
+            supplements.append(weather_answer(weather))
+        elif weather.status in {"success", "partial", "location_required"}:
+            if not plan.nearby and not repair:
+                yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                                   weather_answer(weather), ProductSearchMetadata(), "weather", tools=execution.results,
+                                   supplement="\n\n".join(supplements))
+                return
+            freshness = None
+            supplements.append(weather_answer(weather))
+
+    if plan.nearby:
+        nearby = await execution.run("nearby", lambda: tools.nearby.search(
+            NearbySearchRequest(query=question.text[:4000], location=body.location, home_id=body.home_id), user,
+        ), lambda result: result.status)
+        execution.results.nearby = nearby
+        if not repair and freshness is None:
+            yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                               nearby_answer(nearby), ProductSearchMetadata(), "nearby_search", tools=execution.results,
+                               supplement="\n\n".join(supplements))
+            return
+        supplements.append(nearby_answer(nearby))
+    supplement = "\n\n".join(supplements)
     if freshness is not None:
         question = replace(question, web=True, needs_facts=True)
     purchasing = bool(
@@ -242,43 +350,63 @@ async def open_chat(
         search_body = body.model_copy(update={"web_search": "off", "image_search": "off"})
     elif repair and (question.web is None or repair.needs_issue_area):
         question = replace(question, web=False)
-    web_task = asyncio.create_task(prepare_web_search(
+    if procedure is not None:
+        search_body = search_body.model_copy(update={"image_search": "off"})
+        if body.web_search == "auto":
+            question = replace(question, web=False)
+    web_task = asyncio.create_task(execution.run("web_search", lambda: prepare_web_search(
         search_body, question, search, ollama, system_context=system_context, freshness=freshness,
-    ))
-    image_task = asyncio.create_task(prepare_image_search(search_body, question, search))
+    ), lambda result: result[0].search_status))
+    image_task = asyncio.create_task(execution.run("image_search", lambda: prepare_image_search(search_body, question, search),
+                                                 lambda result: result.image_search_status))
     try:
-        metadata, images = await asyncio.gather(web_task, image_task)
+        (metadata, news), images = await asyncio.gather(web_task, image_task)
     finally:
         for task in (web_task, image_task):
             if not task.done():
                 task.cancel()
         await asyncio.gather(web_task, image_task, return_exceptions=True)
 
-    restricted = question.risk or (repair and repair.hazards)
+    execution.results.news = news
     evidence, excerpts = ("", {}) if restricted else search_evidence(metadata, ollama.settings.ollama_num_ctx)
     if metadata.search_used and not excerpts:
         metadata = metadata.model_copy(update={"search_used": False})
     if repair:
-        yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products)
+        yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products, search,
+                             execution, procedure, tools=execution.results, supplement=supplement)
         return
     if freshness is not None and not excerpts:
+        weather = execution.results.weather
+        answer = freshness.limitation()
+        if freshness.topic == "weather" and weather and weather.status in {"unconfigured", "unavailable"}:
+            answer = weather_answer(weather) + "\n\n" + answer
         yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model,
-                           freshness.limitation(), ProductSearchMetadata(), "freshness_unverified")
+                           answer, ProductSearchMetadata(), "freshness_unverified",
+                           tools=execution.results, supplement=supplement)
         return
 
     user_turns = [message.content for message in body.messages if message.role == "user"]
     if purchasing:
-        listings = await products.for_chat(body.product_search, question.text, history=user_turns)
+        listings = await execution.run("product_search", lambda: products.for_chat(body.product_search, question.text, history=user_turns),
+                                       lambda result: result.product_search_status)
         answer = ("온라인으로 구매할 후보를 검색할 수 있습니다. 방문 구매처는 판매점의 위치와 재고를 확인해 주세요."
                   if purchase_is_local(question.text) else purchase_answer(listings))
-        yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model, answer, listings, "product_search")
+        yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model, answer, listings, "product_search",
+                           tools=execution.results, supplement=supplement)
         return
 
     prompts = [WM_AI_SYSTEM_PROMPT]
+    model_body = body.model_copy(update={"stream": True})
+    if calculations.results:
+        prompts.append(calculations.system_prompt())
+        last = body.messages[-1].model_copy(update={"content": calculations.remainder})
+        model_body = model_body.model_copy(update={"messages": [*body.messages[:-1], last]})
     if excerpts:
         prompts.append(WEB_SEARCH_EVIDENCE_PROMPT)
         if freshness is not None:
             prompts.append(FRESH_SEARCH_EVIDENCE_PROMPT)
+        if news and news.status == "latest_available":
+            prompts.append("요청 날짜에 게시된 기사 대신 최근 자료가 제공됐습니다. 이를 요청 날짜의 뉴스라고 표현하지 마세요.")
     elif question.needs_facts or (metadata.search_status != "skipped" and not question.visual):
         prompts.append(WEB_SEARCH_NO_EVIDENCE_PROMPT)
     if question.work:
@@ -300,24 +428,31 @@ async def open_chat(
         prompts.append(f"이번 검색으로 제공되는 참고 이미지는 {len(images.images)}개입니다.")
     filter_links = bool(question.visual or question.needs_facts or metadata.search_status != "skipped"
                         or images.image_search_status != "skipped")
-    num_predict = 240 if question.company else _ANSWER_TOKEN_LIMITS.get(question.intent)
-    product_task = asyncio.create_task(products.for_chat(
+    settings = ollama.settings
+    num_predict = min(settings.chat_max_tokens, _ANSWER_TOKEN_LIMITS.get(question.intent, settings.chat_max_tokens))
+    if question.company:
+        num_predict = min(240, num_predict)
+    elif _LONG_ANSWER.search(question.text) and not question.work:
+        num_predict = settings.chat_long_max_tokens
+    product_task = asyncio.create_task(execution.run("product_search", lambda: products.for_chat(
         "off" if question.company else body.product_search, question.text, history=user_turns,
-    ))
+    ), lambda result: result.product_search_status))
     try:
+        model_start = monotonic()
         async with ollama.open_chat(
-            body, system_prompt="\n\n".join(prompts), evidence=evidence,
+            model_body, system_prompt="\n\n".join(prompts), evidence=evidence,
             temperature=0.2 if excerpts or question.work or question.company or question.visual else None,
-            num_predict=num_predict, system_context=system_context,
+            num_predict=num_predict, repeat_penalty=settings.chat_repeat_penalty, system_context=system_context,
         ) as generation:
             yield PreparedChat(
                 stream=body.stream, search=metadata, images=images, generation=generation,
                 answer_filter=GroundedAnswer(
                     question, body.messages, excerpts, check_references=filter_links, image_count=len(images.images),
                     web_attempted=metadata.search_query is not None,
-                    freshness_notice=freshness.evidence_notice() if freshness is not None else "",
+                    freshness_notice=news_notice(news) if news and news.articles else freshness.evidence_notice() if freshness else "",
+                    calculated_answer=calculations.answer,
                 ),
-                products=product_task,
+                products=product_task, tools=execution.results, execution=execution, started=model_start, supplement=supplement,
             )
     finally:
         if not product_task.done():
@@ -331,25 +466,70 @@ def ndjson_line(data: dict[str, object]) -> str:
 
 def done_event(
     session: PreparedResponse, model: str, reason: str | None, answer: str, products: ProductSearchMetadata,
-    repair_result: RepairResult | None = None,
+    repair_result: RepairResult | None = None, *, completion_status: CompletionStatus = "complete",
 ) -> str:
     return ndjson_line({
         "type": "done", "model": model, "done_reason": reason, "answer": answer, **session.fields(),
+        "completion_status": completion_status,
         **products.model_dump(mode="json"),
         "repair_result": repair_result.model_dump(mode="json") if repair_result is not None else None,
     })
 
 
-async def chat_events(session: PreparedChat) -> AsyncIterator[str]:
+async def generated_chat(session: PreparedChat) -> AsyncIterator[str | CompletedChat]:
     answer_parts = []
+    guard = RepetitionGuard()
     try:
-        async for chunk in session.generation.chunks():
-            content = session.answer_filter.feed(chunk.message.content, final=chunk.done)
-            if content:
-                answer_parts.append(content)
-                yield ndjson_line({"type": "delta", "content": content})
-            if chunk.done:
-                yield done_event(session, chunk.model, chunk.done_reason, "".join(answer_parts), await session.products)
+        async with aclosing(session.generation.chunks()) as chunks:
+            async for chunk in chunks:
+                verified = guard.feed(chunk.message.content, final=chunk.done)
+                ended = chunk.done or guard.stopped
+                if ended:
+                    await session.generation.aclose()
+                content = session.answer_filter.feed(verified, final=ended)
+                if content:
+                    answer_parts.append(content)
+                    yield content
+                if ended:
+                    reason = "repetition" if guard.stopped else chunk.done_reason
+                    if reason == "max_tokens":
+                        reason = "length"
+                    session.execution.record("model", reason or "complete", session.started)
+                    answer = "".join(answer_parts)
+                    notice = _EARLY_END_NOTICE.get(reason or "")
+                    combined = session.with_supplement(answer)
+                    if notice:
+                        combined = "\n\n".join(part for part in (combined, notice) if part)
+                    if extra := combined[len(answer):]:
+                        yield extra
+                    yield CompletedChat(chunk.model, reason, "incomplete" if notice else "complete", combined)
+                    return
+    except ApiError as error:
+        session.execution.record("model", error.detail.code, session.started)
+        raise
+    finally:
+        await session.generation.aclose()
+
+
+async def generated_chat_products(session: PreparedChat, completion: CompletedChat) -> ProductSearchMetadata:
+    if completion.reason == "repetition":
+        if not session.products.done():
+            session.products.cancel()
+        result, = await asyncio.gather(session.products, return_exceptions=True)
+        return result if isinstance(result, ProductSearchMetadata) else ProductSearchMetadata()
+    return await session.products
+
+
+async def chat_events(session: PreparedChat) -> AsyncIterator[str]:
+    try:
+        async with aclosing(generated_chat(session)) as events:
+            async for event in events:
+                if isinstance(event, CompletedChat):
+                    products = await generated_chat_products(session, event)
+                    yield done_event(session, event.model, event.reason, event.answer, products,
+                                     completion_status=event.status)
+                else:
+                    yield ndjson_line({"type": "delta", "content": event})
     except ApiError as exc:
         yield ndjson_line({"type": "error", "error": exc.detail.model_dump()})
 
@@ -360,18 +540,20 @@ async def repair_events(session: PreparedRepair) -> AsyncIterator[str]:
         yield ndjson_line({"type": "delta", "content": notice})
     try:
         completion = await session.complete()
-        content = completion.answer.removeprefix(notice) if notice else completion.answer
+        answer = session.with_supplement(completion.answer)
+        content = answer.removeprefix(notice) if notice else answer
         if content:
             yield ndjson_line({"type": "delta", "content": content})
         products = await session.find_products(completion.result)
-        yield done_event(session, completion.model, completion.done_reason, completion.answer, products, completion.result)
+        yield done_event(session, completion.model, completion.done_reason, answer, products, completion.result)
     except ApiError as exc:
         yield ndjson_line({"type": "error", "error": exc.detail.model_dump()})
 
 
 async def text_events(session: PreparedText) -> AsyncIterator[str]:
-    yield ndjson_line({"type": "delta", "content": session.answer})
-    yield done_event(session, session.model, session.done_reason, session.answer, session.products)
+    answer = session.with_supplement(session.answer)
+    yield ndjson_line({"type": "delta", "content": answer})
+    yield done_event(session, session.model, session.done_reason, answer, session.products)
 
 
 @router.post(
@@ -394,7 +576,8 @@ async def chat(
     request: Request, response: Response,
     session: Annotated[PreparedChat | PreparedRepair | PreparedText, Depends(open_chat, scope="request")],
 ) -> ChatResponse | StreamingResponse:
-    private = "authorization" in request.headers or (isinstance(session, PreparedText) and session.done_reason != "product_search")
+    private = ("authorization" in request.headers or bool(session.tools and session.tools.nearby)
+               or (isinstance(session, PreparedText) and session.done_reason != "product_search"))
     private_headers = {"Cache-Control": "no-store", "Vary": "Authorization"} if private else {}
     if session.stream:
         if isinstance(session, PreparedRepair):
@@ -408,6 +591,7 @@ async def chat(
         )
     response.headers.update(private_headers)
     repair_result = None
+    completion_status: CompletionStatus = "complete"
     if isinstance(session, PreparedRepair):
         completion = await session.complete()
         answer, repair_result = completion.answer, completion.result
@@ -417,16 +601,25 @@ async def chat(
         answer, listings = session.answer, session.products
         model, reason = session.model, session.done_reason
     else:
-        completion = await session.generation.complete()
-        answer = session.answer_filter.feed(completion.message.content, final=True)
-        listings = await session.products
-        model, reason = completion.model, completion.done_reason
+        async with aclosing(generated_chat(session)) as events:
+            async for event in events:
+                if isinstance(event, CompletedChat):
+                    break
+            else:
+                raise ApiError(502, "ollama_invalid_response", "Ollama 응답이 완료되기 전에 종료됐습니다.")
+        answer = event.answer
+        listings = await generated_chat_products(session, event)
+        model, reason, completion_status = event.model, event.reason, event.status
+    if not isinstance(session, PreparedChat):
+        answer = session.with_supplement(answer)
     return ChatResponse(
         model=model,
         message=AssistantMessage(role="assistant", content=answer),
         done_reason=reason,
+        completion_status=completion_status,
         answer=answer,
         repair_result=repair_result,
+        tools=session.tools,
         **session.search.model_dump(),
         **session.images.model_dump(),
         **listings.model_dump(),

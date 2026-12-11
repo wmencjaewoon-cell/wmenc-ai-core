@@ -78,6 +78,7 @@ class GroundedAnswer:
     def __init__(
         self, question: Question, messages: list[ChatMessage], excerpts: dict[int, str], *,
         check_references: bool, image_count: int, web_attempted: bool, freshness_notice: str = "",
+        calculated_answer: str = "",
     ) -> None:
         self._question = question
         self._excerpts = excerpts
@@ -87,7 +88,7 @@ class GroundedAnswer:
             question.work or question.needs_facts or question.company or question.intent == "appearance" or bool(excerpts)
         )
         user_text = " ".join(message.content for message in messages if message.role == "user")
-        self._provided_values = _quantities(user_text)
+        self._provided_values = _quantities(user_text + " " + calculated_answer)
         self._provided_contacts = set(_CONTACT.findall(normalize_query(user_text).casefold()))
         self._unreported_directions = [
             opposite for pair in _DIRECTIONS for stated, opposite in (pair, tuple(reversed(pair)))

@@ -21,17 +21,17 @@ _COMPANY_DATA = re.compile(
     r"|(?:내부|비공개)\s*(?:자료|문서|입찰\s*전략)|(?:실제|우리|회사)\s*투찰\s*금액"
 )
 _LOCAL_AREA = re.compile(r"주변|근처|인근|가까운|근방|동네|오프라인|방문\s*구매")
-_RETAIL = re.compile(r"판매점|판매처|철물점|공구점|자재\s*상점|가게|매장|파는\s*곳|살\s*곳|구매할\s*곳")
+_RETAIL = re.compile(r"판매점|판매처|철물점|공구점|자재\s*상점|가게|매장|파는\s*곳|살\s*곳|구매할\s*곳|수리\s*(?:업체|기사|점)|설비\s*업체|열쇠\s*(?:업체|집)")
 _AREA_TOKEN = r"(?:[가-힣][가-힣0-9·]{0,23}(?:특별시|광역시|특별자치시|특별자치도|[시도군구읍면동리역])|서울|부산|대구|인천|대전|광주|경기|제주|세종)"
 _NAMED_AREA = re.compile(
     rf"(?<![\w-])(?P<area>{_AREA_TOKEN}(?:\s+{_AREA_TOKEN}){{0,3}})\s*(?:(?:의|에|에서)\s*)?"
-    r"(?=주변|근처|인근|가까운|근방|판매점|철물점|공구점|가게|매장|에서)"
+    r"(?=주변|근처|인근|가까운|근방|판매점|철물점|공구점|가게|매장|수리\s*업체|설비\s*업체|에서)"
 )
 _GENERIC_AREAS = {"동네", "지역", "구역", "이동", "기차역", "지하철역", "철도역"}
-_LOCATION_EXPLANATION = " 현재 이 기능은 주변 판매점 검색에 사용할 기준 위치 확인까지 지원합니다."
+_LOCATION_EXPLANATION = " 카카오 지역검색이 설정되면 이 위치로 주변 업체를 조회할 수 있습니다."
 
 
-def _named_search_region(question: str) -> str | None:
+def named_search_region(question: str) -> str | None:
     match = _NAMED_AREA.search(question)
     if match is None:
         return None
@@ -44,7 +44,7 @@ def _named_search_region(question: str) -> str | None:
 
 def is_local_purchase(question: str) -> bool:
     return bool((wants_purchase(question) or _RETAIL.search(question))
-                and (_LOCAL_AREA.search(question) or _named_search_region(question)))
+                and (_LOCAL_AREA.search(question) or named_search_region(question)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +58,7 @@ class ResolvedLocation:
 def _request_location(question: str, location: LocationInput | None) -> ResolvedLocation | None:
     candidates = location if isinstance(location, list) else [location] if location is not None else []
     by_source = {item.source: item for item in candidates}
-    if named_selection := _named_search_region(question):
+    if named_selection := named_search_region(question):
         selected = by_source.get("selected_region")
         return ResolvedLocation(
             "selected_region", region_name=named_selection, radius_m=selected.radius_m if selected else None,

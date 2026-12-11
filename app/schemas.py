@@ -1,9 +1,11 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.product_schema import ProductSearchMetadata
 from app.repair_schema import ClarificationSelection, RepairResult
+from app.tool_schema import ToolResults
 from app.user_schema import LocationInput
 
 WebSearchMode = Literal["auto", "on", "off"]
@@ -83,6 +85,7 @@ class ChatRequest(BaseModel):
     location: LocationInput | None = Field(
         default=None, description="위치가 필요한 질문에서 사용할 선택 위치 한 개 또는 서로 다른 출처의 후보 최대 세 개",
     )
+    home_id: UUID | None = Field(default=None, description="주변 검색에서 사용할 본인 소유의 집 ID")
 
     @field_validator("location")
     @classmethod
@@ -146,9 +149,9 @@ class ImageResult(BaseModel):
     width: int | None = None
     height: int | None = None
     description: str | None = None
-    origin: Literal["search_result"] = "search_result"
-    relevance_basis: Literal["search_metadata"] = "search_metadata"
-    content_verification: Literal["not_checked"] = "not_checked"
+    origin: Literal["search_result", "reviewed_guide"] = "search_result"
+    relevance_basis: Literal["search_metadata", "reviewed_step"] = "search_metadata"
+    content_verification: Literal["not_checked", "reviewed"] = "not_checked"
     asset_availability: Literal["not_checked"] = "not_checked"
     usage_rights: Literal["verification_required"] = "verification_required"
 
@@ -179,4 +182,6 @@ class ImageSearchMetadata(BaseModel):
 
 class ChatResponse(ChatCompletion, SearchMetadata, ImageSearchMetadata, ProductSearchMetadata):
     answer: str
+    completion_status: Literal["complete", "incomplete"] = "complete"
     repair_result: RepairResult | None = None
+    tools: ToolResults | None = None

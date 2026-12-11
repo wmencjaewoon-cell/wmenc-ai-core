@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import httpx
 
+from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.main import app
 from repair_fixtures import is_repair_format, repair_draft, shower_guide
 
@@ -41,6 +42,7 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         lifecycle = app.router.lifespan_context(app)
         with patch.dict(os.environ, config), patch.object(httpx, "AsyncClient", side_effect=client_factory):
             await lifecycle.__aenter__()
+        app.state.analysis.guides = ReviewedGuides()
         self.addAsyncCleanup(lifecycle.__aexit__, None, None, None)
         self.client = original(base_url="http://localhost", transport=httpx.ASGITransport(app=app))
         self.addAsyncCleanup(self.client.aclose)

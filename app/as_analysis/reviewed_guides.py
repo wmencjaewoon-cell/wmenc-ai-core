@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.as_analysis.analysis_schema import Operation, SelfRepairManual
 from app.as_analysis.targets import TARGET_BY_ID, compact, mentions_target, target_identity
@@ -47,6 +47,13 @@ class ReviewedImage(BaseModel):
         return public_https(url)
 
 
+class ProcedureStepNote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    precautions: str = Field(min_length=2, max_length=140)
+    completion_check: str = Field(min_length=2, max_length=140)
+
+
 class ReviewedGuide(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -59,6 +66,17 @@ class ReviewedGuide(BaseModel):
     applicability: list[str] = Field(min_length=1, max_length=6)
     manual: SelfRepairManual
     images: list[ReviewedImage] = Field(default_factory=list, max_length=12)
+    source_url: str | None = Field(default=None, max_length=2000)
+    general_procedure: bool = False
+    step_notes: list[ProcedureStepNote] = Field(default_factory=list, max_length=7)
+
+    @model_validator(mode="after")
+    def verify_procedure(self) -> "ReviewedGuide":
+        if self.source_url:
+            public_https(self.source_url)
+        if self.general_procedure and (self.source_url is None or len(self.step_notes) != len(self.manual.repair_steps)):
+            raise ValueError("General procedures require a public source and notes for each step")
+        return self
 
     @field_validator("target_id")
     @classmethod
@@ -82,8 +100,15 @@ class ReviewedGuides(BaseModel):
 
     @classmethod
     def load(cls, path: Path | None) -> "ReviewedGuides":
+        bundled = cls._load(Path(__file__).with_name("reviewed_procedures.json"))
         if path is None:
-            return cls()
+            return bundled
+        custom = cls._load(path)
+        by_id = {guide.id: guide for guide in (*bundled.guides, *custom.guides)}
+        return custom.model_copy(update={"guides": list(by_id.values())})
+
+    @classmethod
+    def _load(cls, path: Path) -> "ReviewedGuides":
         try:
             with path.open("rb") as file:
                 content = file.read(1_000_001)
@@ -94,7 +119,7 @@ class ReviewedGuides(BaseModel):
                 raise ValueError("Duplicate guide ID")
             return result
         except (OSError, ValidationError, ValueError):
-            raise ValueError("AS_REVIEWED_GUIDES_FILE의 검토 가이드 형식을 확인해 주세요.") from None
+            raise ValueError("검토 가이드 카탈로그(AS_REVIEWED_GUIDES_FILE)의 형식을 확인해 주세요.") from None
 
     def applicable(self, scope: list[dict], text: str, answer: dict[str, str] | None) -> list[ReviewedGuide]:
         permissions = {(target_identity(item["target"]).id, item["operation"]) for item in scope}
