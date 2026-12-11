@@ -56,12 +56,12 @@ FastAPI와 Ollama, SearXNG를 같은 Windows 컴퓨터에서 실행할 때는 `.
 | `SEARXNG_BASE_URL` | `http://192.168.0.198:8888` | SearXNG 기본 주소. 설정이 없으면 웹·이미지 검색을 비활성화합니다. |
 | `SEARXNG_LANGUAGE` | `ko-KR` | SearXNG 검색 언어 |
 | `SEARXNG_TIMEOUT` | `20` | SearXNG 검색 제한 시간(초) |
-| `SEARXNG_MAX_RESULTS` | `5` | 검색 API 및 채팅에 사용할 최대 출처 수 |
+| `SEARXNG_MAX_RESULTS` | `5` | 일반 검색 API와 채팅의 최대 출처 수. 뉴스 기본 목표는 최소 7건, 최대 10건 |
 | `WEB_SEARCH_ENABLED` | `true` | 검색 API 및 채팅의 웹 검색 활성화 |
-| `WM_AI_CONSTRUCTION_NEWS_OFFICIAL_FALLBACK` | `true` | 건축 뉴스의 날짜가 확인되지 않을 때 국토교통부 공개 자료 조회 |
-| `KMA_SERVICE_KEY` | 빈 값 | 공공데이터포털 기상청 단기예보 조회서비스의 일반 인증키 |
+| `WM_AI_CONSTRUCTION_NEWS_OFFICIAL_FALLBACK` | `true` | 건축 관련 검색의 확인된 기사가 부족할 때 국토교통부 공개 자료 조회 |
+| `KMA_SERVICE_KEY` | 빈 값 | 공공데이터포털 기상청 단기·중기예보 조회서비스의 일반 인증키 |
 | `KAKAO_REST_API_KEY` | 빈 값 | 카카오 로컬 키워드 검색과 공개 지역 좌표 조회에 사용할 서버 키 |
-| `WM_AI_PROVIDER_TIMEOUT_SECONDS` | `5` | 기상청·카카오·공식 뉴스 요청 하나의 제한 시간(초) |
+| `WM_AI_PROVIDER_TIMEOUT_SECONDS` | `5` | 기상청·카카오의 개별 요청 제한 시간(초). 외부 뉴스 페이지는 최대 4초 |
 | `WM_AI_NEARBY_RADIUS_M` | `3000` | 채팅 주변 검색의 기본 반경(미터) |
 | `IMAGE_SEARCH_ENABLED` | `true` | 검색 API 및 채팅의 이미지 검색 활성화 |
 | `IMAGE_SEARCH_MAX_RESULTS` | `5` | 이미지 검색어 하나당 기본 반환 개수 |
@@ -245,7 +245,7 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 일반 웹 검색은 질문당 최대 한 번 실행합니다. 뉴스는 날짜가 확인되는 자료를 찾기 위해 검색어를 바꿔 한 번 더 조회할 수 있습니다. 최신 사용자 메시지에서 160자 이내의 공개 검색어를 구성하고 주소·연락처·자격 증명·내부 문서 등 인식 가능한 개인정보 및 기밀 패턴을 검사합니다. `web_search: "off"`는 이 웹 검색을 생략합니다. 검색 결과의 출처 URL은 응답 데이터로 사용합니다.
 
-`search_used`가 `true`이면 Ollama가 공개 검색 요약을 받아 텍스트를 생성했습니다. 모델이 관련 요약을 선택하면 서버는 실제 발췌를 별도 항목에 표시합니다. 인용 번호는 해당 발췌에만 붙고, 링크는 같은 ID의 `sources[].url`에서 가져옵니다. 근거는 검색 요약 범위까지 확인하며, 답변의 일반 설명과 구분합니다.
+`search_used`가 `true`이면 공개 자료가 답변에 사용됐습니다. 일반 검색 기반 대화는 Ollama가 사용한 요약을 선택하고, 뉴스와 검증된 기상청 검색 요약은 Core가 직접 표시합니다. 발췌 번호의 링크는 같은 ID의 `sources[].url`에서 가져옵니다.
 
 수리 질문은 사용자 증상과 가능한 원인을 구분해 답하고, 정보가 부족하면 원인을 구별할 추가 관찰을 요청합니다. 전기·가스·구조 위험에는 생성된 답변 앞에 짧은 안전 문구를 붙입니다. WM AI는 우명건축의 AI로 자신을 소개하며, 회사의 서비스·가격·실적·상품은 확인된 자료가 필요합니다.
 
@@ -259,17 +259,35 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 검색 근거가 부족하면 일반 대화와 안전 점검 안내를 제공하며, API는 `search_status`에 검색 상태를 기록합니다. 공식 자료·가격·규격처럼 확인이 필요한 요청은 검색 근거가 없음을 답변에 밝힙니다. `search_query`는 SearXNG에 보낸 공개 검색어이며, 검색 요청을 만들지 않은 경우 `null`입니다.
 
-오늘 뉴스, 최신 건축·공사·입찰 정보, 현행 정책·법령, 최신 제품 가격은 요청 시점의 날짜를 기준으로 검색합니다. 뉴스는 게시일이나 제목에 명시된 판본 날짜를 확인합니다. 건축 뉴스는 SearXNG에서 당일 근거를 찾지 못하면 국토교통부 RSS와 정책브리핑의 국토교통부 보도자료 목록을 확인합니다. 당일 자료가 없으면 최근 7일 이내에 날짜가 확인된 자료를 표시합니다. [국토교통부 RSS](https://www.molit.go.kr/USR/p_etc_rsssvc/m_123/ers.jsp) · [국토교통부 보도자료](https://www.korea.kr/briefing/pressReleaseList.do?repCode=A00006&repCodeType=A)
+오늘 뉴스, 최신 건축·공사·입찰 정보, 현행 정책·법령, 최신 제품 가격은 요청 시점의 날짜를 기준으로 검색합니다. 뉴스는 제목, 요약, 발행일, 발행처와 원문 링크를 제공합니다. 기사는 기본 7건, 요청에 따라 1~10건을 확보하며 중복과 메뉴 문구를 제거합니다. 확인된 기사 수가 목표보다 적으면 확보한 수를 표시합니다. 당일 자료가 없으면 최근 7일 이내에 날짜가 확인된 자료를 표시합니다.
+
+뉴스 검색은 SearXNG에 최대 두 번 요청하고 발행일 검증은 Core에서 수행합니다. 건축 관련 자료가 부족하면 국토교통부 RSS와 보도자료 목록을, 일반·경제 등 분야에서 자료가 부족하면 정책브리핑 공개 목록을 확인합니다. 기사 본문 발췌는 공공누리 제1유형 표시를 확인한 공식 자료에 사용합니다. 언론사 페이지는 허용된 메타데이터를 확인하고, 기업 서비스에 제한이 있는 RSS는 수집 대상에서 제외합니다. [국토교통부 RSS](https://www.molit.go.kr/USR/p_etc_rsssvc/m_123/ers.jsp) · [정책브리핑 저작권 정책](https://www.korea.kr/guide/copyRight.do) · [SBS RSS 이용 안내](https://news.sbs.co.kr/news/rss.do) · [연합뉴스 RSS 이용 안내](https://www.yna.co.kr/rss/index)
 
 현재 정보에 필요한 근거가 없으면 `done_reason: "freshness_unverified"`와 확인하지 못한 이유를 반환합니다. 검색 결과 중 날짜 기준을 충족하는 출처가 없으면 `search_status`는 `no_results`입니다. 검색이 꺼져 있거나 요청이 실패하면 `search_status`에서 그 상태를 확인할 수 있습니다.
 
 ### 기상청 날씨와 주변 업체
 
-공공데이터포털의 **기상청 단기예보 조회서비스**를 활용 신청하고 승인된 일반 인증키(Decoding)를 Core 서버 `.env`의 `KMA_SERVICE_KEY`에 설정합니다. Core는 요청 지역의 관측과 단기예보를 조회하고 각각의 관측·발표 시각을 표시합니다. 일 최저·최고는 해당 날짜의 예보값입니다. 기상청 API에서 값을 받지 못한 경우 검증 가능한 공개 기상청 검색 요약만 대체 자료로 사용합니다. [기상청 단기예보 조회서비스](https://www.data.go.kr/data/15084084/openapi.do)
+공공데이터포털에서 **기상청 단기예보 조회서비스**와 **기상청 중기예보 조회서비스** 활용 승인을 각각 받습니다. 같은 계정의 일반 인증키(Decoding)를 Core 서버 `.env`의 기존 `KMA_SERVICE_KEY`에 설정한 후 Core를 재시작합니다. 중기예보만 승인된 환경에서는 범위 내 중기 자료를 제공하고 단기예보 접근 오류를 별도로 표시합니다. [단기예보 조회서비스](https://www.data.go.kr/data/15084084/openapi.do) · [중기예보 조회서비스](https://www.data.go.kr/data/15059468/openapi.do)
+
+현재 관측과 시간대별 예보는 단기예보 서비스를 이용합니다. 글피는 단기예보, 그글피는 최신 단기 발표분의 범위와 중기 자료를 확인합니다. 다음 주는 월요일부터 일요일까지이며, `향후 10일간`에는 기본적으로 오늘을 포함합니다. 날짜가 겹치면 단기예보를 우선하고 중기의 오전·오후 및 일 단위 값은 해당 단위로 표시합니다. 제공 범위 밖의 날짜나 특정 시간의 빈 자료는 답변에 표시합니다. 당일의 공개 기상청 검색 요약은 직접 조회 실패 시 대체 근거로 사용할 수 있습니다.
+
+중기 공식 조회서비스의 2026년 11월 27일 활용가이드에 따라, 11월 26일 18시부터 18시 발표분을 사용합니다. 공개 API의 18시 발표분은 발표일로부터 5~10일 후 자료입니다. 단기는 02·05·08·11·14시 발표의 글피와 17·20·23시 발표의 그글피까지 조회하며, 마지막 연장일의 간격은 3시간입니다. [중기예보 공식 활용가이드](https://www.data.go.kr/cmm/cmm/fileDownload.do?atchFileId=FILE_000000007776938&fileDetailSn=1) · [단기예보 공식 활용가이드](https://www.data.go.kr/cmm/cmm/fileDownload.do?atchFileId=FILE_000000007732424&fileDetailSn=1) · [상세 중기예보 시행 공지](https://www.kma.go.kr/kma/ext/noti.jsp?bid=noti&mode=view&num=72)
+
+지역 변환에는 기상청의 행정구역 격자표와 중기기온 구역코드를 사용합니다. 질문에 지역을 쓰면 우선 사용하고, 동의한 현재 위치·본인 집·대표동네·선택한 현장을 조회 조건에 맞춰 적용합니다. 시 전체에서 사용할 대표 격자를 선택한 경우 해당 지점을 표시합니다. 중기 기온 지점과 광역 강수 예보의 구역은 각각 출처에 표시합니다. 동일 격자·구역·발표분은 메모리에 캐시하고 동시 요청을 공유합니다. 발표가 지연되면 확인 가능한 이전 자료와 실제 발표 시각을 반환합니다.
+
+날씨 기반 공사 일정은 확인한 예보의 강수 확률을 사용해 후보일을 제시합니다. 예보를 가져오지 못하면 일반적인 작업 전 확인 사항을 안내합니다. 기상청 연결과 한도 상태는 `tools.weather.status`와 `issues[]`에서 확인할 수 있습니다.
+
+Windows에서 실제 서비스 접근을 확인할 때는 아래 검증기를 실행합니다. 기존 `KMA_SERVICE_KEY`를 읽으며 결과에 키가 들어가지 않습니다. 임시 검증은 `--prompt-key`를 붙여 터미널에서 숨김 입력할 수 있습니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.verify_kma_weather
+```
+
+Mac에서는 `.venv/bin/python -m scripts.verify_kma_weather`를 사용합니다. 검증기는 부산의 현재, 내일·모레·글피, 중기, 10일 예보와 재조회 결과를 출력합니다. HTTP 오류, 제공자 오류 코드 및 예보 데이터 확인 범위는 [날씨 검증 보고서](reports/kma-weather-validation-2026-12-11.md)에 정리했습니다.
 
 운영자가 Market에서 사용 중인 카카오 앱의 REST API 키를 `KAKAO_REST_API_KEY`에 설정합니다. 주변 검색은 소유한 집, 사용자가 선택한 지역, 동의한 현재 위치를 기준으로 카카오 로컬을 호출합니다. 등록된 집의 좌표는 사용자 토큰으로 조회하며 대표동네는 기존 사용자 컨텍스트에서 별도로 확인합니다. [카카오 로컬 API](https://developers.kakao.com/docs/ko/local/dev-guide)
 
-채팅의 구조화된 `tools` 필드와 별도 주변 검색 요청 예시는 [웹 API 계약](docs/web-ai-api.md#채팅-도구-결과)에서 확인할 수 있습니다.
+카드를 그리는 클라이언트는 최종 응답의 `display_answer`를 사용해 중복 본문을 줄일 수 있습니다. `answer`와 NDJSON `delta`는 전체 Markdown을 유지합니다. 상세 채팅 `diagnostics`는 인증한 UUID가 `WM_AI_WEB_TEST_USER_IDS`에 포함된 경우 제공됩니다. [웹 API 계약](docs/web-ai-api.md#채팅-도구-결과) · [채팅 품질 실제 검증](reports/chat-quality-validation-2026-12-11.md)
 
 ### 채팅의 이미지 카드
 

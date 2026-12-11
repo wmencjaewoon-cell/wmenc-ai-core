@@ -10,6 +10,7 @@ import httpx
 from app.config import Settings
 from app.main import app
 from app.news import parse_official_press
+from app.news_http import PublicNewsClient
 from app.schemas import SearchSource
 from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
 
@@ -32,11 +33,13 @@ class NewsSourceTests(unittest.TestCase):
 
 class ChatToolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.object(PublicNewsClient, "fetch", return_value=None))
         self.transport_log = []
         self.news_queries = []
         self.model_calls = []
         self.home_owner = _USER_A
         self.home_exists = True
+        self.saved_location = False
         self.kma_code = "00"
         self.kma = []
         self.kakao = []
@@ -73,6 +76,13 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["Authorization"], self.auth["Authorization"])
             if path == "/auth/v1/user":
                 return httpx.Response(200, json={"id": _USER_A, "role": "authenticated"})
+            if path == "/rest/v1/profiles" and self.saved_location:
+                return httpx.Response(200, json=[{"id": _USER_A, "status": "active"}])
+            if path == "/rest/v1/user_region_settings" and self.saved_location:
+                return httpx.Response(200, json=[])
+            if path == "/rest/v1/user_regions" and self.saved_location:
+                return httpx.Response(200, json=[{"id": 42, "user_id": _USER_A,
+                                                  "region_name": "부산 기장읍", "verified": True}])
             self.assertEqual((path, request.method), ("/rest/v1/user_homes", "GET"))
             self.home_queries.append(params)
             if not self.home_exists:
@@ -92,9 +102,10 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.kma.append((path.rsplit("/", 1)[-1], params))
         body = {"header": {"resultCode": self.kma_code}}
         if self.kma_code == "00":
-            common = {"baseDate": params["base_date"], "baseTime": params["base_time"], "nx": 98, "ny": 76}
+            common = {"baseDate": params["base_date"], "baseTime": params["base_time"], "nx": int(params["nx"]), "ny": int(params["ny"])}
             if path.endswith("getUltraSrtNcst"):
-                items = [{**common, "category": key, "obsrValue": val} for key, val in {"T1H": "11.2", "REH": "68", "PTY": "1"}.items()]
+                items = [{**common, "category": key, "obsrValue": val}
+                         for key, val in {"T1H":"11.2", "REH":"68", "PTY":"1", "WSD":"0.7", "RN1":"0"}.items()]
             else:
                 values = {"TMP": "12", "POP": "80", "PTY": "1", "SKY": "4", "TMX": "13"}
                 if params["base_time"] == "0200":
@@ -143,6 +154,67 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("°C", data["answer"])
         self.assertFalse(self.model_calls or self.news_queries)
 
+    async def test_weather_work_precautions_do_not_predict_conditions_when_provider_denies_access(self):
+        self.kma_code = "20"
+        data = (await self.chat("내일 부산 날씨와 공사할 때 주의점 알려줘.")).raise_for_status().json()
+        self.assertEqual(data["tools"]["weather"]["status"], "unavailable")
+        self.assertIn("예보를 확보하지 못해", data["display_answer"])
+        self.assertIn("제조사 지침", data["answer"])
+        self.assertNotIn("°C", data["answer"])
+        self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_weather_from_home_uses_ownership_without_returning_origin_coordinates(self):
+        self.settings.web_test_user_ids = frozenset({UUID(_USER_A)})
+        data = (await self.chat("우리 집 날씨 알려줘.", headers=self.auth, home_id=str(HOME))).raise_for_status().json()
+        weather = data["tools"]["weather"]
+        self.assertEqual(weather["location_source"], "home")
+        self.assertEqual(weather["area"], "등록한 집")
+        self.assertEqual(weather["observation"]["wind_speed_mps"], 0.7)
+        self.assertEqual(weather["observation"]["precipitation_mm_1h"], 0)
+        self.assertEqual(weather["daily_forecasts"][0]["weekday"], "목요일")
+        self.assertNotIn("35.22", json.dumps(data, ensure_ascii=False))
+        self.assertNotIn("129.22", json.dumps(data, ensure_ascii=False))
+        self.assertEqual(data["diagnostics"]["model_calls"], 0)
+        self.assertEqual(data["display_answer"], "")
+        second = (await self.chat("우리 집 날씨 알려줘.", headers=self.auth, home_id=str(HOME))).raise_for_status().json()
+        self.assertGreater(second["diagnostics"]["weather_cache"]["hits"], 0)
+        self.home_owner = _USER_B
+        forbidden = await self.chat("우리 집 날씨 알려줘.", headers=self.auth, home_id=str(HOME))
+        self.assertEqual(forbidden.status_code, 403)
+
+    async def test_weather_explicit_representative_region_and_current_consent_are_distinct(self):
+        self.saved_location = True
+        no_consent = (await self.chat("현재 위치 날씨 알려줘.", headers=self.auth,
+                                     location={"source":"current","latitude":35.22,"longitude":129.22})).raise_for_status().json()
+        self.assertEqual(no_consent["tools"]["weather"]["status"], "location_required")
+        self.assertEqual(no_consent["tools"]["weather"]["location_source"], "current")
+        self.assertFalse(self.kma)
+        result = (await self.chat("내 대표동네 날씨 알려줘.", headers=self.auth)).raise_for_status().json()
+        self.assertEqual(result["tools"]["weather"]["location_source"], "representative_region")
+        self.assertEqual(result["tools"]["weather"]["area"], "부산 기장읍")
+        self.assertIsNone(result["diagnostics"])
+
+    async def test_weather_and_construction_news_preserve_separate_search_intent_and_cards(self):
+        self.news_hits = [{"title":"민간 건설 현장 개선 계획", "content":"국토부는 건설 현장 점검 계획을 발표했습니다.",
+                           "url":"https://www.test-news.com/article/37","publishedDate":"2026-12-10"}]
+        with patch("app.news._official_feed", return_value=[]), patch("app.news._official_press", return_value=[]):
+            response = (await self.chat("오늘 부산 날씨와 건축 뉴스 알려줘.", stream=True)).raise_for_status()
+        *items, data = [json.loads(line) for line in response.text.splitlines()]
+        self.assertEqual(data["answer"], "".join(item["content"] for item in items))
+        self.assertEqual(data["tools"]["weather"]["area"], "부산")
+        self.assertEqual(data["tools"]["news"]["category"], "construction")
+        self.assertEqual(len(data["tools"]["news"]["articles"]), 1)
+        self.assertNotIn("부산", self.news_queries[0]["q"])
+        self.assertNotIn("습도", data["display_answer"])
+        self.assertNotIn("국토부는 건설", data["display_answer"])
+
+    async def test_compound_home_purchase_without_session_keeps_public_repair(self):
+        data = (await self.chat("샤워기 호스 교체 방법을 사진과 함께 알려주고 우리 집 주변 구매처도 찾아줘.")).raise_for_status().json()
+        self.assertEqual(data["repair_result"]["procedure_status"], "reviewed")
+        self.assertEqual(data["tools"]["nearby"]["errors"], ["auth_required"])
+        self.assertIn("로그인", data["answer"])
+        self.assertFalse(self.model_calls)
+
     async def test_construction_news_fallback_separates_publication_and_event_and_deduplicates(self):
         self.news_hits = [{"title": "건축 포럼 2026년 12월 10일 개최", "content": "발행 여부를 확인할 날짜가 없습니다.",
                            "url": "https://news.example.com/event-only"}]
@@ -161,7 +233,7 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(news["articles"][0]["publisher"], "국토교통부")
         self.assertIn("2026-12-09", data["answer"])
         self.assertEqual([q["categories"] for q in self.news_queries], ["news", "news,general"])
-        self.assertEqual(len(self.model_calls), 1)
+        self.assertFalse(self.model_calls)
 
     async def test_reviewed_hose_photos_link_to_distinct_steps_without_a_model_call(self):
         reply = (await self.chat("샤워기 호스 교체 방법을 사진과 함께 알려줘.", stream=True)).raise_for_status()

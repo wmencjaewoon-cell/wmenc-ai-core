@@ -6,9 +6,11 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from app.date_time import calendar_date
+from app.news_intent import news_clause
 from app.schemas import SearchSource
 from app.search_query import MAX_QUERY_LENGTH, local_task
 from app.system_context import SystemContext, korean_date
+from app.weather_dates import KST, WEATHER_TERMS, weather_clause, weather_days
 
 TimeRange = Literal["day", "month"]
 Topic = Literal["news", "weather", "law", "construction", "products"]
@@ -17,7 +19,6 @@ _TOPIC_LABELS: dict[Topic, str] = {
 }
 _FRESH = re.compile(r"오늘|금일|현재|지금|최근|최신|요즘|실시간|현행|이번\s*(?:주|달|해)|\b(?:today|latest|recent|current)\b", re.I)
 _NEWS = re.compile(r"뉴스(?!레터)|보도|\bnews\b", re.I)
-_WEATHER = re.compile(r"날씨|일기\s*예보|기상\s*(?:특보|예보)|\bweather\b", re.I)
 _LAW = re.compile(r"정책|법령|법률|법규|조례|시행령|시행규칙|건축법|입법|건축물?\s*규제")
 _CONSTRUCTION = re.compile(r"건축|공사|입찰|조달|공공\s*발주")
 _PRODUCT = re.compile(r"제품|신제품|가격|시세|최저가|판매가|재고|\b(?:products?|price)\b", re.I)
@@ -174,16 +175,28 @@ def fresh_search(question: str, context: SystemContext, *, include_weather: bool
     day = min(dates, default=None)
     if day is None and relative:
         day = context.today + timedelta(days=_OFFSETS[relative[0]])
-    if include_weather and _WEATHER.search(question):
-        regions = tuple(_WEATHER_REGIONS.findall(question))
-        if not regions and (place := _PLACE_BEFORE_WEATHER.search(question)) and not _FRESH.fullmatch(place[1]):
+    if include_weather and WEATHER_TERMS.search(question):
+        weather_context = SystemContext(context.now.astimezone(KST))
+        clause = weather_clause(question)
+        period = weather_days(clause, weather_context.now)
+        regions = tuple(_WEATHER_REGIONS.findall(clause))
+        if not regions and (place := _PLACE_BEFORE_WEATHER.search(clause)) and not _FRESH.fullmatch(place[1]):
             if place[1] not in _OFFSETS:
                 regions = (place[1],)
-        return FreshSearch("weather", context, day or context.today, regions)
+        return FreshSearch("weather", weather_context, period.start, regions)
+    if _NEWS.search(question):
+        scoped = news_clause(question)
+        if scoped != question:
+            dates = _dates(scoped)
+            relative = _RELATIVE.search(scoped)
+            day = min(dates, default=None)
+            if day is None and relative:
+                day = context.today + timedelta(days=_OFFSETS[relative[0]])
+            if day is None and re.search(r"오늘|금일", question) and not re.search(r"최근|최신|요즘", scoped):
+                day = context.today
+        return FreshSearch("news", context, day)
     if not (day is not None or _FRESH.search(question)):
         return None
-    if _NEWS.search(question):
-        return FreshSearch("news", context, day)
     if _LAW.search(question):
         return FreshSearch("law", context)
     if _CONSTRUCTION.search(question):

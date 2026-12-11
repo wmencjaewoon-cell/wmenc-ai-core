@@ -6,10 +6,11 @@ from typing import TypeVar
 
 from app.chat_intent import Question
 from app.errors import ApiError
+from app.model_usage import ModelUsage
 from app.fresh_search import FreshSearch, fresh_search
 from app.nearby import NearbySearch
 from app.system_context import SystemContext
-from app.tool_schema import ToolResults, ToolRun
+from app.tool_schema import ChatDiagnostics, ToolResults, ToolRun
 from app.user_context_chat import is_local_purchase
 from app.weather import KMAWeather
 
@@ -39,8 +40,24 @@ def plan_tools(question: Question, context: SystemContext, *, repair: bool, rest
 
 
 class ToolExecution:
-    def __init__(self) -> None:
+    def __init__(self, *, diagnostics_allowed: bool = False) -> None:
         self.results = ToolResults()
+        self.started = monotonic()
+        self.usage = ModelUsage()
+        self.diagnostics_allowed = diagnostics_allowed
+
+    def diagnostics(self, search_status, completion_status, reason) -> ChatDiagnostics | None:
+        if not self.diagnostics_allowed:
+            return None
+        news, weather = self.results.news, self.results.weather
+        return ChatDiagnostics(
+            elapsed_ms=round((monotonic() - self.started) * 1000),
+            model_calls=self.usage.calls, model_elapsed_ms=self.usage.elapsed_ms,
+            tools=self.results.runs, search_status=search_status, news_articles=len(news.articles) if news else 0,
+            engine_failures=news._engine_failures if news else [],
+            weather_issues=weather.issues if weather else [], weather_cache=weather._cache if weather else {},
+            completion_status=completion_status, done_reason=reason,
+        )
 
     def record(self, name: str, status: str, started: float) -> None:
         if status == "skipped":

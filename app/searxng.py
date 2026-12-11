@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from time import monotonic
@@ -10,9 +11,11 @@ from app.config import Settings
 from app.errors import ApiError
 from app.fresh_search import TimeRange
 from app.image_results import rank_images
+from app.news_http import PublicNewsClient
 from app.schemas import ImageSearchResponse, SearchSource, WebSearchResponse
 from app.search_query import validate_public_query
 from app.search_results import authoritative_domain, clean_text, public_url, result_score, url_key
+from app.tool_schema import SearchEngineFailure
 
 _IMAGE_CACHE_SECONDS = 300
 _IMAGE_CACHE_SIZE = 128
@@ -81,6 +84,28 @@ def _search_results(data: object) -> tuple[list[object], list[str], bool]:
     return data["results"], failed_engines, bool(failures)
 
 
+def _engine_details(data: dict) -> list[SearchEngineFailure]:
+    details = []
+    patterns = (
+        ("captcha", r"captcha|challenge"), ("rate_limited", r"rate limit|too many requests|\b429\b"),
+        ("access_denied", r"access denied|forbidden|\b40[13]\b"), ("timeout", r"time[ -]?out|timed out"),
+        ("parsing_error", r"pars(?:e|ing)|decode|json"), ("http_error", r"http|\b[45]\d\d\b"),
+        ("unavailable", r"no engine|unavailable|disabled|not supported|connection"),
+    )
+    for entry in data.get("unresponsive_engines") or []:
+        raw_engine, raw_reason = (entry + [""])[:2] if isinstance(entry, list) and entry else (entry, "")
+        engine = clean_text(raw_engine, 80)
+        if not engine:
+            continue
+        reason = clean_text(raw_reason, 150).casefold()
+        status = re.search(r"\b[45]\d\d\b", reason)
+        details.append(SearchEngineFailure(
+            engine=engine, reason=next((code for code, pattern in patterns if re.search(pattern, reason)), "unknown"),
+            suspended=reason.startswith("suspended"), http_status=int(status[0]) if status else None,
+        ))
+    return details
+
+
 def _parse_results(
     query: str, data: object, limit: int, accept_source: Callable[[SearchSource], bool] | None,
     *, keep_engine_failures: bool = False, prefer_source: Callable[[SearchSource], bool] | None = None,
@@ -91,18 +116,21 @@ def _parse_results(
         raise ApiError(502, "searxng_engines_failed", "일부 검색 엔진에 오류가 발생했고 사용할 결과가 없습니다.")
     if not has_candidates and results:
         raise ApiError(502, "searxng_invalid_response", "SearXNG 결과에서 유효한 출처를 찾을 수 없습니다.")
-    return WebSearchResponse(
+    response = WebSearchResponse(
         query=query,
         status=("partial" if has_failures else "success") if sources else "no_results",
         results=sources,
         failed_engines=failed_engines,
     )
+    response._engine_failures = _engine_details(data)
+    return response
 
 
 class SearXNGClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._http = None
+        self.public_news = PublicNewsClient(settings.provider_timeout)
         self._image_slots = asyncio.Semaphore(2)
         self._image_cache: OrderedDict[str, tuple[float, ImageSearchResponse]] = OrderedDict()
         self._image_pending: dict[str, asyncio.Task[ImageSearchResponse]] = {}
@@ -137,12 +165,13 @@ class SearXNGClient:
         self, query: str, *, time_range: TimeRange | None = None, category: Literal["general", "news", "news,general"] = "general",
         accept_source: Callable[[SearchSource], bool] | None = None,
         keep_engine_failures: bool = False, prefer_source: Callable[[SearchSource], bool] | None = None,
+        result_limit: int | None = None,
     ) -> WebSearchResponse:
         if not self.enabled:
             raise ApiError(503, "web_search_disabled", "웹 검색이 비활성화되어 있습니다.")
         query = validate_public_query(query)
         data = await self._request(query, category, self.settings.searxng_timeout, time_range=time_range)
-        return _parse_results(query, data, self.settings.searxng_max_results, accept_source,
+        return _parse_results(query, data, min(40, result_limit or self.settings.searxng_max_results), accept_source,
                               keep_engine_failures=keep_engine_failures, prefer_source=prefer_source)
 
     @property

@@ -98,6 +98,7 @@ def _local_answer(location: ResolvedLocation | None) -> str:
 
 async def context_answer(
     question: str, location: LocationInput | None, session: SupabaseSession | None, *, allow_local: bool,
+    weather: bool = False,
 ) -> tuple[str, str] | None:
     question = normalize_query(question)
     if _THIRD_PERSON.search(question) and any(pattern.search(question) for pattern in (_REGION, _PROFILE, _RESTRICTED_FIELD)):
@@ -110,7 +111,7 @@ async def context_answer(
         return _local_answer(await resolve_location(question, location, session)), "location_context"
 
     self_reference = bool(_SELF.search(question))
-    region = bool(_REGION.search(question) and (self_reference or re.search(r"어디|등록한|저장된|조회|보여", question)))
+    region = not weather and bool(_REGION.search(question) and (self_reference or re.search(r"어디|등록한|저장된|조회|보여", question)))
     radius = bool(_RADIUS.search(question) and (self_reference or re.search(r"몇|얼마|설정된", question)))
     profile = bool(self_reference and _PROFILE.search(question))
     private_detail = bool(self_reference and _RESTRICTED_FIELD.search(question))

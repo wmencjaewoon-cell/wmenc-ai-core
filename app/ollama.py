@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from time import monotonic
 from typing import TypeVar
 
 import anyio
@@ -10,6 +11,7 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from app.config import Settings
 from app.errors import ApiError
+from app.model_usage import current_model_usage
 from app.prompts import WEB_SEARCH_DECISION_PROMPT, WM_AI_SYSTEM_PROMPT
 from app.schemas import ChatCompletion, ChatRequest, InstalledModel
 from app.system_context import SystemContext
@@ -234,6 +236,14 @@ class OllamaClient:
 
         response = None
         generation = None
+        usage = current_model_usage.get()
+        started = None
+
+        def release() -> None:
+            if usage is not None and started is not None:
+                usage.elapsed_ms += round((monotonic() - started) * 1000)
+            self._chat_slots.release()
+
         try:
             options: dict[str, int | float] = {"num_ctx": num_ctx or self.settings.ollama_num_ctx}
             if temperature is not None:
@@ -257,12 +267,15 @@ class OllamaClient:
                 payload["think"] = think
             request = self._http.build_request("POST", "api/chat", json=payload)
             deadline = asyncio.get_running_loop().time() + timeout
+            if usage is not None:
+                usage.calls += 1
+                started = monotonic()
             with _handle_ollama_errors(chat=True):
                 async with asyncio.timeout_at(deadline):
                     response = await self._http.send(request, stream=True)
                 response.raise_for_status()
 
-            generation = OllamaChat(response, deadline, stream, self._chat_slots.release)
+            generation = OllamaChat(response, deadline, stream, release)
             yield generation
         finally:
             if generation is not None:
@@ -273,4 +286,4 @@ class OllamaClient:
                         with anyio.CancelScope(shield=True):
                             await response.aclose()
                 finally:
-                    self._chat_slots.release()
+                    release()

@@ -79,6 +79,7 @@ class GroundedAnswer:
         self, question: Question, messages: list[ChatMessage], excerpts: dict[int, str], *,
         check_references: bool, image_count: int, web_attempted: bool, freshness_notice: str = "",
         calculated_answer: str = "",
+        reference_heading: str = "웹 검색 요약에서 확인한 내용",
     ) -> None:
         self._question = question
         self._excerpts = excerpts
@@ -101,6 +102,12 @@ class GroundedAnswer:
             self._notice = "이 요청의 공식 자료나 최신 정보를 확인할 수 있는 웹 검색 근거를 확보하지 못했습니다."
         self._has_text = False
         self._pending = ""
+        self._display: list[str] = []
+        self._reference_heading = reference_heading
+
+    @property
+    def display_answer(self) -> str:
+        return "".join(self._display).strip()
 
     def feed(self, content: str, *, final: bool = False) -> str:
         self._pending += content
@@ -115,12 +122,15 @@ class GroundedAnswer:
             parts.append(self._render(self._pending))
             self._pending = ""
             if not self._has_text:
+                fallback = []
                 if self._question.company:
-                    parts.append("이 문의를 확인할 수 있는 우명건축 자료가 제공되지 않았습니다.")
+                    fallback.append("이 문의를 확인할 수 있는 우명건축 자료가 제공되지 않았습니다.")
                 else:
                     if self._notice:
-                        parts.append(self._notice + "\n\n")
-                    parts.append("확인 가능한 범위에서 답변을 정리하기 어렵습니다. 상황이나 확인할 자료를 조금 더 알려 주세요.")
+                        fallback.append(self._notice + "\n\n")
+                    fallback.append("확인 가능한 범위에서 답변을 정리하기 어렵습니다. 상황이나 확인할 자료를 조금 더 알려 주세요.")
+                self._display.extend(fallback)
+                parts.extend(fallback)
         return "".join(parts)
 
     def _render(self, text: str) -> str:
@@ -142,6 +152,7 @@ class GroundedAnswer:
         if self._notice and not self._has_text and text.strip():
             text = self._notice + "\n\n" + text
         self._has_text |= bool(text.strip())
+        self._display.append(text)
         return text
 
     def _unsupported(self, text: str) -> bool:
@@ -186,7 +197,8 @@ class GroundedAnswer:
                 heading = "\n\n"
             elif self._notice:
                 heading = self._notice + "\n\n"
-            heading += "### 웹 검색 요약에서 확인한 내용\n\n"
+                self._display.append(heading)
+            heading += f"### {self._reference_heading}\n\n"
         self._emitted_sources.add(source_id)
         self._has_text = True
         quote = _MARKUP.sub(r"\\\1", self._excerpts[source_id])

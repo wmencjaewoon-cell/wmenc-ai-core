@@ -52,7 +52,7 @@ Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버�
 
 | 메서드 및 경로 | 입력 | 출력 |
 | --- | --- | --- |
-| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location`, `home_id` | JSON 또는 NDJSON. `answer`와 도구 결과는 최종 응답에 포함 |
+| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location`, `home_id` | JSON 또는 NDJSON. 최종 응답에 `answer`, `display_answer`와 구조화된 결과 포함 |
 | `POST /api/v1/web/as/analyze` | `description`, 선택적인 `categories`, `symptoms`, `include_images`, `clarification_answer` | `WebAnalysisResult` |
 | `POST /api/v1/web/as/analyze-media` | `multipart/form-data`의 `payload` JSON 문자열과 반복 `files` | 같은 `WebAnalysisResult`. 사진 최대 5장·각 10MB, 동영상 1개·30MB·60초 |
 | `GET /api/v1/web/search/web?query=…` | 공개 웹 검색어 | 웹 결과, 검색 상태, 실패한 검색 엔진 |
@@ -64,26 +64,63 @@ Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버�
 
 채팅의 단독 날짜·시간 질문은 Core의 `WM_AI_TIMEZONE`에 맞춰 답합니다. 기본값은 `Asia/Seoul`입니다. JSON과 NDJSON의 `done`에 `done_reason: "system_time"`이 오면 기존 `answer`를 표시하면 됩니다. 날짜, 요일, 남은 일수의 응답 형식과 Windows 검증 명령은 [Core 실행 문서](../README.md#날짜와-시간)에 있습니다.
 
-뉴스, 날씨 등 최신 정보의 시점을 확인하지 못하면 `done_reason: "freshness_unverified"`와 확인 가능한 범위를 설명하는 `answer`가 옵니다. 화면에서 검색 상태를 표시할 때는 기존 `search_status`, `search_used`, `sources`를 사용합니다.
+뉴스나 오늘 날씨의 대체 검색에서 시점을 확인하지 못하면 `done_reason: "freshness_unverified"`와 확인 가능한 범위를 설명하는 `answer`가 옵니다. 직접 날씨 조회와 공사 일정 안내의 상태는 `tools.weather.status`에서 확인합니다. `completion_status`는 응답 전송 완료 상태이며 제공자별 조회 결과는 각 도구의 상태 필드에서 읽습니다.
 
 ### 채팅 도구 결과
 
-JSON 응답과 NDJSON의 `done`은 동일한 `tools` 객체를 제공합니다. 텍스트 본문은 기존 `answer`를 사용합니다. 구조화된 카드와 검색 실패 이유는 다음 필드에서 읽습니다.
+JSON과 NDJSON `done`의 `answer`에는 전체 Markdown이 있습니다. `delta`의 `content`를 순서대로 합치면 같은 값입니다. 이 값은 기존 클라이언트, 복사, 모델 대화 이력에 사용합니다. 카드가 있는 화면에서는 최종 본문을 `display_answer`로 교체하고 구조화된 카드를 그립니다. 빈 문자열은 카드만 표시하는 정상 값입니다. `display_answer`가 `null`이거나 생략된 이전 버전에는 기존 표시 로직을 사용합니다.
+
+```ts
+const markdown = result.display_answer ?? legacyMarkdown(result.answer)
+```
+
+한 답변에 뉴스와 날씨, 수리와 주변 업체처럼 여러 결과가 들어올 수 있습니다. 값이 있는 카드를 모두 그립니다. `answer`의 Markdown을 파싱해 뉴스 요약이나 기온을 다시 구성할 필요는 없습니다.
 
 | 필드 | 내용 |
 | --- | --- |
-| `tools.news.articles[]` | 제목, 요약, `publisher`, 원문 `url`, `source_id`, `publication_date`, `published_at`, `edition_date`, `event_date` |
+| `tools.news.articles[]` | `title`, `summary`, `publisher`, 원문 `url`, `source_id`, `publication_date`, `published_at`, `edition_date`, `event_date`, `category`, `evidence_basis` |
 | `tools.news.status` | `requested_date`는 요청 날짜 자료, `latest_available`은 당일 자료가 없어 찾은 최근 자료, `recent`는 날짜를 지정하지 않은 최근 검색, `unavailable`은 날짜를 확인할 수 있는 결과 없음 |
-| `tools.weather` | 기상청 출처, 지역, 관측 시각과 기온, 일 최저·최고 **예보**와 발표 시각, 시간대별 예보 시각과 강수 확률 |
+| `tools.news.category`, `requested_count` | 요청 분야와 목표 건수. 실제 건수는 `articles.length` |
+| `tools.weather` | 기상청 관측, 요청한 날짜 범위, 단기·중기 일별 예보, 출처·발표 시각 및 호출별 오류 |
 | `tools.nearby` | 검색 위치 유형, 반경, 실제 검색 업종, 결과 상태, 거리순 공개 업체 정보 |
 | `tools.calculations[]` | `operation`, `status`, 계산 설명 `answer`, 결과 `values`, 선택적인 `error_code` |
 | `tools.runs[]` | 실제 실행한 도구 이름, 상태, 밀리초 단위 소요 시간 |
+| `products`, `product_groups`, `product_search_status` | 기존 온라인 구매 후보, 공구·부품 연결과 검색 상태 |
 | `repair_result.procedure_status` | `reviewed`는 검토 가이드, `validated`는 검증된 생성 안내, `validation_failed`는 안전한 절차 검증 실패 |
 | `repair_result.applicability`, `validation_failure_codes` | 가이드 사용 조건과 실패한 서버 검증의 코드 |
 
-뉴스에서 `publication_date`와 `edition_date`는 요청 날짜에 해당하는지 표시하는 데 사용합니다. `event_date`는 요약에 행사일이나 발생일이 명시된 경우에만 채워집니다. `latest_available` 카드에는 각 자료에 실제로 표시된 날짜를 함께 표시합니다. `tools.weather.status`가 `partial`이면 있는 관측 및 예보 필드를 표시하고, `unconfigured`, `location_required`, `unavailable`에는 `answer` 또는 해당 상태를 표시합니다.
+뉴스의 `published_at`에 실제 발행 시각이 있으면 발행 시각을 표시합니다. `publication_date`는 발행 날짜, `edition_date`는 판본 날짜, `event_date`는 자료가 명시한 사건이나 행사 날짜입니다. `latest_available` 카드에는 각 자료의 실제 날짜를 함께 표시합니다. `evidence_basis`는 `public_article` 공개 본문 발췌, `publisher_metadata` 발행처 공개 요약, `publisher_feed` 공식 RSS 요약, `search_excerpt` 검색 발췌입니다. `source_id`는 `sources[].id`와 일치합니다.
+
+`tools.weather.status`가 `partial`이면 확인된 필드를 표시합니다. `unconfigured`는 설정 필요, `location_required`는 위치 확인 필요, `unavailable`은 조회 실패로 표시합니다. `done_reason: "weather_search_summary"`에서는 `sources`의 기상청 검색 발췌와 실제 자료 종류를 표시합니다. `tools.nearby.errors`에 `auth_required`가 오면 등록한 집을 기준으로 검색하려면 로그인해야 한다고 안내합니다.
 
 검토 가이드의 사진은 `images[].origin="reviewed_guide"`로 전달됩니다. 사진 카드 표시는 `images` 배열을 기준으로 하며 `image_search_used`는 SearXNG 이미지 검색 결과에 해당합니다. `repair_result.repair_steps[].image_ids`를 같은 응답의 `images[].id`로 연결합니다. 같은 제조사 원문은 `repair_result.sources`의 링크를 한 번 표시합니다.
+
+### 단기·중기 날씨 표시
+
+`tools.weather.daily_forecasts[]`를 `date` 순으로 표시합니다. `requested_start_date`와 `requested_end_date`는 한국 표준시로 해석한 요청 범위입니다. `requested_forecast_at`은 구체적인 시각을 물었을 때만 전달됩니다. `missing_dates`는 요청 범위 중 예보를 확보하지 못한 날짜입니다. 공개 API의 최대 조회 범위 바깥까지 요청하면 `issues`의 `kma_date_out_of_range`도 확인합니다.
+
+| 필드 | 표시 방법 |
+| --- | --- |
+| `location_source` | `selected_region` 지정 지역, `current` 동의한 현재 위치, `home` 본인 집, `representative_region` 대표동네, `work_site` 선택한 작업 현장. 결과 카드에는 `area`의 공개 지역명 또는 위치 유형만 사용합니다. |
+| `observation` | 실제 관측 `observed_at`, `temperature_c`, `humidity_percent`, `wind_speed_mps`, `precipitation`, `precipitation_mm_1h`와 `source`. 예보 시각과 별도로 표시합니다. |
+| `daily_forecasts[].date`, `weekday` | 날짜와 한국어 요일입니다. |
+| `daily_forecasts[].minimum_c`, `maximum_c` | 날짜별 최저·최고 예보. 각 값의 발표 시각, 기온 지점 및 출처는 `minimum_source`, `maximum_source`에 있습니다. |
+| `daily_forecasts[].precipitation_probability_percent` | 단위는 %. `precipitation_probability_basis`가 `day`이면 하루 값, `period_max`이면 오전·오후 중 최고값, `hourly_max`이면 반환된 시간대 중 최고값입니다. |
+| `daily_forecasts[].hourly[]` | 초단기·단기의 실제 예보 시각 `valid_at`, 기온, 하늘상태, 강수 형태·확률, 선택적 강수량 또는 강도와 `source`. 단기 마지막 연장일은 3시간 간격입니다. |
+| `daily_forecasts[].periods[]` | 중기의 `am`·`pm` 또는 `day` 단위 날씨와 강수 확률. `period_source`의 광역구역과 발표 시각을 함께 표시합니다. |
+| `daily_forecasts[].hourly_periods[]` | 반환된 단기 시간대에서 구성한 오전·오후 요약. 원본 `hourly`에서 정확한 시각과 출처를 확인합니다. |
+| `outlook` | 중기 전망의 지역 문구와 공식 출처. 날짜별 관측·예보 카드와 함께 표시할 수 있습니다. |
+| `issues[]` | `code`, `endpoint`, 선택적인 `category`, `http_status`, `provider_code`. 예를 들어 `kma_credentials`의 `20`은 `access_denied`, `30`은 `invalid_key`입니다. `kma_quota`, `kma_no_data`, `kma_timeout`, `kma_unavailable`도 구분할 수 있습니다. |
+
+`source`에는 `service`, `issued_at` (KST 오프셋 포함), `url`, 선택적인 `area`가 있습니다. 기온 지점과 강수 구역이 다를 수 있으므로 해당 출처의 지역명을 그대로 사용합니다. 시간대가 없는 중기예보는 오전·오후 또는 하루 카드로 표시합니다. 누락값은 `null`이며 0°C와 0%는 실제 값입니다. `kma_hour_unavailable`에서는 대체로 표시된 데이터의 실제 시간대를 기준으로 안내합니다.
+
+기존 `forecast_date`, `forecasts`, `minimum_c`, `maximum_c`, `forecast_issued_at`, `temperature_range_issued_at`, `source_url`, `errors`도 유지합니다. 기존 카드에는 요청 첫날의 호환 필드가 표시됩니다. 날짜 범위 전체를 카드로 표시하려면 `daily_forecasts`가 들어온 경우 해당 배열을 사용하고, 이전 Core에는 기존 필드를 사용합니다. 인증 키는 서버의 `KMA_SERVICE_KEY` 설정에서 관리합니다.
+
+지연으로 이전 발표분을 보여줄 때는 `kma_previous_issuance`와 각 값의 실제 `source.issued_at`을 사용합니다. 공개 REST의 현행 18시 발표는 발표일 기준 5~10일 후 필드를 제공하므로 중기 일별 배열에서 그 범위 밖의 값을 확장하지 않습니다. [기상청 중기 활용가이드](https://www.data.go.kr/cmm/cmm/fileDownload.do?atchFileId=FILE_000000007776938&fileDetailSn=1)
+
+### 채팅 진단 표시
+
+`diagnostics`는 Supabase 인증을 완료한 계정이 `WM_AI_WEB_TEST_USER_IDS`에 포함된 경우 JSON과 NDJSON `done`에 나타납니다. 전체 사용자 모드에서도 상세 진단은 같은 UUID 목록으로 제어합니다. `elapsed_ms`는 Core 처리 시간, `model_calls`와 `model_elapsed_ms`는 실제 Ollama 호출 수와 소요 시간입니다. `tools`는 도구별 상태와 시간, `news_articles`는 반환 기사 수, `engine_failures`는 검색 엔진별 분류와 확인 가능한 HTTP 상태, `weather_issues`와 `weather_cache`는 기상청 오류와 캐시 통계입니다. `completion_status`와 `done_reason`은 채팅 공통 필드와 같습니다. 인증과 사용량 제한 등 HTTP 오류 및 NDJSON `error`는 기존 오류 형식을 사용합니다.
 
 ### 계산과 미완료 응답 표시
 

@@ -1,289 +1,518 @@
 import asyncio
-import math
 import re
-from datetime import datetime, timedelta
-from urllib.parse import unquote
-from zoneinfo import ZoneInfo
-
-import httpx
+from collections.abc import Awaitable
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from uuid import UUID
 
 from app.config import Settings
 from app.errors import ApiError
-from app.fresh_search import fresh_search
-from app.kakao import KakaoLocalClient, coordinate
-from app.provider_http import provider_json
+from app.kakao import KakaoLocalClient
+from app.search_results import clean_text
+from app.supabase import SupabaseSession
+from app.tool_schema import (
+    MID_WEATHER_SOURCE, SHORT_WEATHER_SOURCE, DailyForecast, Forecast, Observation, WeatherIssue, WeatherOutlook, WeatherResult,
+)
 from app.system_context import SystemContext
-from app.tool_schema import Forecast, Observation, WeatherResult
-from app.user_context import coarse_region
-from app.user_schema import LocationInput
+from app.user_api import auth_required
+from app.user_context import UserContextService, coarse_region
+from app.user_schema import ChatLocation, LocationInput
+from app.weather_dates import KST, WeatherDays, weather_days
+from app.weather_forecasts import (
+    days_with_data, mid_days, mid_forecasts, mid_release, observation_from, observation_release,
+    short_forecasts, short_last_day, short_release, source, ultra_release,
+)
+from app.weather_provider import KMAProvider, MidEndpoint, ShortEndpoint, WeatherPayload
+from app.weather_regions import Grid, WeatherArea, coordinate_area, named_weather_region, weather_area
 
-_KST = ZoneInfo("Asia/Seoul")
-_CITY_GRIDS = {
-    "서울": (60, 127), "부산": (98, 76), "대구": (89, 90), "인천": (55, 124), "광주": (58, 74),
-    "대전": (67, 100), "울산": (102, 84), "세종": (66, 103), "제주": (52, 38),
-}
-_CITY_NAMES = {
-    **{city: city for city in _CITY_GRIDS}, "서울특별시": "서울", "세종특별자치시": "세종", "제주시": "제주",
-    **{city + "광역시": city for city in ("부산", "대구", "인천", "광주", "대전", "울산")},
-}
-_PERIOD = re.compile(r"(?<![가-힣])(?:오늘의?|내일의?|모레|지금|현재|이번\s*주)(?![가-힣])")
-_PLACE = re.compile(r"(?P<area>[가-힣0-9·]{2,}(?:\s+[가-힣0-9·]{2,}){0,3})\s+(?:날씨|기온|일기\s*예보|기상\s*(?:특보|예보))")
-_UNSPECIFIED_AREA = re.compile(r"우리|요즘|이번|최근|최신|어떤|오늘|내일|모레|여기|지금|현재|알려|아파트|오피스텔|빌라|빌딩")
-_PRECIPITATION = {0: "없음", 1: "비", 2: "비 또는 눈", 3: "눈", 4: "소나기", 5: "빗방울", 6: "빗방울 또는 눈날림", 7: "눈날림"}
-_SKY = {1: "맑음", 3: "구름 많음", 4: "흐림"}
-
-
-def _grid(lat: float, lng: float) -> tuple[int, int] | None:
-    if not 32 <= lat <= 44 or not 123 <= lng <= 133:
-        return None
-    # KMA's 5 km DFS grid uses Lambert conformal conic projection.
-    first, second, origin_lat, origin_lng = map(math.radians, (30, 60, 38, 126))
-    def angle(phi: float) -> float:
-        return math.tan(math.pi / 4 + phi / 2)
-    power = math.log(math.cos(first) / math.cos(second)) / math.log(angle(second) / angle(first))
-    factor = angle(first) ** power * math.cos(first) / power
-    earth_radius = 6371.00877 / 5
-    origin_r = earth_radius * factor / angle(origin_lat) ** power
-    radius = earth_radius * factor / angle(math.radians(lat)) ** power
-    theta = (math.radians(lng) - origin_lng) * power
-    return math.floor(radius * math.sin(theta) + 43.5), math.floor(origin_r - radius * math.cos(theta) + 136.5)
+_TERMINAL_PROVIDER_ERRORS = {"kma_credentials", "kma_quota", "kma_local_rate_limited", "kma_invalid_request",
+                             "kma_service_unavailable", "kma_key_encoding"}
+_PERIOD_LABELS = {"am": "오전", "pm": "오후", "day": "하루"}
+_POP_LABELS = {"day": "하루 강수 확률", "period_max": "오전·오후 중 최고 강수 확률", "hourly_max": "제공 시간대 중 최고 강수 확률"}
+_HOME = re.compile(r"(?:우리|내|제)\s*집|등록한\s*집|선택한\s*집")
+_CURRENT = re.compile(r"내\s*주변|현재\s*위치|지금\s*있는\s*곳")
+_SITE = re.compile(r"(?:공사|시공|선택한)\s*현장")
+_SAVED = re.compile(r"대표\s*동네|(?:우리|내|제)\s*동네")
+_WORK_SCHEDULE = re.compile(r"일정|언제|날짜|좋은\s*날|추천")
 
 
-def _weather_area(question: str) -> str | None:
-    text = _PERIOD.sub(" ", question)
-    for match in _PLACE.finditer(text):
-        words = match["area"].split()
-        for start in range(len(words)):
-            area = " ".join(words[start:])
-            if coarse_region(area) == area or area in _CITY_NAMES:
-                return area
-        last = words[-1]
-        if re.fullmatch(r"[가-힣]{2,8}", last) and not _UNSPECIFIED_AREA.search(last):
-            return last
-    return None
+def _record_issue(result: WeatherResult, issue: WeatherIssue) -> None:
+    result.errors.append(issue.code)
+    result.issues.append(issue)
 
 
-def _decimal(value: object, limit: int = 100) -> float | None:
-    return coordinate(value, limit)
+def _can_retry(issue: WeatherIssue | None) -> bool:
+    return issue is None or issue.code == "kma_no_data"
 
 
-def _percent(value: object) -> int | None:
-    number = _decimal(value)
-    return int(number) if number is not None and number >= 0 and number.is_integer() else None
+def _range_for(day: DailyForecast) -> str:
+    return " · ".join(label for label in (
+        f"최저 {day.minimum_c:g}°C" if day.minimum_c is not None else "",
+        f"최고 {day.maximum_c:g}°C" if day.maximum_c is not None else "",
+    ) if label)
 
 
-def _forecast_release(now: datetime) -> datetime:
-    available = now - timedelta(minutes=10)
-    for hour in (23, 20, 17, 14, 11, 8, 5, 2):
-        if hour <= available.hour:
-            return available.replace(hour=hour, minute=0, second=0, microsecond=0)
-    return available.replace(hour=23, minute=0, second=0, microsecond=0) - timedelta(days=1)
+def _copy_extrema(current: DailyForecast, fallback: DailyForecast) -> None:
+    if current.minimum_c is None:
+        current.minimum_c, current.minimum_source = fallback.minimum_c, fallback.minimum_source
+    if current.maximum_c is None:
+        current.maximum_c, current.maximum_source = fallback.maximum_c, fallback.maximum_source
 
 
-def _values(rows: list[dict], release: datetime, *, observation: bool = False) -> dict:
-    day, hour = release.strftime("%Y%m%d"), release.strftime("%H%M")
-    return {row["category"]: row.get("obsrValue" if observation else "fcstValue") for row in rows
-            if row.get("baseDate") == day and row.get("baseTime") == hour and isinstance(row.get("category"), str)}
+def _has_short_probability(day: DailyForecast) -> bool:
+    return any(hour.precipitation_probability_percent is not None for hour in day.hourly)
+
+
+def _needs_mid_fields(day: DailyForecast | None) -> bool:
+    return day is None or day.minimum_c is None or day.maximum_c is None or not _has_short_probability(day)
 
 
 class KMAWeather:
     def __init__(self, settings: Settings, kakao: KakaoLocalClient) -> None:
-        self._key = settings.kma_service_key
-        self._timeout = settings.provider_timeout
+        self._provider = KMAProvider(settings)
         self._kakao = kakao
-        self._http = httpx.AsyncClient(
-            base_url="https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/", trust_env=False,
-            follow_redirects=False, timeout=self._timeout,
-        ) if self._key is not None else None
 
     @property
     def enabled(self) -> bool:
-        return self._http is not None
+        return self._provider.enabled
 
     async def aclose(self) -> None:
-        if self._http is not None:
-            await self._http.aclose()
+        await self._provider.aclose()
 
-    async def _locate(self, question: str, location: LocationInput | None) -> tuple[str | None, tuple[int, int] | None]:
-        area = _weather_area(question)
-        if area:
-            city = _CITY_NAMES.get(area)
-            if city:
-                return area, _CITY_GRIDS[city]
-            point = await self._kakao.geocode_region(area) if self._kakao.enabled else None
-            return area, _grid(*point) if point else None
+    async def _named_area(self, name: str) -> WeatherArea:
+        selected = weather_area(name)
+        if selected.grid is not None or selected.mid.station is not None or not self._kakao.enabled:
+            return selected
+        # Only a public administrative area is sent to the geocoder.
+        region = coarse_region(name)
+        if region == name or name.endswith("역"):
+            point = await self._kakao.geocode_region(name)
+            if point:
+                return coordinate_area(*point, name=name)
+        return selected
+
+    async def _app_area(self, item: ChatLocation) -> WeatherArea:
+        name = coarse_region(item.address)
+        if item.latitude is not None and item.longitude is not None:
+            area = coordinate_area(item.latitude, item.longitude, name=name)
+        else:
+            area = await self._named_area(name) if name else WeatherArea(None)
+        return replace(area, location_source=item.source)
+
+    async def _locate(
+        self, question: str, location: LocationInput | None, user: SupabaseSession | None, home_id: UUID | None,
+    ) -> WeatherArea:
+        if named := named_weather_region(question):
+            return replace(await self._named_area(named), location_source="selected_region")
         entries = location if isinstance(location, list) else [location] if location else []
-        for item in sorted(entries, key=lambda item: ("selected_region", "work_site", "current").index(item.source)):
-            if item.source == "current" and not item.consent:
-                continue
-            if item.latitude is not None and item.longitude is not None:
-                return coarse_region(item.address) or "선택한 위치", _grid(item.latitude, item.longitude)
-            area = coarse_region(item.address)
-            if area:
-                return await self._locate(f"{area} 날씨", None)
-        return None, None
+        selected = {item.source: item for item in entries if item.source != "current" or item.consent}
+        if len({item.source for item in entries}) != len(entries):
+            raise ApiError(400, "duplicate_location_source", "같은 유형의 위치는 한 개만 보내 주세요.")
+        if _CURRENT.search(question):
+            return await self._app_area(selected["current"]) if "current" in selected else WeatherArea(None, location_source="current")
+        if _HOME.search(question) or home_id is not None:
+            if user is None:
+                raise auth_required()
+            point = await UserContextService(user).home_coordinates(home_id)
+            area = coordinate_area(*point) if point else WeatherArea(None)
+            return replace(area, name="등록한 집" if point else None, location_source="home")
+        if _SITE.search(question):
+            return await self._app_area(selected["work_site"]) if "work_site" in selected else WeatherArea(None, location_source="work_site")
+        if not _SAVED.search(question):
+            for provider in ("selected_region", "current", "work_site"):
+                if item := selected.get(provider):
+                    return await self._app_area(item)
+        if user is not None:
+            saved = await UserContextService(user).saved_region()
+            if saved.region and saved.region.region_name:
+                return replace(await self._named_area(saved.region.region_name), location_source="representative_region")
+        return WeatherArea(None)
 
-    async def _rows(self, endpoint: str, release: datetime, grid: tuple[int, int]) -> list[dict]:
-        assert self._http is not None and self._key is not None
-        data = await provider_json(self._http, endpoint, {
-            "serviceKey": unquote(self._key.get_secret_value()), "dataType": "JSON", "pageNo": 1, "numOfRows": 1000,
-            "base_date": release.strftime("%Y%m%d"), "base_time": release.strftime("%H%M"), "nx": grid[0], "ny": grid[1],
-        }, self._timeout, "kma")
-        try:
-            response = data["response"]
-            code = str(response["header"]["resultCode"])
-        except (KeyError, TypeError):
-            raise ApiError(502, "kma_invalid_response", "기상청 데이터의 응답 형식을 확인할 수 없습니다.") from None
-        if code == "03":
-            return []
-        if code not in {"00", "0"}:
-            error = "kma_quota" if code == "22" else "kma_credentials" if code in {"20", "30", "31", "32"} else "kma_error"
-            raise ApiError(503, error, "기상청 데이터 요청을 처리할 수 없습니다.")
-        try:
-            items = response["body"]["items"]["item"]
-        except (KeyError, TypeError):
-            items = None
-        if not isinstance(items, list):
-            raise ApiError(502, "kma_invalid_response", "기상청의 항목 형식을 확인할 수 없습니다.")
-        day, hour = release.strftime("%Y%m%d"), release.strftime("%H%M")
-        return [item for item in items if isinstance(item, dict) and item.get("baseDate") == day and item.get("baseTime") == hour]
+    async def _recent_short(self, endpoint: ShortEndpoint, release: datetime,
+                            previous: datetime, grid: Grid) -> tuple[datetime, WeatherPayload]:
+        payload = await self._provider.short(endpoint, release, grid)
+        if payload[0] or not _can_retry(payload[1]):
+            return release, payload
+        rows, issue = await self._provider.short(endpoint, previous, grid)
+        if not rows:
+            return release, (rows, issue) if issue and not _can_retry(issue) else payload
+        return previous, (rows, issue or WeatherIssue(endpoint=endpoint, code="kma_previous_issuance"))
 
-    async def _observation(self, now: datetime, grid: tuple[int, int]) -> Observation | None:
-        release = (now - timedelta(minutes=10)).replace(minute=0, second=0, microsecond=0)
-        for _ in range(2):
-            values = _values(await self._rows("getUltraSrtNcst", release, grid), release, observation=True)
-            if values:
-                observation = Observation(
-                    observed_at=release, temperature_c=_decimal(values.get("T1H")),
-                    humidity_percent=_percent(values.get("REH")), precipitation=_PRECIPITATION.get(_percent(values.get("PTY"))),
-                )
-                if any(value is not None for value in (observation.temperature_c, observation.humidity_percent, observation.precipitation)):
-                    return observation
-            release -= timedelta(hours=1)
-        return None
+    async def _observation(self, now: datetime, grid: Grid, area: str | None) -> tuple[Observation | None, WeatherIssue | None]:
+        release = observation_release(now)
+        actual, (rows, issue) = await self._recent_short("getUltraSrtNcst", release, release - timedelta(hours=1), grid)
+        return observation_from(rows, actual, area), issue
 
-    async def _forecast(self, now: datetime, day_offset: int, grid: tuple[int, int]) -> tuple:
-        day = (now + timedelta(days=day_offset)).strftime("%Y%m%d")
-        release = _forecast_release(now)
-        rows = await self._rows("getVilageFcst", release, grid)
-        windows: dict[datetime, dict[str, object]] = {}
-        for row in rows:
-            if row.get("fcstDate") != day or not isinstance(row.get("category"), str):
-                continue
-            try:
-                valid = datetime.strptime(f"{day}{row['fcstTime']}", "%Y%m%d%H%M").replace(tzinfo=_KST)
-            except (KeyError, ValueError):
-                continue
-            windows.setdefault(valid, {})[row["category"]] = row.get("fcstValue")
-        forecast = []
-        for valid, window in sorted(windows.items()):
-            if valid < now.replace(minute=0, second=0, microsecond=0):
-                continue
-            values = {
-                "temperature_c": _decimal(window.get("TMP")), "precipitation_probability_percent": _percent(window.get("POP")),
-                "sky": _SKY.get(_percent(window.get("SKY"))), "precipitation": _PRECIPITATION.get(_percent(window.get("PTY"))),
-            }
-            if any(value is not None for value in values.values()):
-                forecast.append(Forecast(valid_at=valid, **values))
-                if len(forecast) == 4:
-                    break
-
-        low, high = self._range(rows, day)
-        range_release = release
-        range_error = None
-        # An afternoon issue can omit the morning minimum. Use a single earlier issue for the daily range.
+    async def _village(self, now: datetime, grid: Grid, area: str | None,
+                       dates: set[date]) -> tuple[dict[date, DailyForecast], list[WeatherIssue]]:
+        latest = short_release(now)
+        earlier = short_release(latest - timedelta(minutes=1))
+        release, (rows, issue) = await self._recent_short("getVilageFcst", latest, earlier, grid)
+        days = short_forecasts(rows, release, area, dates, now)
+        issues = [issue] if issue else []
+        today = now.date()
+        today_slice = days.get(today)
         morning = now.replace(hour=2, minute=0, second=0, microsecond=0)
-        if (low is None or high is None) and release > morning and day_offset == 0:
-            try:
-                earlier = await self._rows("getVilageFcst", morning, grid)
-                earlier_low, earlier_high = self._range(earlier, day)
-                if earlier_low is not None and earlier_high is not None:
-                    low, high, range_release = earlier_low, earlier_high, morning
-            except ApiError as error:
-                range_error = error.detail.code
-        return (release if forecast else None, forecast, range_release if low is not None or high is not None else None,
-                low, high, range_error)
+        if today in dates and release > morning and (issue is None or issue.code == "kma_previous_issuance") and (today_slice is None
+            or today_slice.minimum_c is None or today_slice.maximum_c is None):
+            early_rows, error = await self._provider.short("getVilageFcst", morning, grid)
+            early = short_forecasts(early_rows, morning, area, {today}, now).get(today)
+            if error:
+                issues.append(error)
+            if early:
+                day = days.setdefault(today, DailyForecast(date=today))
+                if early.minimum_c is not None and early.maximum_c is not None:
+                    day.minimum_c, day.minimum_source = early.minimum_c, early.minimum_source
+                    day.maximum_c, day.maximum_source = early.maximum_c, early.maximum_source
+                else:
+                    _copy_extrema(day, early)
+        return days, issues
+
+    async def _ultra(self, now: datetime, grid: Grid, area: str | None,
+                     dates: set[date]) -> tuple[dict[date, DailyForecast], WeatherIssue | None]:
+        release = ultra_release(now)
+        actual, (rows, issue) = await self._recent_short("getUltraSrtFcst", release, release - timedelta(hours=1), grid)
+        return short_forecasts(rows, actual, area, dates, now, ultra=True), issue
+
+    async def _recent_mid(self, endpoint: MidEndpoint, release: datetime, selector: str | int,
+                          now: datetime) -> tuple[datetime, WeatherPayload]:
+        payload = await self._provider.mid(endpoint, release, selector)
+        if payload[0] or not _can_retry(payload[1]):
+            return release, payload
+        previous = mid_release(release - timedelta(minutes=1))
+        age = now - previous
+        if age <= timedelta(hours=24):
+            earlier = await self._provider.mid(endpoint, previous, selector)
+        elif age <= timedelta(hours=24, minutes=15):
+            earlier = self._provider.cached_previous_mid(endpoint, previous, selector)
+        else:
+            earlier = None
+        if earlier and earlier[0]:
+            return previous, (earlier[0], earlier[1] or WeatherIssue(endpoint=endpoint, code="kma_previous_issuance"))
+        return release, payload
+
+    async def _medium(self, release: datetime, place: WeatherArea, dates: set[date], now: datetime,
+                      result: WeatherResult) -> dict[date, DailyForecast]:
+        mid = place.mid
+        calls: dict[MidEndpoint, str | int] = {}
+        if mid.land_code:
+            calls["getMidLandFcst"] = mid.land_code
+        if mid.temperature_code:
+            calls["getMidTa"] = mid.temperature_code
+        if mid.station:
+            calls["getMidFcst"] = mid.station
+        if not calls:
+            _record_issue(result, WeatherIssue(code="kma_mid_region_required"))
+            return {}
+        responses = await asyncio.gather(*(self._recent_mid(endpoint, release, value, now) for endpoint, value in calls.items()))
+        records = {}
+        for (endpoint, value), (issued, (rows, issue)) in zip(calls.items(), responses, strict=True):
+            if issue:
+                _record_issue(result, issue)
+            if endpoint == "getMidFcst":
+                record = next((row for row in rows if str(row.get("stnId", value)) == str(value) and row.get("wfSv")), {})
+            else:
+                record = next((row for row in rows if row.get("regId", row.get("regid")) == value), {})
+            if not record and not issue:
+                _record_issue(result, WeatherIssue(endpoint=endpoint, code="kma_no_data" if not rows else "kma_region_mismatch"))
+            records[endpoint] = (issued, record)
+        outlook_issue, outlook = records.get("getMidFcst", (release, {}))
+        overview = clean_text(outlook.get("wfSv"), 1000)
+        if overview:
+            result.outlook = WeatherOutlook(text=overview, source=source("mid", outlook_issue, mid.land_name or place.name))
+        land_issue, land = records.get("getMidLandFcst", (release, {}))
+        temp_issue, temperatures = records.get("getMidTa", (release, {}))
+        days = mid_forecasts(land, {}, land_issue, mid.land_name, None, dates)
+        for day, forecast in mid_forecasts({}, temperatures, temp_issue, None, mid.temperature_name, dates).items():
+            _copy_extrema(days.setdefault(day, forecast), forecast)
+        return days
+
+    async def report(
+        self, question: str, location: LocationInput | None, context: SystemContext, *,
+        user: SupabaseSession | None = None, home_id: UUID | None = None,
+    ) -> WeatherResult:
+        with self._provider.measure_cache() as counts:
+            result = await self._report(question, location, context, user, home_id)
+        result._cache = counts
+        return result
+
+    async def _report(
+        self, question: str, location: LocationInput | None, context: SystemContext,
+        user: SupabaseSession | None, home_id: UUID | None,
+    ) -> WeatherResult:
+        now = context.now.astimezone(KST)
+        period = weather_days(question, now)
+        result = WeatherResult(status="unavailable", forecast_date=period.start, requested_start_date=period.start,
+                               requested_end_date=period.end)
+        if period.hour is not None and not period.invalid:
+            result.requested_forecast_at = datetime.combine(period.start, time(period.hour, period.minute), tzinfo=KST)
+        max_date = now.date() + timedelta(days=10)
+        if period.invalid or period.start < now.date() or period.end > max_date:
+            _record_issue(result, WeatherIssue(code="kma_invalid_date" if period.invalid else "kma_date_out_of_range"))
+        first, last = max(period.start, now.date()), min(period.end, max_date)
+        if period.invalid or first > last:
+            return result
+        if not self.enabled:
+            result.status = "unconfigured"
+            result.area = named_weather_region(question)
+            _record_issue(result, WeatherIssue(code="kma_unconfigured"))
+            return result
+        try:
+            place = await self._locate(question, location, user, home_id)
+        except ApiError as error:
+            if error.status_code in {400, 401, 403}:
+                raise
+            _record_issue(result, WeatherIssue(code=error.detail.code))
+            return result
+        result.area = place.name
+        result.location_source = place.location_source
+        if place.grid is None and not place.mid.available:
+            result.status = "location_required"
+            return result
+
+        dates = {first + timedelta(days=offset) for offset in range((last - first).days + 1)}
+        today = now.date()
+        medium_release = mid_release(now)
+        medium_window = {medium_release.date() + timedelta(days=offset) for offset in mid_days(medium_release)}
+        village_window = {day for day in dates if day <= short_last_day(short_release(now))} if place.grid else set()
+        medium_needed = (dates - village_window) & medium_window
+        if medium_needed and not village_window:
+            result.source_url = MID_WEATHER_SOURCE
+        medium_job = asyncio.create_task(self._medium(medium_release, place, dates, now, result)) if medium_needed else None
+        try:
+            days = await self._available_short(now, place, dates, village_window, period, result)
+            if medium_job is not None:
+                medium = await medium_job
+            elif any(_needs_mid_fields(days.get(day)) for day in dates & medium_window):
+                medium = await self._medium(medium_release, place, dates, now, result)
+            else:
+                medium = {}
+        finally:
+            if medium_job is not None:
+                if not medium_job.done():
+                    medium_job.cancel()
+                await asyncio.gather(medium_job, return_exceptions=True)
+        for day, forecast in medium.items():
+            prior = days.setdefault(day, forecast)
+            if prior is not forecast:
+                _copy_extrema(prior, forecast)
+                if not _has_short_probability(prior):
+                    prior.periods, prior.period_source = forecast.periods, forecast.period_source
+
+        result.daily_forecasts = days_with_data(days)
+        result.missing_dates = sorted(dates - {day.date for day in result.daily_forecasts})
+        if any(day > max(medium_window) and day not in village_window for day in result.missing_dates):
+            _record_issue(result, WeatherIssue(code="kma_forecast_not_published"))
+        if result.requested_forecast_at and result.daily_forecasts and not any(
+            forecast.valid_at == result.requested_forecast_at for day in result.daily_forecasts for forecast in day.hourly
+        ):
+            _record_issue(result, WeatherIssue(code="kma_hour_unavailable"))
+        if not result.daily_forecasts and not result.observation and not result.outlook:
+            if not result.errors:
+                _record_issue(result, WeatherIssue(code="kma_no_data"))
+            return result
+        complete = not (result.errors or result.missing_dates or (today in dates and not result.observation))
+        result.status = "success" if complete and all(
+            day.minimum_c is not None and day.maximum_c is not None and day.precipitation_probability_percent is not None
+            for day in result.daily_forecasts
+        ) else "partial"
+        self._legacy_fields(result)
+        return result
+
+    async def _available_short(self, now: datetime, place: WeatherArea, dates: set[date], village_days: set[date],
+                               period: WeatherDays, result: WeatherResult) -> dict[date, DailyForecast]:
+        if place.grid is None or not village_days:
+            return {}
+        today = now.date()
+        # Issue lookups run together while KMAProvider coalesces identical provider requests.
+        village_job = self._village(now, place.grid, place.name, village_days)
+        observation_job: Awaitable = (self._observation(now, place.grid, place.name) if today in dates else _empty_observation())
+        ultra_job: Awaitable = (self._ultra(now, place.grid, place.name, dates) if period.near_term else _empty_ultra())
+        (days, issues), (result.observation, observation_issue), (ultra, ultra_issue) = await asyncio.gather(
+            village_job, observation_job, ultra_job,
+        )
+        if observation_issue:
+            _record_issue(result, observation_issue)
+        if today in dates and not period.near_term and (today not in days or not days[today].hourly):
+            if not any(issue.code in _TERMINAL_PROVIDER_ERRORS for issue in issues):
+                ultra, ultra_issue = await self._ultra(now, place.grid, place.name, dates)
+        if ultra_issue:
+            _record_issue(result, ultra_issue)
+        for issue in issues:
+            _record_issue(result, issue)
+        for day, forecast in ultra.items():
+            if day not in days:
+                days[day] = forecast
+                continue
+            hours = {hour.valid_at: hour for hour in days[day].hourly}
+            for hour in forecast.hourly:
+                existing = hours.get(hour.valid_at)
+                if existing is None or existing.precipitation_probability_percent is None or hour.precipitation_probability_percent is not None:
+                    hours[hour.valid_at] = hour
+            days[day].hourly = sorted(hours.values(), key=lambda hour: hour.valid_at)
+        return days
 
     @staticmethod
-    def _range(rows: list[dict], day: str) -> tuple[float | None, float | None]:
-        values = {row["category"]: row.get("fcstValue") for row in rows
-                  if row.get("fcstDate") == day and row.get("category") in ("TMN", "TMX")}
-        return _decimal(values.get("TMN")), _decimal(values.get("TMX"))
+    def _legacy_fields(result: WeatherResult) -> None:
+        day = next((day for day in result.daily_forecasts if day.date == result.requested_start_date), None)
+        if day:
+            result.minimum_c, result.maximum_c = day.minimum_c, day.maximum_c
+            times = {item.issued_at for item in (day.minimum_source, day.maximum_source) if item}
+            if len(times) == 1:
+                result.temperature_range_issued_at = next(iter(times))
+            hours = _selected_hours(day, result.requested_forecast_at)
+            if hours:
+                first_source = hours[0].source
+                result.forecast_issued_at = first_source.issued_at if first_source else None
+                result.forecasts = [hour for hour in hours if hour.source == first_source][:4]
+        if not result.observation and not any(day.hourly for day in result.daily_forecasts) and _mid_only(result):
+            result.source_url = MID_WEATHER_SOURCE
 
-    async def report(self, question: str, location: LocationInput | None, context: SystemContext) -> WeatherResult:
-        if not self.enabled:
-            return WeatherResult(status="unconfigured", errors=["kma_unconfigured"])
-        try:
-            area, grid = await self._locate(question, location)
-        except ApiError as error:
-            return WeatherResult(status="unavailable", errors=[error.detail.code])
-        if grid is None:
-            return WeatherResult(status="location_required", area=area)
-        now = context.now.astimezone(_KST)
-        plan = fresh_search(question, SystemContext(now))
-        offset = (plan.day - now.date()).days if plan and plan.day else 0
-        if not 0 <= offset <= 2:
-            return WeatherResult(status="unavailable", area=area, errors=["kma_date_out_of_range"])
-        observation, forecast = await asyncio.gather(
-            self._observation(now, grid), self._forecast(now, offset, grid), return_exceptions=True,
-        )
-        result = WeatherResult(status="unavailable", area=area, forecast_date=(now + timedelta(days=offset)).date())
-        if isinstance(observation, ApiError):
-            result.errors.append(observation.detail.code)
-        elif isinstance(observation, BaseException):
-            raise observation
+
+async def _empty_observation() -> tuple[None, None]:
+    return None, None
+
+
+async def _empty_ultra() -> tuple[dict[date, DailyForecast], None]:
+    return {}, None
+
+
+def _selected_hours(day: DailyForecast, requested: datetime | None) -> list[Forecast]:
+    if requested is None:
+        return day.hourly
+    exact = [hour for hour in day.hourly if hour.valid_at == requested]
+    if exact:
+        return exact
+    closest = sorted(day.hourly, key=lambda hour: abs(hour.valid_at - requested))[:2]
+    return sorted(closest, key=lambda hour: hour.valid_at)
+
+
+def _mid_only(result: WeatherResult) -> bool:
+    sources = [item for day in result.daily_forecasts for item in (day.minimum_source, day.maximum_source, day.period_source) if item]
+    return all(evidence.service == "mid" for evidence in sources)
+
+
+_WEATHER_ERRORS = {
+    "kma_unconfigured": "기상청 관측·예보 조회가 아직 설정되지 않았습니다.",
+    "kma_credentials": "이 기상청 API의 이용 승인 또는 인증 상태를 확인해 주세요.",
+    "kma_key_encoding": "기상청 일반 인증키 형식이 올바르지 않습니다. 공공데이터포털의 일반 인증키 설정을 확인해 주세요.",
+    "kma_quota": "기상청 API의 호출 한도에 도달했습니다.",
+    "kma_local_rate_limited": "날씨 조회 요청이 몰려 잠시 뒤 다시 확인할 수 있습니다.",
+    "kma_timeout": "기상청 응답 시간이 초과됐습니다.",
+    "kma_unavailable": "기상청 API에 연결하지 못했습니다.",
+    "kma_no_data": "해당 시점에 공개된 관측·예보 자료가 없습니다.",
+    "kma_invalid_response": "기상청 응답 형식을 확인하지 못했습니다.",
+    "kma_incomplete_response": "기상청이 반환한 예보 일부만 확인했습니다.",
+    "kma_invalid_request": "기상청에서 요청 조건을 받아들이지 않았습니다.",
+    "kma_invalid_date": "날짜 또는 조회 시각을 확인해 주세요.",
+    "kma_date_out_of_range": "현재 공개 예보 범위에 포함되지 않은 날짜가 있습니다.",
+    "kma_hour_unavailable": "요청한 시각의 별도 예보가 없어 제공된 예보 시각이나 시간 구간을 표시합니다.",
+    "kma_forecast_not_published": "최근 발표에 포함되지 않은 날짜는 이후 발표에서 확인할 수 있습니다.",
+    "kma_previous_issuance": "최신 발표 자료가 아직 제공되지 않아 확인한 이전 발표분을 표시합니다.",
+    "kma_mid_region_required": "이 지역의 중기예보 구역을 확인할 수 없습니다. 시·군·구를 지정해 주세요.",
+}
+_WEATHER_ACCESS_ERRORS = {
+    "access_denied": "해당 기상청 조회서비스의 활용 승인을 확인해 주세요.",
+    "invalid_key": "기상청 인증키가 등록되지 않았습니다. 일반 인증키 설정을 확인해 주세요.",
+    "key_suspended": "기상청 인증키가 일시 중지 상태입니다.",
+    "key_expired": "기상청 인증키의 사용 기한이 만료됐습니다.",
+    "source_ip_denied": "현재 서버 IP의 기상청 API 접근이 허용되지 않았습니다.",
+    "unsigned_request": "기상청에서 이 요청의 인증 방식을 수락하지 않았습니다.",
+}
+
+
+def _error_lines(result: WeatherResult, default: str | None = None) -> list[str]:
+    return list(dict.fromkeys(
+        message for issue in result.issues
+        if (message := _WEATHER_ACCESS_ERRORS.get(issue.category) or _WEATHER_ERRORS.get(issue.code, default))
+    ))
+
+
+def weather_work_advice(result: WeatherResult, question: str) -> str:
+    guidance = ["### 공사 일정과 작업 전 확인 사항"]
+    if not result.daily_forecasts:
+        guidance.append("날짜별 예보를 확보하지 못해 날씨를 근거로 작업일을 추천할 수 없습니다.")
+    elif _WORK_SCHEDULE.search(question):
+        probabilities = [(day.precipitation_probability_percent, day.date) for day in result.daily_forecasts
+                         if day.precipitation_probability_percent is not None]
+        if probabilities:
+            days = ", ".join(f"{day:%m월 %d일}" for _, day in sorted(probabilities)[:2])
+            guidance.append(f"확인된 예보에서 강수 확률이 낮은 순으로 실외 작업 후보일은 **{days}**입니다.")
         else:
-            result.observation = observation
-        if isinstance(forecast, ApiError):
-            result.errors.append(forecast.detail.code)
-        elif isinstance(forecast, BaseException):
-            raise forecast
-        else:
-            (result.forecast_issued_at, result.forecasts, result.temperature_range_issued_at,
-             result.minimum_c, result.maximum_c, range_error) = forecast
-            if range_error:
-                result.errors.append(range_error)
-        if result.observation or result.forecasts or result.temperature_range_issued_at:
-            result.status = "success" if (result.observation and result.forecasts
-                                          and result.minimum_c is not None and result.maximum_c is not None) else "partial"
-        elif not result.errors:
-            result.errors.append("kma_no_data")
-        return result
+            guidance.append("날짜별 강수 확률을 확보하지 못해 실외 작업 후보일을 비교할 수 없습니다.")
+    guidance.extend((
+        "- 실외 작업 전 최신 예보·특보와 현장 상태를 다시 확인하세요.",
+        "- 공법과 자재의 온도·습도 조건은 시방서와 제조사 지침에서 확인하세요.",
+        "- 강수·강풍 등으로 안전 확보가 어렵다면 현장 책임자와 작업 연기를 검토하세요.",
+    ))
+    return "\n\n".join(guidance)
 
 
 def weather_answer(result: WeatherResult) -> str:
     if result.status == "location_required":
-        return "날씨를 확인할 시·군·구나 지도에서 선택한 위치를 보내 주세요."
-    if result.status == "unconfigured":
-        return "기상청 관측·예보 조회가 아직 설정되지 않았습니다."
-    if result.status == "unavailable":
-        return "기상청의 관측·예보 데이터를 현재 확인할 수 없습니다."
-    lines = [f"### {result.area or '선택한 지역'} 기상청 관측과 예보"]
+        if result.location_source == "current":
+            return "현재 위치 사용에 동의하거나 다른 지역을 지정해 주세요."
+        if result.location_source == "home":
+            return "날씨를 조회할 수 있도록 등록한 집의 위치를 확인해 주세요."
+        if result.location_source == "work_site":
+            return "날씨를 확인할 공사 현장의 위치나 행정구역을 지정해 주세요."
+        return "날씨를 확인할 지역의 시·군·구 이름을 보내 주세요. 같은 이름이 여러 지역에 있으면 시·도를 함께 알려 주세요."
+    if result.status in {"unconfigured", "unavailable"}:
+        default = "기상청의 관측·예보 데이터를 현재 확인할 수 없습니다."
+        return " ".join(_error_lines(result, default)) or default
+
+    lines = [f"### {result.area or '선택한 지역'} 기상청 날씨"]
     if observation := result.observation:
-        fields = []
-        if observation.temperature_c is not None:
-            fields.append(f"기온 {observation.temperature_c:g}°C")
-        if observation.humidity_percent is not None:
-            fields.append(f"습도 {observation.humidity_percent}%")
-        if observation.precipitation is not None:
-            fields.append(f"강수 형태 {observation.precipitation}")
-        lines.append(f"- 관측 {observation.observed_at:%m/%d %H:%M} KST · " + ", ".join(fields))
-    if result.temperature_range_issued_at:
-        values = []
-        if result.minimum_c is not None:
-            values.append(f"최저 {result.minimum_c:g}°C")
-        if result.maximum_c is not None:
-            values.append(f"최고 {result.maximum_c:g}°C")
-        lines.append(f"- {result.forecast_date:%m/%d} 최저·최고 예보 ({result.temperature_range_issued_at:%m/%d %H:%M} KST 발표) · "
-                     + ", ".join(values))
-    if result.forecast_issued_at:
-        lines.append(f"- 시간대별 예보 ({result.forecast_issued_at:%m/%d %H:%M} KST 발표)")
-        for forecast in result.forecasts:
-            details = [value for value in (forecast.sky, f"강수 {forecast.precipitation}" if forecast.precipitation else None) if value]
-            if forecast.temperature_c is not None:
-                details.append(f"{forecast.temperature_c:g}°C")
-            if forecast.precipitation_probability_percent is not None:
-                details.append(f"강수 확률 {forecast.precipitation_probability_percent}%")
-            if details:
-                lines.append(f"  - {forecast.valid_at:%m/%d %H:%M} · " + ", ".join(details))
+        fields = [
+            f"기온 {observation.temperature_c:g}°C" if observation.temperature_c is not None else "",
+            f"습도 {observation.humidity_percent}%" if observation.humidity_percent is not None else "",
+            f"강수 형태 {observation.precipitation}" if observation.precipitation is not None else "",
+            f"풍속 {observation.wind_speed_mps:g}m/s" if observation.wind_speed_mps is not None else "",
+            f"1시간 강수량 {observation.precipitation_mm_1h:g}mm" if observation.precipitation_mm_1h is not None else "",
+        ]
+        lines.append(f"- 관측 {observation.observed_at:%m/%d %H:%M} KST · " + ", ".join(filter(None, fields)))
+    for day in result.daily_forecasts:
+        details = [_range_for(day)]
+        if day.precipitation_probability_percent is not None and day.precipitation_probability_basis:
+            details.append(f"{_POP_LABELS[day.precipitation_probability_basis]} {day.precipitation_probability_percent}%")
+        for period in day.periods:
+            conditions = [period.conditions, f"강수 {period.precipitation_probability_percent}%" if period.precipitation_probability_percent is not None else ""]
+            details.append(f"{_PERIOD_LABELS[period.period]} " + " ".join(filter(None, conditions)))
+        lines.append(f"- {day.date:%Y-%m-%d} {day.weekday} · " + (" · ".join(filter(None, details)) or "시간대별 예보"))
+        evidence = {}
+        for item in (day.minimum_source, day.maximum_source, day.period_source, *(hour.source for hour in day.hourly)):
+            if item:
+                label = {"mid": "중기", "ultra_short": "초단기", "short": "단기"}.get(item.service, "관측")
+                evidence[(item.service, item.issued_at, item.area)] = f"{label} {item.issued_at:%m/%d %H:%M} KST" + (f" · {item.area}" if item.area else "")
+        if evidence:
+            lines.append("  - 발표 " + " / ".join(evidence.values()))
+    if len(result.daily_forecasts) == 1 and (forecasts := _selected_hours(result.daily_forecasts[0], result.requested_forecast_at)[:4]):
+        lines.append("- 시간대별 예보")
+        for forecast in forecasts:
+            items = [forecast.sky, f"강수 {forecast.precipitation}" if forecast.precipitation else "", forecast.precipitation_amount,
+                     f"{forecast.temperature_c:g}°C" if forecast.temperature_c is not None else "",
+                     f"강수 확률 {forecast.precipitation_probability_percent}%" if forecast.precipitation_probability_percent is not None else ""]
+            issued = f" · 발표 {forecast.source.issued_at:%m/%d %H:%M} KST" if forecast.source else ""
+            lines.append(f"  - {forecast.valid_at:%m/%d %H:%M} · " + ", ".join(filter(None, items)) + issued)
+    if outlook := result.outlook:
+        area = f" · {outlook.source.area}" if outlook.source.area else ""
+        lines.append(f"- 중기 전망 ({outlook.source.issued_at:%m/%d %H:%M} KST 발표{area}) · {outlook.text}")
+    if result.missing_dates:
+        lines.append("- 날짜별 자료 없음 · " + ", ".join(day.isoformat() for day in result.missing_dates))
+    if result.errors:
+        lines.extend(f"- {message}" for message in _error_lines(result))
+    provider_links = []
+    has_short = result.observation or any(
+        day.hourly or any(item and item.service != "mid" for item in (day.minimum_source, day.maximum_source))
+        for day in result.daily_forecasts
+    )
+    has_mid = result.outlook or any(
+        item and item.service == "mid" for day in result.daily_forecasts for item in (day.period_source, day.minimum_source, day.maximum_source)
+    )
+    if has_short:
+        provider_links.append(f"[기상청 단기예보]({SHORT_WEATHER_SOURCE})")
+    if has_mid:
+        provider_links.append(f"[기상청 중기예보]({MID_WEATHER_SOURCE})")
+    if provider_links:
+        lines.extend(("", " · ".join(provider_links)))
     return "\n".join(lines)

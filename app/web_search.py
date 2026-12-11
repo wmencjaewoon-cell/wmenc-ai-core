@@ -7,6 +7,7 @@ from app.citations import CitationFilter
 from app.errors import ApiError
 from app.fresh_search import FreshSearch
 from app.news import search_news
+from app.news_intent import news_clause
 from app.ollama import OllamaClient
 from app.schemas import ChatRequest, SearchMetadata, SearchSource, SearchStatus
 from app.search_query import build_search_query, check_search_privacy, local_only
@@ -53,7 +54,8 @@ async def prepare_web_search(
             question.tool_name.partition(" (")[0]
             if body.web_search == "auto" and question.intent == "appearance" and question.tool_name else None
         )
-        query = build_search_query(search_text or question.text)
+        text = news_clause(question.text) if freshness and freshness.topic == "news" else question.text
+        query = build_search_query(search_text or text)
         if freshness is not None:
             query = freshness.dated_query(query)
     except ApiError as exc:
@@ -95,26 +97,31 @@ async def prepare_web_search(
     ), None
 
 
-def search_evidence(metadata: SearchMetadata, context_length: int) -> tuple[str, dict[int, str]]:
+def search_evidence(metadata: SearchMetadata, context_length: int, *, news: NewsResult | None = None) -> tuple[str, dict[int, str]]:
     if not metadata.search_used:
         return "", {}
 
     per_source = max(1, min(2400, context_length // 2) // len(metadata.sources))
     snippets = []
     excerpts = {}
+    articles = {article.source_id: article for article in news.articles} if news else {}
     for source in metadata.sources:
         title = source.title[:min(120, per_source // 3)]
         excerpt = CitationFilter([]).feed(source.content[:per_source - len(title)], final=True).strip()
         if not excerpt:
             continue
         excerpts[source.id] = excerpt
-        snippets.append({
+        snippet = {
             "id": source.id,
             "title": title,
             "content": excerpt,
             "host": urlsplit(source.url).hostname,
             "publishedDate": source.published_date,
-        })
+        }
+        if article := articles.get(source.id):
+            snippet.update(evidence_basis=article.evidence_basis, publisher=article.publisher,
+                           event_date=article.event_date.isoformat() if article.event_date else None)
+        snippets.append(snippet)
     if not excerpts:
         return "", {}
     evidence = json.dumps(snippets, ensure_ascii=False, separators=(",", ":"))

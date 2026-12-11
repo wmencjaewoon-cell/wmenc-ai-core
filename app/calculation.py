@@ -13,6 +13,7 @@ _MAX_QUESTION = 4000
 _SEPARATOR = re.compile(r"(?:[!?。]+|\n+|(?<!\d)\.(?=\s)|(?<!\S)(?:그리고|또한|그\s*다음에|또)\s+)")
 _COORDINATED_CALC = re.compile(r"(?P<ending>남았|지났|경과했)고\s+(?=\S)")
 _COORDINATED_REQUEST = re.compile(r"(?:계산|환산|변환)해\s*(?:주고|주신\s*다음에)\s+")
+_COORDINATED_CONVERSION = re.compile(r"(?P<unit>몇\s*(?:평|㎡|제곱미터|미터|센티미터|리터))이고\s+")
 _FENCE = re.compile(r"(?:^|\n)[ \t]*(?:```|~~~)")
 _QUOTED_TASK = re.compile(r"(?:번역|맞춤법|문장\s*다듬|(?:코드|프로그램|함수)(?:를|을)?\s*(?:작성|생성|만들))")
 
@@ -54,6 +55,7 @@ def plan_calculations(text: str, context: SystemContext) -> Calculations:
                 else Calculations(remainder=text))
     prepared = _COORDINATED_CALC.sub(r"\g<ending>어? 그리고 ", text)
     prepared = _COORDINATED_REQUEST.sub("계산해 줘? 그리고 ", prepared)
+    prepared = _COORDINATED_CONVERSION.sub(r"\g<unit>인가요? 그리고 ", prepared)
     clauses = [part.strip(" ,;\t") for part in _SEPARATOR.split(prepared) if part.strip(" ,;\t")]
     if len(clauses) <= 1:
         if _QUOTED_TASK.search(text):

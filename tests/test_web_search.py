@@ -11,6 +11,7 @@ import httpx
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.config import Settings
 from app.main import app
+from app.news_http import PublicNewsClient
 from app.searxng import SearXNGClient
 from repair_fixtures import is_repair_format, repair_draft, shower_guide, toilet_clarification
 
@@ -43,6 +44,7 @@ def chunk(content: str, done: bool = False) -> dict:
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.object(PublicNewsClient, "fetch", return_value=None))
         self.search_questions = []
         self.search_parameters = {"categories": "general"}
         self.ollama_requests = []
@@ -98,8 +100,11 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.url.host, "searx.test")
         params = dict(request.url.params)
         self.search_questions.append(params.pop("q"))
+        expected = self.search_parameters.copy()
+        if expected.get("categories") == "news" and len(self.search_questions) == 2:
+            expected["categories"] = "news,general"
         self.assertEqual(params, {
-            "format": "json", "language": "ko-KR", "safesearch": "2", **self.search_parameters,
+            "format": "json", "language": "ko-KR", "safesearch": "2", **expected,
         })
         if self.search_failure:
             return await self.search_failure(request)
@@ -264,16 +269,14 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             response = (await self.chat("오늘 뉴스 알려줘", stream=True)).raise_for_status()
         *deltas, done = [json.loads(line) for line in response.text.splitlines()]
         self.assertEqual(done["answer"], "".join(delta["content"] for delta in deltas))
-        self.assertEqual(self.search_questions, ["2026-12-10 뉴스"])
+        self.assertEqual(self.search_questions, ["2026-12-10 뉴스", "오늘 국내외 주요 시사 뉴스"])
         self.assertTrue(done["search_used"])
         self.assertEqual([(item["id"], item["url"]) for item in done["sources"]], [(1, "https://news.example.com/today")])
         self.assertIn("기사 게시일 또는 뉴스 판본 날짜", done["answer"])
         self.assertIn("[1] 새로 발표된 건축전 일정입니다.", done["answer"])
-        self.assertEqual(len(self.ollama_requests), 1)
-        prompt = self.ollama_requests[0]["messages"][0]["content"]
-        self.assertIn("관측 시각과 예보 대상 시각", prompt)
-        self.assertIn('"iso_date":"2026-12-10"', prompt)
-        self.assertNotIn("전날 기사", self.ollama_requests[0]["messages"][-1]["content"])
+        self.assertFalse(self.ollama_requests)
+        self.assertEqual(done["tools"]["news"]["requested_date"], "2026-12-10")
+        self.assertNotIn("전날 기사", done["answer"])
 
     async def test_news_with_only_stale_results_returns_limit_without_model(self):
         self.search_parameters = {"categories": "news"}
@@ -292,7 +295,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.search_parameters = {"categories": "news"}
         self.search_payload["results"] = [
             result("https://news.example.com/edition", title="[2026. 12. 10.] 오늘의 뉴스",
-                   content="오늘의 주요 뉴스입니다.", publishedDate=None),
+                   content="시의회가 오늘 열린 임시회에서 대중교통 지원 예산안을 의결했습니다.", publishedDate=None),
             result("https://news.example.com/event", title="2026년 12월 10일 건축전 개최 예정",
                    content="행사 개최 예정일입니다.", publishedDate=None),
         ]

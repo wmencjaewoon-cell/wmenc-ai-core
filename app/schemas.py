@@ -1,11 +1,11 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from app.product_schema import ProductSearchMetadata
 from app.repair_schema import ClarificationSelection, RepairResult
-from app.tool_schema import ToolResults
+from app.tool_schema import ChatDiagnostics, SearchEngineFailure, ToolResults
 from app.user_schema import LocationInput
 
 WebSearchMode = Literal["auto", "on", "off"]
@@ -129,6 +129,7 @@ class WebSearchResponse(BaseModel):
     status: WebResultStatus
     results: list[SearchSource]
     failed_engines: list[str]
+    _engine_failures: list[SearchEngineFailure] = PrivateAttr(default_factory=list)
 
 
 class SearchMetadata(BaseModel):
@@ -182,6 +183,8 @@ class ImageSearchMetadata(BaseModel):
 
 class ChatResponse(ChatCompletion, SearchMetadata, ImageSearchMetadata, ProductSearchMetadata):
     answer: str
+    display_answer: str | None = None
+    diagnostics: ChatDiagnostics | None = None
     completion_status: Literal["complete", "incomplete"] = "complete"
     repair_result: RepairResult | None = None
     tools: ToolResults | None = None
