@@ -19,7 +19,8 @@ _CALENDAR = (
     r"(?:(?:\d{4}\s*년\s*)?\d{1,2}\s*월\s*\d{1,2}\s*일"
     r"|\d{4}\s*[-./]\s*\d{1,2}\s*[-./]\s*\d{1,2})"
 )
-_DAY = re.compile(rf"(?<![가-힣0-9])(?:{_CALENDAR}|{_NAMED})(?!\d)")
+_DAY_REFERENCE = rf"(?:{_CALENDAR}|{_NAMED})"
+_DAY = re.compile(rf"(?<![가-힣0-9]){_DAY_REFERENCE}(?!\d)")
 _COUNT = r"(?:\d{1,3}\s*일|" + "|".join(_NATIVE_DAYS) + ")"
 _SPAN = re.compile(
     rf"(?<!\w)(?:"
@@ -28,7 +29,11 @@ _SPAN = re.compile(
 )
 _AFTER = re.compile(rf"(?<![가-힣0-9])({_COUNT})\s*(?:후|뒤)")
 _ONE_WEEK_AFTER = re.compile(r"(?:일주일|한\s*주|1\s*주)\s*(?:뒤|후)")
-_WEEK = re.compile(r"(?:(이번|다음)\s*)?(주말)|(?:(이번|다음)\s*주)(?:\s*([월화수목금토일]요일))?")
+_WEEKDAYS = "월화수목금토일"
+_WEEKDAY = rf"[{_WEEKDAYS}]요일"
+_WEEK = re.compile(rf"(?:(?:이번|다음)\s*)?주말|(?:이번|다음)\s*주(?:\s*(?:{_WEEKDAY}|주말))?")
+_RANGE_ENDPOINT = rf"(?:{_DAY_REFERENCE}|{_WEEK.pattern}|{_WEEKDAY})"
+_RANGE = re.compile(rf"(?<![가-힣0-9])(?P<start>{_RANGE_ENDPOINT})\s*부터\s*(?P<end>{_RANGE_ENDPOINT})\s*까지")
 _HOUR = re.compile(r"(?:(오전|오후|아침|저녁)\s*)?(?<!\d)(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?(?:에|쯤|경)?(?![가-힣])")
 _NEAR = re.compile(r"지금|현재|초단기|시간대별|시간별|몇\s*시간|(?<!\d)\d{1,2}\s*시(?![가-힣])")
 
@@ -57,6 +62,30 @@ def _reference_day(value: str, today: date) -> date:
     return target
 
 
+def _week_bounds(value: str, today: date) -> tuple[date, date]:
+    monday = today - timedelta(days=today.weekday())
+    if value.startswith("다음"):
+        monday += timedelta(days=7)
+    if value.endswith("주말"):
+        return max(today, monday + timedelta(days=5)), monday + timedelta(days=6)
+    if value.endswith("요일"):
+        day = monday + timedelta(days=_WEEKDAYS.index(value[-3]))
+        return day, day
+    return max(today, monday), monday + timedelta(days=6)
+
+
+def _endpoint_bounds(value: str, today: date, *, start: date | None = None) -> tuple[date, date]:
+    if _WEEK.fullmatch(value):
+        return _week_bounds(value, today)
+    anchor = start or today
+    if value.endswith("요일"):
+        # An unqualified end weekday follows the start date's week, including a possible rollover.
+        day = anchor + timedelta(days=(_WEEKDAYS.index(value[0]) - anchor.weekday()) % 7)
+    else:
+        day = _reference_day(value, today if value in _DAY_NAMES else anchor)
+    return day, day
+
+
 def _count(value: str) -> int:
     return _NATIVE_DAYS[value] if value in _NATIVE_DAYS else int(value.removesuffix("일").strip())
 
@@ -65,35 +94,34 @@ def weather_days(text: str, now: datetime) -> WeatherDays:
     today = now.astimezone(KST).date()
     text = weather_clause(text)
     try:
-        references = list(_DAY.finditer(text))
-        dates = [_reference_day(match[0], today) for match in references]
-        explicit_dates = [match for match in references if match[0] not in _DAY_NAMES]
-        span = next((match for match in _SPAN.finditer(text) if not any(
-            day.start() < match.end() and day.end() > match.start() for day in explicit_dates
-        )), None)
-        if span:
-            count = _count(span["direct"] or span["tagged"])
-            first = dates[0] if dates else today
-            if first == today and "오늘 제외" in text:
-                first += timedelta(days=1)
-            return WeatherDays(first, first + timedelta(days=max(0, count - 1)), invalid=count < 1)
-        if dates:
-            start, end = min(dates), max(dates)
-        elif week := _WEEK.search(text):
-            monday = today - timedelta(days=today.weekday()) + timedelta(days=7 if (week[1] or week[3]) == "다음" else 0)
-            selection = week[2] or week[4]
-            if selection == "주말":
-                start, end = max(today, monday + timedelta(days=5)), monday + timedelta(days=6)
-            elif selection:
-                start = end = monday + timedelta(days="월화수목금토일".index(selection[0]))
-            else:
-                start, end = max(today, monday), monday + timedelta(days=6)
-        elif _ONE_WEEK_AFTER.search(text):
-            start = end = today + timedelta(days=7)
-        elif after := _AFTER.search(text):
-            start = end = today + timedelta(days=_count(after[1]))
+        if bounds := _RANGE.search(text):
+            start, _ = _endpoint_bounds(bounds["start"], today)
+            _, end = _endpoint_bounds(bounds["end"], today, start=start)
+            if start > end:
+                return WeatherDays(start, end, invalid=True)
         else:
-            start = end = today
+            references = list(_DAY.finditer(text))
+            dates = [_reference_day(match[0], today) for match in references]
+            explicit_dates = [match for match in references if match[0] not in _DAY_NAMES]
+            span = next((match for match in _SPAN.finditer(text) if not any(
+                day.start() < match.end() and day.end() > match.start() for day in explicit_dates
+            )), None)
+            if span:
+                count = _count(span["direct"] or span["tagged"])
+                first = dates[0] if dates else today
+                if first == today and "오늘 제외" in text:
+                    first += timedelta(days=1)
+                return WeatherDays(first, first + timedelta(days=max(0, count - 1)), invalid=count < 1)
+            if dates:
+                start, end = min(dates), max(dates)
+            elif week := _WEEK.search(text):
+                start, end = _week_bounds(week[0], today)
+            elif _ONE_WEEK_AFTER.search(text):
+                start = end = today + timedelta(days=7)
+            elif after := _AFTER.search(text):
+                start = end = today + timedelta(days=_count(after[1]))
+            else:
+                start = end = today
     except (ValueError, OverflowError):
         return WeatherDays(today, today, invalid=True)
 
@@ -107,6 +135,6 @@ def weather_days(text: str, now: datetime) -> WeatherDays:
 
 def without_weather_time(text: str) -> str:
     text = weather_clause(text)
-    for pattern in (_DAY, _SPAN, _AFTER, _ONE_WEEK_AFTER, _WEEK, _HOUR):
+    for pattern in (_RANGE, _DAY, _SPAN, _AFTER, _ONE_WEEK_AFTER, _WEEK, _HOUR):
         text = pattern.sub(" ", text)
     return re.sub(r"오늘부터|내일부터|지금|현재|시간대별|시간별|향후|앞으로", " ", text)

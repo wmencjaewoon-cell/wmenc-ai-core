@@ -57,6 +57,31 @@ class WeatherPlanningTests(unittest.TestCase):
         comparison = weather_days("부산 오늘이랑 내일 기온 비교해줘", NOW)
         self.assertEqual((comparison.start, comparison.end), (date(2026, 12, 11), date(2026, 12, 12)))
 
+    def test_forecast_range_parses_start_and_end_expressions(self):
+        for expression, first, last in (
+            ("오늘부터 다음 주까지", 11, 20),
+            ("오늘부터 다음주까지", 11, 20),
+            ("내일부터 다음 주까지", 12, 20),
+            ("오늘부터 다음 주 금요일까지", 11, 18),
+            ("오늘부터 이번 주말까지", 11, 13),
+            ("이번 주부터 다음 주까지", 11, 20),
+            ("내일부터 모레까지", 12, 13),
+            ("다음 주 월요일부터 금요일까지", 14, 18),
+            ("앞으로 10일간", 11, 20),
+            ("12월 13일부터 12월 20일까지", 13, 20),
+        ):
+            with self.subTest(expression=expression):
+                result = weather_days(f"{expression} 부산 날씨 알려줘", NOW)
+                self.assertEqual((result.start, result.end), (date(2026, 12, first), date(2026, 12, last)))
+                self.assertFalse(result.invalid)
+
+    def test_forecast_range_handles_year_boundary_and_reversed_dates(self):
+        clock = NOW.replace(day=30).astimezone(timezone.utc)
+        result = weather_days("12월 31일부터 1월 2일까지 부산 날씨", clock)
+        self.assertEqual((result.start, result.end), (date(2026, 12, 31), date(2027, 1, 2)))
+        self.assertFalse(result.invalid)
+        self.assertTrue(weather_days("모레부터 내일까지 부산 날씨", NOW).invalid)
+
     def test_short_and_mid_publication_boundaries_match_the_guides(self):
         self.assertEqual(observation_release(NOW.replace(hour=0, minute=9)), datetime(2026, 12, 10, 23, tzinfo=KST))
         self.assertEqual(ultra_release(NOW.replace(minute=44)).strftime("%H:%M"), "13:30")
@@ -290,6 +315,26 @@ class WeatherIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mid["getMidTa"]["regId"], "11H20201")
         self.assertEqual(mid["getMidFcst"]["stnId"], "159")
         self.assertEqual(len(self.seen), 5)
+
+    async def test_today_through_next_week_returns_short_and_mid_forecasts_in_json_and_ndjson(self):
+        question = "오늘부터 다음주까지 부산 날씨 알려줘"
+        _, result = await self.weather(question)
+        _, streamed = await self.weather(question, stream=True)
+        self.assertEqual(result, streamed)
+        self.assertEqual((result["requested_start_date"], result["requested_end_date"]), ("2026-12-11", "2026-12-20"))
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["missing_dates"], [])
+        days = result["daily_forecasts"]
+        self.assertEqual([day["date"] for day in days], [f"2026-12-{day:02}" for day in range(11, 21)])
+        self.assertEqual([day["minimum_source"]["service"] for day in days], ["short"] * 4 + ["mid"] * 6)
+
+    async def test_tomorrow_through_next_week_lists_dates_without_forecast(self):
+        self.refuse_short = True
+        _, result = await self.weather("내일부터 다음 주까지 부산 날씨 알려줘")
+        self.assertEqual((result["requested_start_date"], result["requested_end_date"]), ("2026-12-12", "2026-12-20"))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["missing_dates"], ["2026-12-12", "2026-12-13", "2026-12-14"])
+        self.assertEqual([day["date"] for day in result["daily_forecasts"]], [f"2026-12-{day:02}" for day in range(15, 21)])
 
     async def test_new_evening_mid_does_not_use_obsolete_day_four_fields(self):
         self.clock.now.return_value = NOW.replace(hour=18, minute=20)
