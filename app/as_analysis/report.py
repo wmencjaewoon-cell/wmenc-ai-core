@@ -16,7 +16,7 @@ from app.as_analysis.repair_validation import (
     RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
     validate_self_repair, validate_specifications, validate_store_types,
 )
-from app.as_analysis.rules import detect_domain
+from app.as_analysis.rules import LIGHT_NOT_TURNING_ON, detect_domain
 from app.as_analysis.targets import approved_targets, target_reference
 from app.product_catalog import verified_item_store_types
 
@@ -936,9 +936,6 @@ DIAGNOSIS_ASSESSMENTS = {
 
 
 MANUAL_ACTIONS = {"self_repair", "complex", "expert_required"}
-
-
-LIGHT_NOT_TURNING_ON = re.compile(r"안(?:켜|들어[와오옵옴])|(?:켜지지|들어오지|점등되지)않|점등(?:안됨|불량)")
 
 
 LIGHT_SCOPE_REPORTED = re.compile(

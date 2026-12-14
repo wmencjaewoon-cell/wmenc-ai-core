@@ -2,7 +2,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from app.calculation_math import material_allowance_clause, numeric_calculation
+from app.calculation_math import material_allowance_clause, material_packing_followup, numeric_calculation
 from app.calculation_values import calculation_error
 from app.date_time import date_calculation, date_time_answer
 from app.system_context import SystemContext
@@ -46,7 +46,7 @@ def _solve(question: str, context: SystemContext, *, include_clock: bool = False
     return None
 
 
-def plan_calculations(text: str, context: SystemContext) -> Calculations:
+def plan_calculations(text: str, context: SystemContext, *, previous_user_turn: str = "") -> Calculations:
     if _FENCE.search(text):
         return Calculations(remainder=text)
     if len(text) > _MAX_QUESTION:
@@ -61,6 +61,10 @@ def plan_calculations(text: str, context: SystemContext) -> Calculations:
         if _QUOTED_TASK.search(text):
             return Calculations(remainder=text)
         result = _solve(text, context, include_clock=True)
+        if result and result.error_code == "material_pack_total" and 0 < len(previous_user_turn) <= _MAX_QUESTION:
+            previous = numeric_calculation(previous_user_turn)
+            if previous:
+                result = material_packing_followup(text, previous, previous_user_turn) or result
         return Calculations((result,)) if result is not None else Calculations(remainder=text)
     results, remaining = [], []
     ignore_next = False

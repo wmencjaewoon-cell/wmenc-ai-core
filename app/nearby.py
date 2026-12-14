@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.as_analysis.targets import TARGETS, mentions_target
 from app.errors import ApiError
 from app.kakao import KAKAO_MAX_RADIUS_M, KakaoLocalClient
-from app.product_catalog import kinds_in, verified_item_store_types
+from app.product_catalog import RetailGroup, kinds_in, retail_groups, verified_item_store_types
 from app.search_query import normalize_query
 from app.supabase import SupabaseSession, auth_required
 from app.tool_schema import NearbyPlace, NearbyResult
@@ -22,7 +22,13 @@ _CURRENT = re.compile(r"내\s*(?:주변|근처|인근)|현재\s*위치")
 _SERVICE = re.compile(r"수리\s*(?:업체|점|기사)|설비\s*업체|전문\s*업체")
 _SUPPLY_CATEGORIES = re.compile(r"철물|건축\s*자재|수도\s*자재|배관\s*자재|공구|욕실\s*용품|가구\s*(?:부속|부자재)|주방\s*용품|열쇠")
 _SERVICE_CATEGORIES = re.compile(r"설비|수리|보수|누수|열쇠|인테리어|시공")
-_NON_RETAIL = re.compile(r"음식|카페|편의점|버스|역사|주차장|통신|병원|학교")
+_NON_RETAIL = re.compile(r"음식|카페|편의점|버스|역사|주차장|통신|병원|학교|아파트|공인중개사")
+_SERVICE_ONLY = re.compile(r"수리|보수|시공|설치|공사업|인테리어업체")
+_RETAIL_NAME = re.compile(r"철물|공구|매장|판매|도매|대리점|상사|상회|자재|용품|건재")
+_STORE_WORDS = re.compile(r"수도\s*자재점|건축\s*자재점|욕실\s*용품점|열쇠집|타일\s*매장|조명\s*매장")
+_MIN_PRODUCT_RESULTS = 3
+_PRIMARY_QUERIES = 2
+_FALLBACK_QUERIES = 2
 _SCOPE = Literal["home", "current", "area"]
 _SOURCE = Literal["home", "current", "selected_region", "work_site"]
 
@@ -45,34 +51,52 @@ class _SearchCenter:
     radius: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _NearbyPlan:
+    primary: tuple[str, ...]
+    fallback: tuple[str, ...] = ()
+    kind: Literal["retail", "product_store", "repair_service"] = "retail"
+    groups: tuple[RetailGroup, ...] = ()
+
+
 def requests_home(text: str) -> bool:
     return bool(_HOME.search(text))
 
 
-def _queries(text: str) -> tuple[list[str], bool]:
+def _queries(text: str) -> _NearbyPlan:
     if _SERVICE.search(text):
         trades = [target.trade for target in TARGETS if target.trade and mentions_target(text, target)]
         if not trades and re.search(r"수도|배관|수전|배수|욕실|누수|설비", text):
             trades = ["수도설비"]
         if not trades and re.search(r"열쇠|문손잡이|잠금", text):
             trades = ["열쇠 수리"]
-        return list(dict.fromkeys(trades))[:2], True
-    if "철물점" in text:
-        return ["철물점"], False
-    if "공구점" in text:
-        return ["공구점"], False
+        return _NearbyPlan(tuple(dict.fromkeys(trades))[:_PRIMARY_QUERIES], kind="repair_service")
+    for shop in ("철물점", "공구점"):
+        if shop in text:
+            return _NearbyPlan((shop,))
+    if groups := retail_groups(text):
+        options = dict.fromkeys(query for group in groups for query in group.primary)
+        primary = tuple(options)[:_PRIMARY_QUERIES]
+        fallbacks = dict.fromkeys(query for group in groups for query in group.fallback if query not in primary)
+        return _NearbyPlan(primary, tuple(fallbacks)[:_FALLBACK_QUERIES], "product_store", groups)
     stores = [store for kind in kinds_in(text) for store in verified_item_store_types(kind.name)]
-    if not stores:
-        stores = re.findall(r"수도\s*자재점|건축\s*자재점|욕실\s*용품점|열쇠집", text)
-    return list(dict.fromkeys(stores))[:2], False
+    if stores:
+        return _NearbyPlan(tuple(dict.fromkeys(stores))[:_PRIMARY_QUERIES], kind="product_store")
+    return _NearbyPlan(tuple(dict.fromkeys(_STORE_WORDS.findall(text)))[:_PRIMARY_QUERIES])
 
 
-def _relevant(place: NearbyPlace, service: bool) -> bool:
+def _relevant(place: NearbyPlace, plan: _NearbyPlan) -> bool:
     leaf = place.category.rsplit(">", 1)[-1]
-    if _NON_RETAIL.search(leaf):
+    if _NON_RETAIL.search(place.category):
         return False
-    allowed = _SERVICE_CATEGORIES if service else _SUPPLY_CATEGORIES
-    return bool(allowed.search(leaf) or (leaf.strip() in {"", "기타", "기타서비스"} and allowed.search(place.name)))
+    if plan.kind == "repair_service":
+        return bool(_SERVICE_CATEGORIES.search(leaf))
+    if _SERVICE_ONLY.search(leaf) and not _RETAIL_NAME.search(place.name):
+        return False
+    if plan.groups:
+        return any(group.evidence.search(leaf) or (group.evidence.search(place.name) and _RETAIL_NAME.search(place.name))
+                   for group in plan.groups)
+    return bool(_SUPPLY_CATEGORIES.search(leaf) or _SUPPLY_CATEGORIES.search(place.name))
 
 
 class NearbySearch:
@@ -96,8 +120,10 @@ class NearbySearch:
         if payload.scope == "home" or payload.home_id is not None or (payload.scope is None and requests_home(text)):
             if session is None:
                 raise auth_required()
-            point = await UserContextService(session).home_coordinates(payload.home_id)
-            return _SearchCenter("home", point)
+            user = UserContextService(session)
+            point = await user.home_coordinates(payload.home_id)
+            radius = await user.saved_search_radius() if point and payload.radius_m is None else None
+            return _SearchCenter("home", point, radius=radius)
         if payload.scope == "current" or (payload.scope is None and _CURRENT.search(text)):
             sources = ("current",)
         elif payload.scope == "area":
@@ -117,14 +143,15 @@ class NearbySearch:
         needs_home = payload.scope == "home" or payload.home_id is not None or (payload.scope is None and requests_home(text))
         if needs_home and session is None and named_search_region(text) is None:
             raise auth_required()
-        queries, service = _queries(text)
-        if not queries:
+        plan = _queries(text)
+        if not plan.primary:
             return NearbyResult(status="unsupported_query")
         if not self.enabled:
-            return NearbyResult(status="unconfigured", errors=["kakao_unconfigured"])
+            return NearbyResult(status="unconfigured", kind=plan.kind, errors=["kakao_unconfigured"])
         location = await self._center(payload, text, session)
-        radius = min(payload.radius_m or (location.radius if location else None) or self._default_radius, KAKAO_MAX_RADIUS_M)
-        result = NearbyResult(status="location_required", radius_m=radius, queries=queries,
+        requested_radius = payload.radius_m or (location.radius if location else None) or self._default_radius
+        radius = min(requested_radius, KAKAO_MAX_RADIUS_M)
+        result = NearbyResult(status="location_required", radius_m=radius, kind=plan.kind,
                               area=location.area if location else None, location_source=location.source if location else None)
         if location is None:
             return result
@@ -138,21 +165,35 @@ class NearbySearch:
                 return result
         if point is None:
             return result
-        batches = await asyncio.gather(*(self._kakao.search(query, point, radius) for query in queries), return_exceptions=True)
         matches = {}
-        for batch in batches:
-            if isinstance(batch, ApiError):
-                result.errors.append(batch.detail.code)
-            elif isinstance(batch, BaseException):
-                raise batch
-            else:
-                for key, place in batch:
-                    if _relevant(place, service):
-                        matches.setdefault(key, place)
+        for queries in (plan.primary, plan.fallback):
+            if not queries or len(matches) >= _MIN_PRODUCT_RESULTS:
+                break
+            result.queries.extend(queries)
+            batches = await asyncio.gather(*(self._kakao.search(query, point, radius) for query in queries), return_exceptions=True)
+            for batch in batches:
+                if isinstance(batch, ApiError):
+                    result.errors.append(batch.detail.code)
+                elif isinstance(batch, BaseException):
+                    raise batch
+                else:
+                    for key, place in batch:
+                        if _relevant(place, plan):
+                            matches.setdefault(key, place)
         result.places = sorted(matches.values(), key=lambda place: place.distance_m)[:8]
         result.status = ("partial" if result.errors else "success") if result.places else (
-            "unavailable" if len(result.errors) == len(queries) else "no_results"
+            "unavailable" if len(result.errors) == len(result.queries) else "no_results"
         )
+        few_products = plan.kind == "product_store" and 0 < len(result.places) < _MIN_PRODUCT_RESULTS
+        result.radius_expansion_suggested = (result.status == "no_results" or few_products) and radius < KAKAO_MAX_RADIUS_M
+        notices = []
+        if plan.kind == "product_store" and result.places:
+            notices.append("이 품목을 취급할 가능성이 있는 판매점입니다. 방문 전 판매 여부와 재고를 확인해 주세요.")
+        if radius < requested_radius:
+            notices.append(f"카카오 지역검색에서 지원하는 최대 반경 {radius / 1000:g}km로 조회했습니다.")
+        if result.radius_expansion_suggested:
+            notices.append("더 많은 후보가 필요하시면 검색 반경을 넓혀 다시 찾아볼 수 있습니다.")
+        result.notice = " ".join(notices) or None
         return result
 
 
@@ -164,12 +205,15 @@ def nearby_answer(result: NearbyResult) -> str:
     if result.status == "unsupported_query":
         return "찾을 부품이나 업체 업종을 구체적으로 알려 주세요. 예를 들어 철물점이나 샤워기 호스를 검색할 수 있습니다."
     if result.status in {"unconfigured", "unavailable"}:
-        return "카카오 지역검색 결과를 현재 확인할 수 없습니다."
+        return result.notice or "카카오 지역검색 결과를 현재 확인할 수 없습니다."
     if not result.places:
-        return "설정한 반경에서 요청 업종에 맞는 업체를 찾지 못했습니다."
-    lines = ["### 주변 업체"]
+        return " ".join(filter(None, ("설정한 반경에서 요청 업종에 맞는 업체를 찾지 못했습니다.", result.notice)))
+    title = {"product_store": "구매 가능성이 있는 주변 판매점", "repair_service": "주변 수리업체"}.get(result.kind, "주변 업체")
+    lines = [f"### {title}"]
     for place in result.places[:5]:
         distance = f"{place.distance_m}m" if place.distance_m < 1000 else f"{place.distance_m / 1000:.1f}km"
         lines.append(f"- {place.name} · {distance} · {place.address}")
-    lines.append("거리는 기준 위치에서 잰 직선거리입니다. 상품 재고와 영업 여부는 방문 전에 확인해 주세요.")
+    lines.append("거리는 기준 위치에서 잰 직선거리입니다. 영업 여부는 방문 전에 확인해 주세요.")
+    if result.notice:
+        lines.append(result.notice)
     return "\n".join(lines)

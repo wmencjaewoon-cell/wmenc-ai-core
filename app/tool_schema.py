@@ -115,6 +115,9 @@ class NearbyResult(BaseModel):
     queries: list[str] = Field(default_factory=list)
     places: list[NearbyPlace] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    kind: Literal["retail", "product_store", "repair_service"] | None = None
+    notice: str | None = None
+    radius_expansion_suggested: bool = False
 
 
 class NewsArticle(BaseModel):
@@ -145,6 +148,13 @@ class NewsResult(BaseModel):
     failed_engines: list[str] = Field(default_factory=list)
     category: str = "general"
     requested_count: int | None = None
+    requested_start_date: date | None = None
+    requested_end_date: date | None = None
+    searched_start_date: date | None = None
+    searched_end_date: date | None = None
+    period_expanded: bool = False
+    results_limited: bool = False
+    notice: str | None = None
     _engine_failures: list[SearchEngineFailure] = PrivateAttr(default_factory=list)
 
 
@@ -182,3 +192,4 @@ class ToolResults(BaseModel):
     nearby: NearbyResult | None = None
     calculations: list[CalculationResult] = Field(default_factory=list)
     runs: list[ToolRun] = Field(default_factory=list)
+    section_order: list[Literal["repair", "nearby"]] = Field(default_factory=list)

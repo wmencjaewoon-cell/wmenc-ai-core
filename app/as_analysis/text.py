@@ -6,6 +6,7 @@ from difflib import SequenceMatcher
 
 from pydantic import ValidationError
 
+from app.as_analysis.rules import light_failure, observed_electrical_danger
 from app.chat_intent import Question
 from app.errors import ApiError
 from app.ollama import OllamaClient
@@ -97,6 +98,20 @@ _DOOR_CONTACT = re.compile(r"(?:방문|문짝|문).{0,18}바닥.{0,8}(?:끌려|�
 _DIRECT_ASSERTION = re.compile(r"(?:일반적으로|주로).{0,45}(?:경우입니다|때문입니다)|(?:누수|고장).{0,20}(?:해당합니다|확정)")
 _GUIDE_UNVERIFIED = "이번 응답에서는 안전한 작업 순서와 확인 절차를 검증하지 못했습니다."
 _CONDITIONAL = "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요."
+_LIGHT_CHOICES = (
+    ("single_light_failure", "해당 전등만 안 켜져요"),
+    ("multiple_power_failure", "다른 조명도 안 켜져요"),
+    ("previous_flicker", "이전에 깜빡이거나 밝기가 달라졌어요"),
+    ("recent_replacement", "최근에 전등을 교체했어요"),
+    ("electrical_warning", "탄 냄새, 스파크, 과열, 누수 중 하나를 이미 확인했어요"),
+    ("unknown", "정확히 모르겠어요"),
+)
+_LIGHT_CAUSES = {
+    "single_light_failure": ("해당 조명의 광원이나 등기구 이상", "다른 조명이 정상이라면 해당 조명에 국한된 문제일 수 있습니다.", "광원과 등기구, 해당 조명의 전원 상태를 구분하려면 현장 점검이 필요합니다."),
+    "multiple_power_failure": ("공통 전원이나 공급 구역의 이상", "여러 조명이 함께 작동하지 않으면 같은 공급 구역에 영향이 있을 수 있습니다.", "건물 전원 문제와 구역 내부의 문제는 설명만으로 구분할 수 없습니다."),
+    "previous_flicker": ("조명 구동부 또는 전원 상태 이상", "이전에 깜빡임이나 밝기 변화가 있었다면 구동부나 전원 상태가 관련됐을 수 있습니다.", "조명 구동부 상태와 실제 전원 상태는 확인되지 않았습니다."),
+    "recent_replacement": ("교체한 조명의 호환 또는 설치 상태", "교체 후에 증상이 시작됐다면 제품 호환이나 설치 상태를 점검할 근거가 됩니다.", "증상이 시작된 시점과 제품 규격은 현장에서 확인해야 합니다."),
+}
 
 
 @dataclass(slots=True)
@@ -138,7 +153,7 @@ def is_repair_question(question: Question, selection: SelectedOption | None) -> 
     if not selection and _TRANSFORM_TEXT.search(question.text):
         return False
     return bool(
-        selection or question.risk or detect_hazards(question.text)
+        selection or question.risk or detect_hazards(question.text) or observed_electrical_danger(question.text)
         or (question.work and not question.company and not _SOFTWARE.search(question.text)
             and (_HOUSEHOLD.search(question.text) or question.intent == "repair"
                  or re.search(r"^정정|^아까|^오른쪽|^왼쪽|^안쪽|^앞쪽|^뒤쪽", question.text)))
@@ -158,11 +173,14 @@ def repair_context(
     if selection and selection.value != "unknown" and not contradictory_location(selection.label, latest):
         candidates.append(selection.label)
     observations = list(dict.fromkeys(item[:220] for item in candidates if public_text(item, passive=True)))
-    hazards = list(detect_hazards(" ".join(candidates)))
+    hazard_text = " ".join(dict.fromkeys([*candidates, question.text, *(user_turns[-2:-1] if selection else [])]))
+    hazards = list(detect_hazards(hazard_text))
     if question.risk and question.risk not in hazards:
         hazards.append(question.risk)
-    if selection and len(user_turns) > 1:
-        hazards.extend(detect_hazards(normalize_query(user_turns[-2])))
+    if light_failure(latest) and question.intent != "repair" and not observed_electrical_danger(hazard_text):
+        hazards = [hazard for hazard in hazards if hazard != "electrical"]
+    elif observed_electrical_danger(hazard_text) and "electrical" not in hazards:
+        hazards.append("electrical")
     return RepairContext(body, question, selection, user_turns, observations, latest, tuple(dict.fromkeys(hazards)), system_context)
 
 
@@ -171,6 +189,8 @@ async def complete_repair(
     evidence: str, excerpts: dict[int, str],
 ) -> RepairCompletion:
     model = ollama.settings.ollama_model
+    if result := _lighting_assessment(context):
+        return RepairCompletion(model, "observed_symptom", result, _render_answer(result, "", {}))
     reason = "error"
     try:
         model, reason, draft = await _generate_draft(ollama, context, evidence)
@@ -318,7 +338,7 @@ def _hazard_result(
         problem_summary=_summary(context, area),
         observations=context.observations,
         possible_causes=causes,
-        risk_level="high", difficulty="hard", recommended_action="complex",
+        risk_level="high", difficulty="unknown", recommended_action="complex",
         analysis_status="unavailable" if unavailable else "limited",
         hazards=list(hazards),
         safe_checks=["안전한 곳에서 이미 관찰한 증상과 발생 시점을 기록해 점검 담당자에게 알려 주세요."],
@@ -332,6 +352,29 @@ def _hazard_result(
             "전문가가 접근 가능 여부와 실제 작업 범위를 확인해야 합니다.",
         ],
     )
+
+
+def _lighting_assessment(context: RepairContext) -> RepairResult | None:
+    if context.hazards or context.question.intent == "repair" or not light_failure(context.latest_report):
+        return None
+    result = RepairResult(
+        issue_area="조명", problem_summary=_summary(context, "조명"), observations=context.observations,
+        risk_level="unknown", difficulty="unknown", recommended_action="needs_more_info", limitations=[_LIMITED],
+        safe_checks=["이미 본 증상만 알려 주세요. 상태 확인을 위해 전등이나 차단기를 조작할 필요는 없습니다."],
+        stop_conditions=["탄 냄새, 스파크, 과열 또는 조명 주변의 물기가 있었다면 해당 조명에 접근하지 말고 전기 안전 점검을 요청하세요."],
+    )
+    if context.selection is None:
+        result.clarification = issue_clarification(ClarificationDraft(
+            question="이미 관찰한 내용 중 어떤 상황이었나요? 위험 징후가 있었다면 그 항목을 먼저 선택해 주세요.",
+            options=[ChoiceDraft(value=value, label=label) for value, label in _LIGHT_CHOICES],
+        ), context.user_turns)
+        return result
+    result.analysis_status = "limited"
+    if cause := _LIGHT_CAUSES.get(context.selection.value):
+        result.possible_causes = [PossibleCause(name=cause[0], reason=cause[1], unverified=cause[2])]
+    result.professional_checks = ["증상이 지속되면 이미 확인한 범위와 발생 시점을 관리 주체나 전기 전문가에게 알려 주세요."]
+    result.limitations.append("이 정보만으로 실제 원인이나 수리 범위를 확정하기 어렵습니다.")
+    return result
 
 
 def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> Clarification | None:
@@ -444,7 +487,8 @@ def _validate_repair(
     result = RepairResult(
         issue_area=area, problem_summary=_summary(context, area), observations=context.observations,
         possible_causes=_possible_causes(draft, context), risk_level=draft.risk_level,
-        difficulty=draft.difficulty, recommended_action=draft.recommended_action,
+        difficulty="unknown" if context.question.intent == "symptom" and context.selection is None else draft.difficulty,
+        recommended_action=draft.recommended_action,
         safe_checks=_clean_details(draft.safe_checks, context),
         stop_conditions=_clean_details(draft.stop_conditions, context),
         limitations=[_LIMITED],

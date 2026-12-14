@@ -38,6 +38,7 @@ from app.prompts import (
     WORK_UNCERTAINTY_PROMPT,
 )
 from app.repair_followup import read_selection
+from app.repair_safety import HAZARD_NOTICES
 from app.repair_schema import RepairResult
 from app.repetition import RepetitionGuard
 from app.schemas import (
@@ -102,6 +103,8 @@ NDJSON = "application/x-ndjson"
 _ANSWER_TOKEN_LIMITS = {"conversation": 768, "web": 1400, "symptom": 450, "repair": 720, "visual": 480, "design": 960, "appearance": 512}
 _LONG_ANSWER = re.compile(r"코드|스크립트|프로그램|정규식|구현|표로|비교\s*표|상세히|자세히|상세\s*설명|\b(?:source code|full code|table)\b", re.I)
 _WEATHER_ADVICE = re.compile(r"(?:공사|시공|현장|작업|장비).{0,24}(?:주의|계획|추천|일정|준비|가능|괜찮|언제|좋은\s*날)")
+_REPAIR_SECTION = re.compile(r"(?:교체|수리|보수|조정|설치|청소)\s*(?:방법|순서|과정|하는\s*법|법)|어떻게.{0,14}(?:고쳐|고치|교체)")
+_NEARBY_SECTION = re.compile(r"주변|근처|인근|근방|구매처|판매처|철물점|공구점")
 _EARLY_END_NOTICE = {
     "repetition": "**답변 중단** · 같은 내용이 반복되어 생성을 중단했습니다. 위 내용은 완성된 답변이 아닙니다.",
     "length": "**답변 중단** · 모델의 출력 한도에 도달했습니다. 위 내용은 완성된 답변이 아닙니다.",
@@ -171,6 +174,18 @@ class PreparedRepair(PreparedResponse):
     search_client: SearXNGClient
     execution: ToolExecution
     procedure: ReviewedProcedure | None = None
+    nearby_text: str = ""
+
+    def complete_answer(self, completion: RepairCompletion) -> str:
+        sections = (completion.answer, self.nearby_text)
+        if self.tools and self.tools.section_order[:1] == ["nearby"] and not completion.result.hazards:
+            sections = tuple(reversed(sections))
+        return self.with_supplement("\n\n".join(filter(None, sections)))
+
+    def display(self, completion: RepairCompletion) -> str:
+        stops = set(completion.result.stop_conditions)
+        notices = [HAZARD_NOTICES[hazard] for hazard in self.context.hazards if HAZARD_NOTICES[hazard] not in stops]
+        return safety_prefix(" ".join(notices)).strip()
 
     async def complete(self) -> RepairCompletion:
         if self.procedure is not None:
@@ -307,7 +322,8 @@ async def _prepare_chat(
 
     calculations = Calculations()
     if selection is None:
-        calculations = plan_calculations(body.messages[-1].content, system_context)
+        previous_user_turn = next((message.content for message in reversed(body.messages[:-1]) if message.role == "user"), "")
+        calculations = plan_calculations(body.messages[-1].content, system_context, previous_user_turn=previous_user_turn)
         if calculations.results:
             execution.results.calculations = list(calculations.results)
             clock_only = all(result.operation == "date_time" for result in calculations.results)
@@ -339,6 +355,7 @@ async def _prepare_chat(
     freshness = plan.freshness
     supplements = [calculations.answer] if calculations.results else []
     weather_advice = ""
+    nearby_text = ""
     if plan.weather and not local_only(question.text):
         weather = await execution.run(
             "weather", lambda: tools.weather.report(question.text, body.location, system_context, user=user, home_id=body.home_id),
@@ -367,12 +384,20 @@ async def _prepare_chat(
     if plan.nearby:
         try:
             nearby = await execution.run("nearby", lambda: tools.nearby.search(
-                NearbySearchRequest(query=question.text[:4000], location=body.location, home_id=body.home_id), user,
+                NearbySearchRequest(query=question.text[:4000], location=body.location, home_id=body.home_id,
+                                    radius_m=body.nearby_radius_m), user,
             ), lambda result: result.status)
         except ApiError as error:
-            if error.status_code != 401 or not (repair or plan.weather or calculations.results or (freshness and freshness.topic == "news")):
+            combined = repair or plan.weather or calculations.results or (freshness and freshness.topic == "news")
+            if not combined:
                 raise
-            nearby = NearbyResult(status="location_required", location_source="home", errors=["auth_required"])
+            if error.status_code == 401:
+                nearby = NearbyResult(status="location_required", location_source="home", errors=["auth_required"],
+                                      notice="등록한 집 주변 구매처를 보려면 로그인해 주세요.")
+            elif repair and error.status_code in {403, 502, 503, 504}:
+                nearby = NearbyResult(status="unavailable", errors=[error.detail.code], notice="주변 업체를 확인하지 못했습니다.")
+            else:
+                raise
         execution.results.nearby = nearby
         nearby_text = "등록한 집 주변 구매처를 보려면 로그인해 주세요." if "auth_required" in nearby.errors else nearby_answer(nearby)
         if not repair and freshness is None:
@@ -380,7 +405,12 @@ async def _prepare_chat(
                                nearby_text, ProductSearchMetadata(), "nearby_search", tools=execution.results,
                                supplement="\n\n".join(supplements), display_override=weather_advice or None)
             return
-        supplements.append(nearby_text)
+        if repair:
+            repair_at, nearby_at = _REPAIR_SECTION.search(question.text), _NEARBY_SECTION.search(question.text)
+            execution.results.section_order = (["nearby", "repair"] if repair_at and nearby_at and nearby_at.start() < repair_at.start()
+                                               else ["repair", "nearby"])
+        else:
+            supplements.append(nearby_text)
     supplement = "\n\n".join(supplements)
     if freshness is not None:
         question = replace(question, web=True, needs_facts=True)
@@ -419,7 +449,7 @@ async def _prepare_chat(
         metadata = metadata.model_copy(update={"search_used": False})
     if repair:
         yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products, search,
-                             execution, procedure, tools=execution.results, supplement=supplement)
+                             execution, procedure, nearby_text, tools=execution.results, supplement=supplement)
         return
     if news and news.articles:
         visible = "\n\n".join(part for part in (news_notice(news), weather_advice) if part)
@@ -440,7 +470,7 @@ async def _prepare_chat(
         return
     if freshness is not None and not excerpts:
         weather = execution.results.weather
-        answer = freshness.limitation()
+        answer = news.notice if news and news.notice else freshness.limitation()
         if freshness.topic == "weather" and weather and weather.status in {"unconfigured", "unavailable"}:
             answer = weather_answer(weather) + "\n\n" + answer
         yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model,
@@ -607,13 +637,13 @@ async def repair_events(session: PreparedRepair) -> AsyncIterator[str]:
         yield ndjson_line({"type": "delta", "content": notice})
     try:
         completion = await session.complete()
-        answer = session.with_supplement(completion.answer)
+        answer = session.complete_answer(completion)
         content = answer.removeprefix(notice) if notice else answer
         if content:
             yield ndjson_line({"type": "delta", "content": content})
         products = await session.find_products(completion.result)
         yield done_event(session, completion.model, completion.done_reason, answer, products, completion.result,
-                         display_answer=notice.strip())
+                         display_answer=session.display(completion))
     except ApiError as exc:
         yield ndjson_line({"type": "error", "error": exc.detail.model_dump()})
 
@@ -662,10 +692,10 @@ async def chat(
     completion_status: CompletionStatus = "complete"
     if isinstance(session, PreparedRepair):
         completion = await session.complete()
-        answer, repair_result = completion.answer, completion.result
+        answer, repair_result = session.complete_answer(completion), completion.result
         listings = await session.find_products(completion.result)
         model, reason = completion.model, completion.done_reason
-        display = safety_prefix(session.context.safety_notice).strip()
+        display = session.display(completion)
     elif isinstance(session, PreparedText):
         answer, listings = session.answer, session.products
         model, reason = session.model, session.done_reason
@@ -681,7 +711,7 @@ async def chat(
         listings = await generated_chat_products(session, event)
         model, reason, completion_status = event.model, event.reason, event.status
         display = event.display_answer
-    if not isinstance(session, PreparedChat):
+    if isinstance(session, PreparedText):
         answer = session.with_supplement(answer)
     return ChatResponse(
         model=model,

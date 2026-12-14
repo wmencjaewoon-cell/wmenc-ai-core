@@ -57,6 +57,32 @@ _STORE_TYPES = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class RetailGroup:
+    items: re.Pattern[str]
+    primary: tuple[str, ...]
+    fallback: tuple[str, ...]
+    evidence: re.Pattern[str]
+
+
+_RETAIL_GROUPS = tuple(RetailGroup(re.compile(items, re.I), primary, fallback, re.compile(evidence))
+                       for items, primary, fallback, evidence in (
+    (r"샤워\s*(?:기|호스|줄)|수전|수도\s*꼭지|패킹|오링|배수\s*트랩|배수구\s*거름망",
+     _PLUMBING_STORES, ("철물점", "배관자재"), r"철물|수도\s*(?:부속|자재)|욕실|위생\s*도기|배관|수전"),
+    (r"경첩|힌지|손잡이|도어\s*록|가구\s*(?:보호\s*패드|부속)|나사",
+     _HARDWARE_STORES, ("건축철물", "가구 부자재"), r"철물|경첩|도어록|하드웨어|가구\s*(?:부속|부자재)"),
+    (r"타일|줄눈재|메지|욕실\s*실리콘|장판|마루|합판|벽지|건축\s*자재|건자재",
+     ("타일 매장", "건축자재"), ("건재상", "인테리어 자재"), r"타일|건재|건축\s*자재|건자재|마루|벽지|장판|합판|마감재"),
+    (r"전구|등기구|형광등|조명|LED", ("조명 매장", "전기자재"), ("조명가게", "철물점"), r"조명|전기\s*(?:자재|용품)|전구|철물"),
+    (r"공구|스패[너나]|렌치|드라이버|줄자|수평계|니퍼|펜치",
+     _TOOL_STORES, ("산업용 공구", "공구 철물"), r"공구|철물|산업\s*용품"),
+))
+
+
+def retail_groups(text: str) -> tuple[RetailGroup, ...]:
+    return tuple(group for group in _RETAIL_GROUPS if group.items.search(text))
+
+
 def wants_purchase(text: str) -> bool:
     return bool(_PURCHASE.search(text))
 

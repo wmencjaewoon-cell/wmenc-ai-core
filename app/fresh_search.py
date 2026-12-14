@@ -6,7 +6,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from app.date_time import calendar_date
-from app.news_intent import news_clause
+from app.news_intent import NewsPeriod, explicit_news_period, news_clause
 from app.schemas import SearchSource
 from app.search_query import MAX_QUERY_LENGTH, local_task
 from app.system_context import SystemContext, korean_date
@@ -92,6 +92,8 @@ class FreshSearch:
     context: SystemContext
     day: date | None = None
     regions: tuple[str, ...] = ()
+    news_period: NewsPeriod | None = None
+    invalid_news_period: bool = False
 
     @property
     def time_range(self) -> TimeRange | None:
@@ -186,6 +188,13 @@ def fresh_search(question: str, context: SystemContext, *, include_weather: bool
         return FreshSearch("weather", weather_context, period.start, regions)
     if _NEWS.search(question):
         scoped = news_clause(question)
+        try:
+            requested = explicit_news_period(scoped, context.today)
+        except (ValueError, OverflowError):
+            return FreshSearch("news", context, invalid_news_period=True)
+        if requested:
+            single = requested.start if requested.start == requested.end else None
+            return FreshSearch("news", context, single, news_period=requested)
         if scoped != question:
             dates = _dates(scoped)
             relative = _RELATIVE.search(scoped)

@@ -31,11 +31,18 @@ _ARTICLES = {
     "www.mk.co.kr": r"/news/[a-z-]+/\d+",
     "www.edaily.co.kr": r"/News/Read(?:/[\w-]+)?",
     "www.donga.com": r"/news/[\w/-]+/article/all/\d+/\d+",
+    "www.dnews.co.kr": r"/(?:uhtml/view|m_home/view(?:_dnews)?)\.jsp",
+    "news.seoul.go.kr": r"/citybuild/archives/\d+",
+    "www.etoday.co.kr": r"/news/view/\d+",
+    "www.sentv.co.kr": r"/article/view/sentv\d+",
+    "www.kyungjeilbo.com": r"/view/\d+",
 }
 _HOST_ALIASES = {"korea.kr": "www.korea.kr", "molit.go.kr": "www.molit.go.kr",
                  "kharn.kr": "www.kharn.kr", "etnews.com": "www.etnews.com",
                  "newsis.com": "www.newsis.com", "hankyung.com": "www.hankyung.com",
-                 "donga.com": "www.donga.com", "sedaily.com": "www.sedaily.com", "mk.co.kr": "www.mk.co.kr"}
+                 "donga.com": "www.donga.com", "sedaily.com": "www.sedaily.com", "mk.co.kr": "www.mk.co.kr",
+                 "dnews.co.kr": "www.dnews.co.kr", "m.dnews.co.kr": "www.dnews.co.kr", "etoday.co.kr": "www.etoday.co.kr",
+                 "sentv.co.kr": "www.sentv.co.kr", "kyungjeilbo.com": "www.kyungjeilbo.com"}
 _FEEDS = {
     "www.molit.go.kr": r"/(?:dev/board/board_rss\.jsp|USR/p_etc_rsssvc/m_123/ers\.jsp)",
 }
@@ -76,7 +83,7 @@ def permitted_news_url(value: str, purpose: str) -> str | None:
     params = [(key, target) for key, target in parse_qsl(parts.query, max_num_fields=32)
               if key in _QUERY_KEYS and re.fullmatch(r"[A-Za-z0-9_-]{1,50}", target)]
     if purpose == "article" and path.endswith((".do", ".html", ".jsp")) and host in {
-        "www.korea.kr", "www.molit.go.kr", "news.sbs.co.kr", "news.kbs.co.kr", "www.kharn.kr",
+        "www.korea.kr", "www.molit.go.kr", "news.sbs.co.kr", "news.kbs.co.kr", "www.kharn.kr", "www.dnews.co.kr",
     } and not params:
         return None
     return urlunsplit(("https", host, path, urlencode(params), ""))

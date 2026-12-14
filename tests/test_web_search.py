@@ -287,9 +287,29 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["done_reason"], "freshness_unverified")
         self.assertFalse(data["search_used"])
         self.assertFalse(data["sources"])
-        self.assertIn("2026년 12월 10일 목요일", data["answer"])
-        self.assertIn("근거를 확보하지 못했습니다", data["answer"])
+        self.assertIn("2026-12-04부터 2026-12-10", data["answer"])
+        self.assertIn("발행일과 관련성을 확인한 뉴스가 없습니다", data["answer"])
         self.assertFalse(self.ollama_requests)
+
+    async def test_empty_news_with_engine_failures_differs_from_a_searxng_outage(self):
+        self.search_parameters = {"categories": "news"}
+        self.search_payload.update(results=[], unresponsive_engines=[["mock-engine", "timeout"]])
+
+        async def refused(request):
+            raise httpx.ConnectError("test", request=request)
+
+        with patch("app.system_context.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("Asia/Seoul"))
+            partial = (await self.chat("오늘 뉴스 알려줘")).raise_for_status().json()
+            self.search_questions.clear()
+            self.search_failure = refused
+            outage = (await self.chat("오늘 뉴스 알려줘")).raise_for_status().json()
+
+        self.assertEqual(partial["search_status"], "partial")
+        self.assertIn("일부 검색 경로", partial["tools"]["news"]["notice"])
+        self.assertEqual(outage["search_status"], "unavailable")
+        self.assertIn("뉴스 검색 서비스에서 결과를 가져오지 못했습니다", outage["tools"]["news"]["notice"])
+        self.assertFalse(partial["search_used"] or outage["search_used"] or self.ollama_requests)
 
     async def test_news_edition_with_explicit_date_is_distinguished_from_dated_events(self):
         self.search_parameters = {"categories": "news"}

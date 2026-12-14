@@ -290,7 +290,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cause", {group["type"] for group in leak["image_groups"]})
         self.repair_draft = repair_draft(issue_area="전기 설비", risk_level="high",
                                          professional_checks=["광원과 스위치 이상 여부"])
-        light = (await self.chat(_LIGHT)).raise_for_status().json()
+        light = (await self.chat(_LIGHT + " 전등에서 탄 냄새가 나요.")).raise_for_status().json()
         self.assertEqual(light["image_search_status"], "skipped")
         self.assertIn("전기 전문가", light["answer"])
         self.assertIn("사용을 중단", light["answer"])

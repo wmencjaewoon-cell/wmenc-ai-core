@@ -12,7 +12,7 @@ from app.errors import ApiError
 from app.fresh_search import FreshSearch, news_dates
 from app.news_content import headline, headline_key, noise_title, parse_article, summary_text
 from app.news_http import PublicNewsClient, official_body_allowed, permitted_news_url, restricted_publisher
-from app.news_intent import news_clause
+from app.news_intent import NewsPeriod, news_clause
 from app.schemas import SearchMetadata, SearchSource, SearchStatus
 from app.search_results import clean_text, public_url, url_key
 from app.searxng import SearXNGClient
@@ -32,7 +32,7 @@ _COUNT = re.compile(r"(?<!\d)(\d{1,2}|" + "|".join(_COUNTS) + r")\s*(?:건|개)(
 _CATEGORY = {
     "construction_materials": r"건축\s*자재|건설\s*자재|시공\s*자재|인테리어\s*자재",
     "construction_policy": r"(?:건축|건설|주택).{0,8}(?:정책|법령|시행령|규제|제도)|건축법|주택법",
-    "interior": r"인테리어|실내\s*디자인|리모델링|홈데코|공간\s*디자인|실내\s*건축",
+    "interior": r"인테리어|실내\s*디자인|리모델링|홈데코|공간\s*디자인|실내\s*건축|홈\s*퍼니싱|건축\s*마감재",
     "construction": r"건축|건설|시공|건축\s*자재|건설업",
     "real_estate": r"부동산|재건축|재개발|주택\s*공급|전세|월세",
     "economy": r"경제|금융|증시|금리|물가",
@@ -45,7 +45,7 @@ _CATEGORY = {
 _RELEVANCE = {
     "construction_materials": re.compile(_CATEGORY["construction_materials"] + r"|레미콘|시멘트|철근|단열재|건축\s*마감재", re.I),
     "construction_policy": re.compile(_CATEGORY["construction_policy"] + r"|국토교통부.{0,40}(?:고시|입법예고|인허가)|건축물.{0,20}(?:기준|인허가)", re.I),
-    "interior": re.compile(_CATEGORY["interior"] + r"|실내\s*공간|공간\s*리뉴얼|실내\s*마감|홈\s*퍼니싱", re.I),
+    "interior": re.compile(_CATEGORY["interior"] + r"|실내\s*공간|공간\s*리뉴얼|실내\s*마감|거실\s*(?:장|수납|공간)|수납\s*가구", re.I),
     "construction": re.compile(_CATEGORY["construction"] + r"|건물|개발사업|민간\s*정비|주택\s*공급|도시\s*계획|공공\s*공사", re.I),
     "real_estate": re.compile(_CATEGORY["real_estate"] + r"|아파트|분양|주거|전셋값|주택\s*가격", re.I),
     "economy": re.compile(_CATEGORY["economy"] + r"|기업|산업|주가|투자|시장|환율|코스피|매출|수출|금융|고용|무역|은행|재정", re.I),
@@ -60,7 +60,7 @@ _ALTERNATE = {
     "construction": "건축 건설 건축설계 시공 뉴스",
     "construction_materials": "건축자재 시멘트 레미콘 단열재 건설 시장 뉴스",
     "construction_policy": "건축 건설 주택 정책 법령 개정 국토교통부 보도자료",
-    "interior": "최근 인테리어 실내 디자인 리모델링 업계 뉴스",
+    "interior": "실내건축 실내디자인 리모델링 공간디자인 업계 소식",
     "real_estate": "부동산 주택 공급 재개발 정책 뉴스",
     "economy": "경제 금융 증시 물가 주요 뉴스",
     "science": "IT 과학 기술 산업 뉴스",
@@ -71,8 +71,15 @@ _PUBLISHERS = {
     "news.sbs.co.kr": "SBS", "biz.sbs.co.kr": "SBS Biz", "imnews.imbc.com": "MBC", "news.jtbc.co.kr": "JTBC",
     "donga.com": "동아일보", "hankyung.com": "한국경제", "sedaily.com": "서울경제", "etnews.com": "전자신문",
     "fnnews.com": "파이낸셜뉴스", "edaily.co.kr": "이데일리", "chosun.com": "조선일보", "lawtimes.co.kr": "법률신문",
+    "dnews.co.kr": "대한경제", "news.seoul.go.kr": "서울특별시", "etoday.co.kr": "이투데이", "sentv.co.kr": "서울경제TV",
+    "kyungjeilbo.com": "경제일보",
 }
 _CONSTRUCTION_CATEGORIES = {"construction", "construction_materials", "construction_policy", "interior", "real_estate"}
+_INTERIOR_MATERIALS_QUERY = "홈퍼니싱 인테리어 자재 건축 마감재 시장 뉴스"
+_REAL_ESTATE_ONLY = re.compile(r"청약|분양가|매매가|전셋값|부동산\s*시세|정비구역|재건축\s*조합|용적률")
+_INTERIOR_DETAIL = re.compile(_RELEVANCE["interior"].pattern.replace("|리모델링", ""))
+_RECENT_DAYS = 7
+_SPECIALTY_DAYS = 30
 _POLICY_CATEGORIES = {"general", "economy", "politics", "society", "science", "international", "culture", "construction_policy"}
 _ERROR_STATUS: dict[str, SearchStatus] = {"searxng_timeout": "timeout", "searxng_unavailable": "unavailable"}
 _EVIDENCE_SCORE = {"search_excerpt": 0, "publisher_feed": 1, "publisher_metadata": 2, "public_article": 3}
@@ -86,6 +93,7 @@ class NewsQuery:
     category: str
     limit: int
     terms: re.Pattern | None
+    minimum: int = 5
 
     @classmethod
     def from_text(cls, text: str, base_count: int) -> "NewsQuery":
@@ -94,7 +102,12 @@ class NewsQuery:
         category = next((category for category, pattern in _CATEGORY.items() if re.search(pattern, target, re.I)), "general")
         count = _COUNT.search(target)
         wanted = int(count[1]) if count and count[1].isdigit() else _COUNTS[count[1]] if count else max(7, base_count)
-        return cls(category, min(10, max(1, wanted)), _RELEVANCE.get(category))
+        limit = min(10, max(1, wanted))
+        return cls(category, limit, _RELEVANCE.get(category), limit if count else min(5, limit))
+
+    def widest_period(self, plan: FreshSearch) -> NewsPeriod:
+        days = _SPECIALTY_DAYS if self.category in _CONSTRUCTION_CATEGORIES else _RECENT_DAYS
+        return plan.news_period or NewsPeriod.recent(plan.context.today, days)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,12 +151,14 @@ def _candidate(lead: _Lead, plan: FreshSearch, request: NewsQuery, safe: Callabl
     relevance = f"{title} {lead.section} {summary}"
     if request.terms and lead.section != request.category and not request.terms.search(relevance):
         return None
+    if request.category == "interior" and _REAL_ESTATE_ONLY.search(title) and not _INTERIOR_DETAIL.search(relevance):
+        return None
     source = source.model_copy(update={"title":title, "content":summary})
     if not safe(source):
         return None
     published, edition, event = news_dates(source, plan.context)
     day = published or edition
-    if day is None or (day != plan.day and not 0 <= (plan.context.today - day).days < 7):
+    if day is None or not request.widest_period(plan).includes(day):
         return None
     return _Article(_Lead(source, lead.basis, publisher, lead.section), published, edition, event, day,
                     request.category if request.terms else _category(lead.section) or _category(title))
@@ -273,7 +288,7 @@ def _verified_candidate(source: SearchSource, plan: FreshSearch, request: NewsQu
     if request.terms and not request.terms.search(f"{source.title} {source.content}"):
         return False
     published, _, _ = news_dates(source, plan.context)
-    return published is None or published == plan.day or 0 <= (plan.context.today - published).days < 7
+    return published is None or request.widest_period(plan).includes(published)
 
 
 def _same_story(first: str, second: str) -> bool:
@@ -292,7 +307,7 @@ def _same_story(first: str, second: str) -> bool:
 def _pick_articles(candidates: list[_Article], request: NewsQuery, plan: FreshSearch) -> tuple[list[_Article], bool]:
     exact = [item for item in candidates if item.day == plan.day]
     ordered = sorted(exact or candidates, key=lambda item: (
-        item.day, _EVIDENCE_SCORE[item.lead.basis], item.lead.source.score or 0,
+        item.day, item.publication is not None, _EVIDENCE_SCORE[item.lead.basis], item.lead.source.score or 0,
     ), reverse=True)
     chosen, seen = [], set()
     for candidate in ordered:
@@ -310,6 +325,28 @@ def _pick_articles(candidates: list[_Article], request: NewsQuery, plan: FreshSe
         counters[(candidate.day, name)] = count + 1
         diversity.append((count, candidate))
     return [item for _, item in sorted(diversity, key=lambda entry: (-entry[1].day.toordinal(), entry[0]))[:request.limit]], bool(exact)
+
+
+def _news_period(plan: FreshSearch) -> NewsPeriod:
+    if plan.news_period:
+        return plan.news_period
+    if plan.day:
+        return NewsPeriod(plan.day, plan.day)
+    return NewsPeriod.recent(plan.context.today, _RECENT_DAYS)
+
+
+def _available_articles(candidates: list[_Article], request: NewsQuery, plan: FreshSearch) -> tuple[list[_Article], bool, NewsPeriod]:
+    period = _news_period(plan)
+    selected, exact = _pick_articles([item for item in candidates if period.includes(item.day)], request, plan)
+    if plan.news_period or exact or len(selected) >= request.minimum:
+        return selected, exact, period
+    recent = NewsPeriod.recent(plan.context.today, _RECENT_DAYS)
+    selected, exact = _pick_articles([item for item in candidates if recent.includes(item.day)], request, plan)
+    widest = request.widest_period(plan)
+    if len(selected) < request.minimum and widest != recent:
+        selected, exact = _pick_articles(candidates, request, plan)
+        return selected, exact, widest
+    return selected, exact, recent
 
 
 def _select_enrichment(leads: list[_Lead], safe: Callable[[SearchSource], bool]) -> list[_Lead]:
@@ -343,10 +380,18 @@ async def search_news(
                 and not _RESTRICTED_ATTRIBUTION.search(source.title) and safe(source))
 
     request = NewsQuery.from_text(question, search.settings.searxng_max_results)
+    if plan.invalid_news_period:
+        return SearchMetadata(search_status="no_query"), NewsResult(
+            status="unavailable", category=request.category, requested_count=request.limit, results_limited=True,
+            notice="뉴스 검색 기간의 날짜와 시작·종료 순서를 확인해 주세요.",
+        )
     architecture = request.category in _CONSTRUCTION_CATEGORIES
     alternate = _ALTERNATE.get(request.category, query + " 주요 뉴스")
     alternate = f"오늘 {alternate.removeprefix('최근 ')}" if plan.day == plan.context.today else plan.dated_query(alternate)
-    queries = tuple(dict.fromkeys((query, alternate)))
+    queries = [query, alternate]
+    if request.category == "interior":
+        queries.append(plan.dated_query(_INTERIOR_MATERIALS_QUERY))
+    queries = list(dict.fromkeys(queries))
     candidates, failures, errors = [], {}, []
     matched_query = query
     hydrated: dict[str, _Lead | None] = {}
@@ -380,21 +425,21 @@ async def search_news(
         failures.update({(issue.engine, issue.reason):issue for issue in response._engine_failures})
         if response.results:
             matched_query = response.query
-            await collect([_Lead(source) for source in response.results], 5 if len(queries) == 2 and attempt == 0 else 10)
-        current, exact = _pick_articles(candidates, request, plan)
+            await collect([_Lead(source) for source in response.results], min(13, (attempt + 1) * 5))
+        current, exact, _ = _available_articles(candidates, request, plan)
         if len(current) >= request.limit and (plan.day is None or exact):
             break
 
     if architecture and search.settings.construction_news_official_fallback:
         for fetch in (_official_feed, _official_press):
-            current, exact = _pick_articles(candidates, request, plan)
+            current, exact, _ = _available_articles(candidates, request, plan)
             if len(current) >= request.limit and (plan.day is None or exact):
                 break
             official = await fetch(search.settings.provider_timeout, client=search.public_news)
             await collect([_Lead(source, "publisher_feed" if source.engine == "molit rss" else "publisher_metadata")
                            for source in official], 12)
 
-    current, exact = _pick_articles(candidates, request, plan)
+    current, exact, _ = _available_articles(candidates, request, plan)
     if request.category in _POLICY_CATEGORIES and (len(current) < request.limit or (plan.day is not None and not exact)):
         page = await search.public_news.fetch(f"{_POLICY_ORIGIN}/news/policyNewsList.do", "official_list")
         if page and page.status == 200:
@@ -404,7 +449,7 @@ async def search_news(
             verified = await asyncio.gather(*(_enrich(lead, search.public_news, require_open_license=True) for lead in eligible[:4]))
             candidates.extend(article for lead in verified if lead and (article := _candidate(lead, plan, request, allowed_source)))
 
-    selected, exact = _pick_articles(candidates, request, plan)
+    selected, exact, period = _available_articles(candidates, request, plan)
     sources, articles = [], []
     for article in selected:
         lead = article.lead
@@ -415,13 +460,35 @@ async def search_news(
             published_at=_published_at(source.published_date or ""), publication_date=article.publication, edition_date=article.edition,
             event_date=article.event, category=article.category, evidence_basis=lead.basis,
         ))
-    status: SearchStatus = ("partial" if failures or errors else "success") if sources else (
-        errors[0] if len(errors) == len(queries) else "no_results"
-    )
+    limited = len(sources) < request.minimum
+    if sources:
+        status: SearchStatus = "partial" if limited and (failures or errors) else "success"
+    elif len(errors) == len(queries):
+        status = errors[0]
+    else:
+        status = "partial" if failures or errors else "no_results"
+    requested = _news_period(plan)
+    expanded = period.start < requested.start or period.end > requested.end
+    notice = []
+    if status in {"error", "timeout", "unavailable"}:
+        notice.append("뉴스 검색 서비스에서 결과를 가져오지 못했습니다. 잠시 후 다시 요청해 주세요.")
+    if expanded:
+        notice.append(f"요청 기간의 기사가 부족해 {period.start}부터 {period.end}까지 검색 범위를 넓혔습니다.")
+    elif plan.news_period and sources:
+        notice.append(f"{period.start}부터 {period.end}까지 발행 자료를 확인했습니다.")
+    if limited and sources:
+        notice.append("요청 범위에서 확인할 수 있는 관련 기사가 적었습니다.")
+    elif not sources and status in {"no_results", "partial"}:
+        notice.append(f"{period.start}부터 {period.end}까지 발행일과 관련성을 확인한 뉴스가 없습니다.")
+        if status == "partial":
+            notice.append("일부 검색 경로에 오류가 있어 확인 범위가 제한됐습니다.")
     result = NewsResult(
         status=("requested_date" if exact else "latest_available" if plan.day else "recent") if articles else "unavailable",
-        requested_date=plan.day, articles=articles, failed_engines=list(dict.fromkeys(item.engine for item in failures.values())),
-        category=request.category, requested_count=request.limit,
+        requested_date=plan.day, articles=articles,
+        failed_engines=list(dict.fromkeys(item.engine for item in failures.values())) if limited else [],
+        category=request.category, requested_count=request.limit, results_limited=limited, period_expanded=expanded,
+        requested_start_date=requested.start, requested_end_date=requested.end, searched_start_date=period.start,
+        searched_end_date=period.end, notice=" ".join(notice) or None,
     )
     result._engine_failures = list(failures.values())
     return SearchMetadata(search_status=status, search_used=bool(sources), search_query=matched_query, sources=sources), result
@@ -431,10 +498,12 @@ def news_notice(news: NewsResult) -> str:
     if news.status == "latest_available":
         days = sorted({(article.publication_date or article.edition_date) for article in news.articles}, reverse=True)
         dates = ", ".join(day.isoformat() for day in days)
-        return f"{news.requested_date} 날짜의 기사를 확인하지 못해 최근 자료 {len(news.articles)}건을 보여드립니다. 확인된 기사 게시일 또는 판본 날짜는 {dates}입니다."
-    if any(article.evidence_basis != "search_excerpt" for article in news.articles):
-        return f"발행일 또는 판본 날짜를 확인한 자료 {len(news.articles)}건입니다. 출처별 확인 범위를 표시했습니다."
-    return f"웹 검색 요약에서 기사 게시일 또는 뉴스 판본 날짜를 확인했습니다. 확보한 자료는 {len(news.articles)}건입니다."
+        summary = f"{news.requested_date} 날짜의 기사를 확인하지 못해 최근 자료 {len(news.articles)}건을 보여드립니다. 확인된 기사 게시일 또는 판본 날짜는 {dates}입니다."
+    elif any(article.evidence_basis != "search_excerpt" for article in news.articles):
+        summary = f"발행일 또는 판본 날짜를 확인한 자료 {len(news.articles)}건입니다. 출처별 확인 범위를 표시했습니다."
+    else:
+        summary = f"웹 검색 요약에서 기사 게시일 또는 뉴스 판본 날짜를 확인했습니다. 확보한 자료는 {len(news.articles)}건입니다."
+    return "\n\n".join(filter(None, (news.notice, summary)))
 
 
 def news_answer(news: NewsResult) -> str:

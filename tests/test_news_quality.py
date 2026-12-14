@@ -9,6 +9,7 @@ from app.fresh_search import FreshSearch
 from app.news import _Lead, _candidate, _enrich, _pick_articles, _policy_leads, _rss_items, NewsQuery
 from app.news_content import parse_article, summary_text
 from app.news_http import NewsPage, PublicNewsClient, _public_address, permitted_news_url
+from app.news_intent import explicit_news_period
 from app.schemas import SearchSource
 from app.searxng import _parse_results
 from app.system_context import SystemContext
@@ -19,6 +20,23 @@ PLAN = FreshSearch("news", CLOCK, CLOCK.today)
 
 
 class NewsQualityTests(unittest.TestCase):
+    def test_explicit_periods_preserve_calendar_boundaries(self):
+        for question, start, end in (
+            ("최근 2주 인테리어 뉴스", "2026-11-28", "2026-12-11"),
+            ("최근 30일 인테리어 뉴스", "2026-11-12", "2026-12-11"),
+            ("11월 24일부터 12월 9일까지 건축 뉴스", "2026-11-24", "2026-12-09"),
+            ("12월 1일부터 오늘까지 뉴스", "2026-12-01", "2026-12-11"),
+            ("어제부터 오늘까지 뉴스", "2026-12-10", "2026-12-11"),
+            ("지난달 건축 뉴스", "2026-11-01", "2026-11-30"),
+            ("2026년 11월 경제 뉴스", "2026-11-01", "2026-11-30"),
+            ("오늘 뉴스만 알려줘", "2026-12-11", "2026-12-11"),
+        ):
+            with self.subTest(question=question):
+                period = explicit_news_period(question, CLOCK.today)
+                self.assertEqual((period.start.isoformat(), period.end.isoformat()), (start, end))
+        with self.assertRaises(ValueError):
+            explicit_news_period("12월 9일부터 12월 1일까지 뉴스", CLOCK.today)
+
     def test_newsroom_navigation_is_omitted_when_no_usable_passage_remains(self):
         self.assertEqual(summary_text("뉴스룸 해시태그 #뉴스룸 메뉴 이름 댓글보기 공유하기 스크랩 글자 크기 변경 인쇄하기",
                                       "뉴스룸 해시태그"), "")
@@ -36,6 +54,9 @@ class NewsQualityTests(unittest.TestCase):
             source = SearchSource(id=1, title=title, content="시의회가 대중교통 지원 예산안을 의결했습니다.",
                                   url="https://news.jtbc.co.kr/article/NB12332464", published_date="2026-12-11")
             self.assertIsNone(_candidate(_Lead(source), PLAN, NewsQuery.from_text("오늘 뉴스", 5), lambda _: True))
+        horoscope = SearchSource(id=1, title="12월 11일 띠별 운세", content="오늘의 재물운과 직장운을 한 번에 확인해 보세요.",
+                                 url="https://news.example.com/horoscope", published_date="2026-12-11")
+        self.assertIsNone(_candidate(_Lead(horoscope), PLAN, NewsQuery.from_text("오늘 뉴스", 5), lambda _: True))
 
     def test_requested_construction_specialty_filters_unrelated_articles(self):
         materials = NewsQuery.from_text("최근 건축 자재 뉴스 여섯 건만 알려줘", 5)

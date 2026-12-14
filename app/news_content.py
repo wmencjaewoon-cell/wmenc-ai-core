@@ -18,6 +18,7 @@ _END_BYLINE = re.compile(r",\s*[가-힣]{2,5}\s*(?:기자|특파원)(?:\s*,[^,]{
 _TITLE_ONLY_SUFFIX = re.compile(r"\s*(?:관련\s*)?(?:보도\s*자료|기사)\s*내용입니다\.?$")
 _NOISE_TITLES = re.compile(r"^(?:뉴스룸\s*해시태그|홈|뉴스|속보|최신\s*뉴스|뉴스\s*목록|검색결과|오늘의\s*운세|"
                           r"언론사\s*목록|뉴스레터\s*구독|기사\s*제보|\[?이 시각 주요 뉴스\]?)\s*[|｜-]?", re.I)
+_HOROSCOPES = re.compile(r"(?:띠별|별자리|오늘의)\s*운세")
 _ARTICLE_TYPES = {"Article", "NewsArticle", "ReportageNewsArticle", "AnalysisNewsArticle", "BackgroundNewsArticle"}
 _BLOCKED = {"header", "footer", "aside", "nav", "form", "button", "script", "style", "noscript", "svg", "figure", "iframe"}
 _BLOCKED_CLASSES = re.compile(r"(?:^|[-_\s])(?:ads?|advert\w*|share|comments?|related|banner|recomm\w*|copyright)(?:$|[-_\s])", re.I)
@@ -44,7 +45,7 @@ def headline_key(title: str) -> str:
 
 
 def noise_title(title: str) -> bool:
-    return bool(not title or (_NOISE_TITLES.match(title) and len(headline_key(title)) < 24))
+    return bool(not title or _HOROSCOPES.search(title) or (_NOISE_TITLES.match(title) and len(headline_key(title)) < 24))
 
 
 def summary_text(value: object, title: str, *, official: bool = False) -> str:

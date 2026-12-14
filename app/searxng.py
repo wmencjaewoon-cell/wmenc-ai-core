@@ -87,7 +87,7 @@ def _search_results(data: object) -> tuple[list[object], list[str], bool]:
 def _engine_details(data: dict) -> list[SearchEngineFailure]:
     details = []
     patterns = (
-        ("captcha", r"captcha|challenge"), ("rate_limited", r"rate limit|too many requests|\b429\b"),
+        ("captcha", r"captcha|challenge"), ("rate_limited", r"rate limit|too many requests?|\b429\b"),
         ("access_denied", r"access denied|forbidden|\b40[13]\b"), ("timeout", r"time[ -]?out|timed out"),
         ("parsing_error", r"pars(?:e|ing)|decode|json"), ("http_error", r"http|\b[45]\d\d\b"),
         ("unavailable", r"no engine|unavailable|disabled|not supported|connection"),

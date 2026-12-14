@@ -147,12 +147,22 @@ class UserContextService:
         self._check_account(account)
         return await self._saved_region()
 
-    async def _saved_region(self) -> SavedRegion:
-        settings = await self._one(
+    async def _region_settings(self) -> _RegionSettingsRow | None:
+        return await self._one(
             "user_region_settings", _RegionSettingsRow, owner="user_id", columns="user_id,active_region_id,radius_km",
         )
+
+    @staticmethod
+    def _radius_metres(settings: _RegionSettingsRow | None) -> int | None:
         radius = settings.radius_km if settings else None
-        metres = int(radius * 1000) if radius is not None and Decimal("0.001") <= radius <= MAX_RADIUS_M // 1000 else None
+        return int(radius * 1000) if radius is not None and Decimal("0.001") <= radius <= MAX_RADIUS_M // 1000 else None
+
+    async def saved_search_radius(self) -> int | None:
+        return self._radius_metres(await self._region_settings())
+
+    async def _saved_region(self) -> SavedRegion:
+        settings = await self._region_settings()
+        metres = self._radius_metres(settings)
         active_id = settings.active_region_id if settings else None
         columns = "id,user_id,region_name,verified"
         if active_id is not None:

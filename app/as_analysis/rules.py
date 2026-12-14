@@ -15,12 +15,19 @@ _DOMAIN_PATTERNS = tuple((name, re.compile(pattern)) for name, pattern in (
     ("cabinet", r"(?:가구|수납장|서랍|싱크대).{0,14}(?:손잡이|경첩|힌지)"),
     ("door", r"(?<![가-힣])문(?:이|을|에|에서|은|는)|문\s*손잡이|방문|경첩|문짝|문틀|현관문|중문|미닫이|여닫이"),
     ("wallpaper", r"벽지|도배"),
-    ("light", r"전등|조명|전구"),
+    ("light", r"전등|조명|전구|등기구"),
     ("faucet", r"수전|수도꼭지"),
 ))
 _ELECTRICAL_DANGER = re.compile(
     r"분전반|배전반|배선|전선|감전|스파크|합선|누전|전기.{0,8}내부|"
     r"(?:차단기|콘센트).{0,12}(?:내부|탄|연기|불꽃|과열)|반복.{0,6}차단|wiring|sparks?", re.I,
+)
+LIGHT_NOT_TURNING_ON = re.compile(r"안(?:켜|들어[와오옵옴])|(?:켜지지|들어오지|점등되지)않|점등(?:안됨|불량)")
+_LIGHT_SIGN = r"(?:탄|타는)\s*냄새|스파크|불꽃|연기|과열|누수|물.{0,5}(?:닿|떨어|들어)|감전"
+_LIGHT_DANGER_SIGNS = re.compile(_LIGHT_SIGN)
+_NEGATED_LIGHT_SIGNS = re.compile(
+    rf"(?:{_LIGHT_SIGN})(?:\s*(?:나|와|과|,|·)\s*(?:{_LIGHT_SIGN}))*\s*(?:은|는|가|이|도)?\s*"
+    r"(?:전혀\s*)?(?:없|아니|나지\s*않|보이지\s*않|발생하지\s*않)"
 )
 _EMERGENCY = re.compile(
     r"가스.{0,12}(?:냄새|새|누출)|연기|불꽃|(?:탄|타는)\s*냄새|감전|붕괴|"
@@ -57,10 +64,20 @@ def diagnosis_service_terms(description: str, answer: dict[str, str] | None, haz
     return [trade] if trade else []
 
 
+def light_failure(description: str) -> bool:
+    return detect_domain(description) == "light" and bool(LIGHT_NOT_TURNING_ON.search(re.sub(r"\s+", "", description)))
+
+
+def observed_electrical_danger(text: str) -> bool:
+    lighting = detect_domain(text) == "light"
+    observed = _NEGATED_LIGHT_SIGNS.sub(" ", text) if lighting else text
+    return bool(_ELECTRICAL_DANGER.search(observed) or (lighting and _LIGHT_DANGER_SIGNS.search(observed)))
+
+
 def observed_safety(text: str) -> dict | None:
     text = normalize_query(text)
     flags = list(detect_hazards(text))
-    electrical_danger = bool(_ELECTRICAL_DANGER.search(text))
+    electrical_danger = observed_electrical_danger(text)
     # A light that is already off can be clarified using observations only.
     if "electrical" in flags and not electrical_danger:
         flags.remove("electrical")

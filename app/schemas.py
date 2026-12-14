@@ -86,6 +86,7 @@ class ChatRequest(BaseModel):
         default=None, description="위치가 필요한 질문에서 사용할 선택 위치 한 개 또는 서로 다른 출처의 후보 최대 세 개",
     )
     home_id: UUID | None = Field(default=None, description="주변 검색에서 사용할 본인 소유의 집 ID")
+    nearby_radius_m: int | None = Field(default=None, strict=True, ge=1, le=20_000, description="주변 업체 검색 반경(미터)")
 
     @field_validator("location")
     @classmethod

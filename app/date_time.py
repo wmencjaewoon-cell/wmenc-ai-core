@@ -98,7 +98,7 @@ def _remaining(label: str, start: date, end: date) -> CalculationResult:
     )
 
 
-def _shift_months(start: date, months: int) -> date:
+def shift_months(start: date, months: int) -> date:
     year, month_index = divmod(start.year * 12 + start.month - 1 + months, 12)
     if not 1 <= year <= 9999:
         raise OverflowError
@@ -141,7 +141,7 @@ def date_calculation(question: str, context: SystemContext) -> CalculationResult
                 _, _, target = _period_dates("올해" if word in {"연말", "올해말"} else "이달", today)
                 return _remaining("연말" if word in {"연말", "올해말"} else "이번 달 말", today, target)
             label = "다음 달 첫날" if word == "다음달" else "새해 첫날"
-            target = _shift_months(today.replace(day=1), 1) if word == "다음달" else date(today.year + 1, 1, 1)
+            target = shift_months(today.replace(day=1), 1) if word == "다음달" else date(today.year + 1, 1, 1)
             distance = (target - today).days
         except (ValueError, OverflowError):
             return calculation_error("remaining_days", "date_range")
@@ -176,7 +176,7 @@ def date_calculation(question: str, context: SystemContext) -> CalculationResult
         offset = -count if match["direction"] == "전" else count
         unit = match["unit"]
         try:
-            end = (_shift_months(start, offset * (12 if unit == "년" else 1)) if unit in {"년", "개월", "달"}
+            end = (shift_months(start, offset * (12 if unit == "년" else 1)) if unit in {"년", "개월", "달"}
                    else start + timedelta(days=offset * (7 if unit == "주" else 1)))
         except OverflowError:
             return calculation_error("date_shift", "date_range")

@@ -135,6 +135,42 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(self.result("12㎡에 장당 0.1㎡인 타일 몇 장?").values["quantity"], 120)
         self.assertEqual(self.result("타일 몇 장 필요해?").error_code, "material_inputs")
 
+    def test_tile_dimensions_and_installation_area_are_assigned_independently(self):
+        cases = (
+            ("600mm × 600mm 타일로 10평 시공", 92, "0.36"),
+            ("600x600mm 타일로 10평 시공", 92, "0.36"),
+            ("10평에 600각 타일 몇 장 필요해?", 92, "0.36"),
+            ("600mm x 300mm 타일로 20㎡ 시공", 112, "0.18"),
+            ("가로 4m 세로 5m 공간에 600각 타일 시공", 56, "0.36"),
+            ("10평 바닥에 600각 타일 여유분 10% 포함", 102, "0.36"),
+            ("아파트 전용면적 30평 중 시공면적 10평에 600각 타일 몇 장?", 92, "0.36"),
+        )
+        for question, count, coverage in cases:
+            with self.subTest(question=question):
+                result = self.result(question)
+                self.assertEqual((result.values["quantity"], result.values["coverage_per_piece"]), (count, coverage))
+        result = self.result("10평 바닥에 600각 타일 여유분 10% 포함")
+        self.assertEqual(result.values["total"], "33.057851239669")
+        self.assertIn("약 33.05785㎡", result.answer)
+        self.assertEqual(self.result("전용면적 30평 아파트 600각 타일 몇 장?").error_code, "material_site")
+
+    def test_material_box_counts_require_real_area_or_a_known_piece_count(self):
+        result = self.result("10평 바닥에 600각 타일 여유분 10% 포함, 한 박스에 4장일 때 몇 박스 필요해?")
+        self.assertEqual((result.values["piece_quantity"], result.values["quantity"], result.values["unit"]), (102, 26, "박스"))
+        question = "타일 한 박스에 4장일 때 필요한 박스 수"
+        self.assertEqual(self.result(question).error_code, "material_pack_total")
+        followup = plan_calculations(question, CLOCK, previous_user_turn="600각 타일로 10평에 몇 장 필요한가요?")
+        self.assertEqual(followup.results[0].values["quantity"], 23)
+        self.assertEqual(self.result("타일 102장 확보, 한 박스에 4장일 때 필요한 박스 수").values["quantity"], 26)
+        self.assertEqual(self.result("10평에 600각 타일 몇 박스 필요해?").error_code, "material_pack")
+
+    def test_material_questions_ask_only_for_required_inputs(self):
+        self.assertEqual(self.result("20㎡를 페인트로 칠하려면 몇 리터 필요해?").error_code, "material_paint")
+        paint = self.result("20㎡에 페인트를 8㎡/L로 2회 도장하면 몇 리터 필요해?")
+        self.assertEqual((paint.values["quantity"], paint.values["unit"]), ("5", "L"))
+        self.assertEqual(self.result("10평에 600각 타일 헤링본 배치하려면 몇 장 필요해?").error_code, "material_pattern")
+        self.assertFalse(plan_calculations("10평에 타일 600x600mm 시공 방법 알려줘", CLOCK).results)
+
     def test_compound_and_general_requests_keep_unhandled_text(self):
         plan = plan_calculations("올해 며칠 남았고 회고하는 방법 알려줘", CLOCK)
         self.assertEqual(plan.results[0].values["days_excluding_today"], 21)

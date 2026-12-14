@@ -11,6 +11,7 @@ from app.config import Settings
 from app.main import app
 from app.news import parse_official_press
 from app.news_http import PublicNewsClient
+from app.product_catalog import retail_groups
 from app.schemas import SearchSource
 from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
 
@@ -31,6 +32,15 @@ class NewsSourceTests(unittest.TestCase):
         self.assertEqual(entries[0].url, "https://www.korea.kr/briefing/pressReleaseView.do?newsId=123")
 
 
+class NearbyStoreTests(unittest.TestCase):
+    def test_materials_tools_and_supplies_use_product_specific_store_groups(self):
+        for item, expected in (("수전", "수도 자재점"), ("패킹", "욕실용품점"), ("문손잡이", "철물점"),
+                               ("가구 경첩", "가구 부속 전문점"), ("타일", "타일 매장"),
+                               ("전구", "조명 매장"), ("몽키스패너", "공구점"), ("건축자재", "건축자재")):
+            with self.subTest(item=item):
+                self.assertIn(expected, [query for group in retail_groups(item) for query in group.primary])
+
+
 class ChatToolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.enterContext(patch.object(PublicNewsClient, "fetch", return_value=None))
@@ -40,10 +50,13 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.home_owner = _USER_A
         self.home_exists = True
         self.saved_location = False
+        self.saved_radius = None
         self.kma_code = "00"
         self.kma = []
         self.kakao = []
+        self.place_responses = {}
         self.news_hits = []
+        self.news_failure = None
         self.home_queries = []
         self.settings = Settings(
             OLLAMA_BASE_URL="http://ollama.test", SEARXNG_BASE_URL="http://searx.test", PRODUCT_SEARCH_ENABLED=False,
@@ -78,8 +91,10 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"id": _USER_A, "role": "authenticated"})
             if path == "/rest/v1/profiles" and self.saved_location:
                 return httpx.Response(200, json=[{"id": _USER_A, "status": "active"}])
-            if path == "/rest/v1/user_region_settings" and self.saved_location:
-                return httpx.Response(200, json=[])
+            if path == "/rest/v1/user_region_settings":
+                self.assertEqual(params["user_id"], f"eq.{_USER_A}")
+                rows = [{"user_id": _USER_A, "active_region_id": None, "radius_km": self.saved_radius}] if self.saved_radius is not None else []
+                return httpx.Response(200, json=rows)
             if path == "/rest/v1/user_regions" and self.saved_location:
                 return httpx.Response(200, json=[{"id": 42, "user_id": _USER_A,
                                                   "region_name": "부산 기장읍", "verified": True}])
@@ -91,6 +106,8 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
                                              "latitude": 35.22, "longitude": 129.22}])
         if host == "searx.test":
             self.news_queries.append(params)
+            if self.news_failure:
+                return httpx.Response(self.news_failure)
             return httpx.Response(200, json={"results": self.news_hits, "unresponsive_engines": [["bing news", "parsing error"]]})
         self.assertEqual(host, "ollama.test")
         self.model_calls.append(json.loads(request.content))
@@ -124,11 +141,62 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
                  "category_name": "가정,생활 > 철물"}
         noise = {**place, "id": "noise-2", "place_name": "철물 카페", "category_name": "음식점 > 카페"}
         outside = {**place, "id": "noise-3", "x": "129.6"}
+        if params["query"] in self.place_responses:
+            response = self.place_responses[params["query"]]
+            return httpx.Response(response) if isinstance(response, int) else httpx.Response(200, json={"documents": response})
         return httpx.Response(200, json={"documents": [place, noise, outside]})
 
     async def chat(self, question, *, headers=None, **options):
         endpoint = "/api/v1/web/chat" if headers else "/api/v1/chat"
         return await self.http.post(endpoint, headers=headers, json={"messages": [{"role": "user", "content": question}], **options})
+
+    @staticmethod
+    def article(title, day, summary, slug):
+        return {"title": title, "content": summary, "publishedDate": day, "url": f"https://news.example.com/{slug}"}
+
+    async def test_news_with_enough_verified_articles_keeps_engine_errors_in_test_diagnostics(self):
+        facts = (("공공 체육관 개관", "주민 체육을 위한 시설이 오늘 문을 열었습니다."),
+                 ("국립극장 공연 시즌 공개", "국립극장이 다음 공연 목록과 일정을 발표했습니다."),
+                 ("재생 에너지 연구 결과 발표", "대학 연구팀이 새 실험 결과를 공개했습니다."),
+                 ("지방 버스 노선 신설", "시청은 통학 구간의 버스 노선을 증설한다고 밝혔습니다."),
+                 ("박물관 고문헌 기획전 준비", "박물관이 고문헌을 소개할 특별 전시 계획을 발표했습니다."))
+        self.news_hits = [self.article(title, "2026-12-10", summary, slug) for slug, (title, summary) in enumerate(facts)]
+        data = (await self.chat("오늘 뉴스 알려줘.", headers=self.auth)).raise_for_status().json()
+        self.assertEqual(data["search_status"], "success")
+        self.assertEqual(len(data["tools"]["news"]["articles"]), 5)
+        self.assertEqual(data["tools"]["news"]["failed_engines"], [])
+        self.assertFalse(data["tools"]["news"]["results_limited"])
+        self.assertIsNone(data["diagnostics"])
+        self.settings.web_test_user_ids = frozenset({UUID(_USER_A)})
+        data = (await self.chat("오늘 뉴스 알려줘.", headers=self.auth)).raise_for_status().json()
+        self.assertEqual(data["diagnostics"]["engine_failures"][0]["reason"], "parsing_error")
+
+    async def test_specialist_news_expands_only_the_default_period_and_filters_unrelated_articles(self):
+        self.news_hits = [self.article("실내건축 자재 업계 전시 소식", "2026-11-24", "업체들이 실내 공간용 마감재를 공개했습니다.", "interior"),
+                          self.article("공간디자인 전시 개막", None, "공간 디자인 업계가 전시 참가 작품을 공개했습니다.", "undated"),
+                          self.article("홈퍼니싱 시장 동향", "2026-11-09", "수납 가구 시장 동향을 발표했습니다.", "old"),
+                          self.article("아파트 분양가와 리모델링 기대", "2026-12-09", "부동산 분양가와 청약 경쟁률이 올랐습니다.", "property")]
+        data = (await self.chat("최근 인테리어 관련 뉴스 알려줘.")).raise_for_status().json()
+        news = data["tools"]["news"]
+        self.assertEqual((news["requested_start_date"], news["searched_start_date"]), ("2026-12-04", "2026-11-11"))
+        self.assertEqual([source["url"].rsplit("/", 1)[-1] for source in news["articles"]], ["interior"])
+        self.assertTrue(news["period_expanded"] and news["results_limited"])
+        self.assertIn("2026-11-11부터 2026-12-10", data["display_answer"])
+        self.assertEqual(len(self.news_queries), 3)
+        data = (await self.chat("최근 2주 인테리어 뉴스 알려줘.")).raise_for_status().json()
+        news = data["tools"]["news"]
+        self.assertEqual(news["searched_start_date"], "2026-11-27")
+        self.assertFalse(news["articles"] or news["period_expanded"])
+
+    async def test_news_full_search_failure_differs_from_missing_date_verified_results(self):
+        empty = (await self.chat("오늘 뉴스 알려줘.")).raise_for_status().json()
+        self.assertEqual(empty["search_status"], "partial")
+        self.assertFalse(empty["tools"]["news"]["articles"])
+        self.news_failure = 503
+        data = (await self.chat("오늘 뉴스 알려줘.")).raise_for_status().json()
+        self.assertIn(data["search_status"], {"unavailable", "error"})
+        self.assertFalse(data["search_used"])
+        self.assertIn("뉴스 검색 서비스", data["answer"])
 
     async def test_busan_observation_and_forecast_take_precedence_over_passed_position(self):
         reply = await self.chat("부산 날씨 알려줘.", location={"source": "current", "consent": True, "latitude": 37.3, "longitude": 127.2})
@@ -296,6 +364,59 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done["done_reason"], "reviewed_guide")
         self.assertEqual(done["answer"], "".join(item["content"] for item in deltas))
         self.assertIn("시험 철물상", done["answer"])
-        self.assertEqual(done["tools"]["nearby"]["queries"], ["수도 자재점", "욕실용품점"])
+        self.assertEqual(done["tools"]["nearby"]["queries"], ["수도 자재점", "욕실용품점", "철물점", "배관자재"])
+        self.assertEqual(done["tools"]["section_order"], ["repair", "nearby"])
         self.assertEqual({item["name"] for item in done["tools"]["runs"]}, {"repair_procedure", "nearby"})
         self.assertFalse(self.model_calls)
+
+    async def test_hose_purchase_retries_relevant_stores_with_same_saved_radius(self):
+        self.saved_radius = "2.5"
+        base = {"id": "1", "place_name": "부산철물상회", "x": "129.221", "y": "35.221",
+                "address_name": "공개 업체 주소", "category_name": "서비스 > 상사"}
+        cafe = {**base, "id": "2", "place_name": "철물 카페", "category_name": "음식점 > 카페"}
+        repairer = {**base, "id": "3", "place_name": "수도 출장 수리", "category_name": "주택 > 수리"}
+        self.place_responses = {"수도 자재점": [], "욕실용품점": [repairer], "철물점": [base, cafe], "배관자재": [base]}
+        data = (await self.chat("우리집 주변 샤워기 호스 구매처 찾아줘", headers=self.auth)).raise_for_status().json()
+        result = data["tools"]["nearby"]
+        self.assertEqual(result["kind"], "product_store")
+        self.assertEqual([place["name"] for place in result["places"]], ["부산철물상회"])
+        self.assertEqual({params["radius"] for _, params in self.kakao}, {"2500"})
+        self.assertEqual(len(result["queries"]), 4)
+        self.assertTrue(result["radius_expansion_suggested"])
+        self.assertIn("취급할 가능성", result["notice"])
+        self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_compound_guide_survives_forbidden_home_and_follows_requested_order(self):
+        prompt = "우리집 주변 샤워기 호스 구매처 찾아주고 교체 방법을 사진과 함께 알려줘"
+        self.home_owner = _USER_B
+        data = (await self.chat(prompt, headers=self.auth, home_id=str(HOME))).raise_for_status().json()
+        self.assertEqual(data["repair_result"]["procedure_status"], "reviewed")
+        self.assertEqual(data["tools"]["section_order"], ["nearby", "repair"])
+        self.assertEqual(data["tools"]["nearby"]["errors"], ["user_scope_violation"])
+        self.assertLess(data["answer"].index("주변 업체"), data["answer"].index("샤워기 호스 교체 방법"))
+        self.assertFalse(self.kakao)
+
+    async def test_light_failure_asks_about_passive_observations_and_uses_signed_selection(self):
+        question = "주방 전등이 안 켜져. 탄 냄새나 스파크는 없어요."
+        initial = (await self.chat(question)).raise_for_status().json()
+        repair = initial["repair_result"]
+        self.assertEqual((repair["risk_level"], repair["difficulty"], repair["recommended_action"]), ("unknown", "unknown", "needs_more_info"))
+        card = repair["clarification"]
+        self.assertEqual(len({option["value"] for option in card["options"]}), 6)
+        choice = next(option for option in card["options"] if option["value"] == "single_light_failure")
+        reply = await self.http.post("/api/v1/chat", json={"messages": [{"role":"user", "content":question},
+                                                                        {"role":"user", "content":choice["label"]}],
+            "clarification_answer": {"question_id":card["id"], "option_id":choice["id"]}})
+        result = reply.raise_for_status().json()["repair_result"]
+        self.assertIsNone(result["clarification"])
+        self.assertEqual(result["possible_causes"][0]["status"], "possible")
+        self.assertFalse(result["repair_steps"] or self.model_calls)
+
+    async def test_light_overheating_alone_triggers_safety_without_a_repair_or_question(self):
+        data = (await self.chat("주방 등기구가 과열돼요")).raise_for_status().json()
+        repair = data["repair_result"]
+        self.assertEqual(repair["hazards"], ["electrical"])
+        self.assertEqual((repair["risk_level"], repair["difficulty"]), ("high", "unknown"))
+        self.assertFalse(repair["repair_steps"] or repair["clarification"])
+        self.assertEqual(data["display_answer"], "")
+        self.assertIn("사용을 중단", data["answer"])

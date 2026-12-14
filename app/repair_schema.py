@@ -40,7 +40,7 @@ class ChoiceDraft(RepairData):
 
 class ClarificationDraft(RepairData):
     question: Detail
-    options: Annotated[list[ChoiceDraft], Field(min_length=2, max_length=5)]
+    options: Annotated[list[ChoiceDraft], Field(min_length=2, max_length=6)]
     photo_requested: bool = False
 
 

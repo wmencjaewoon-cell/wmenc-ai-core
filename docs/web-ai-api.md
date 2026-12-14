@@ -52,7 +52,7 @@ Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버�
 
 | 메서드 및 경로 | 입력 | 출력 |
 | --- | --- | --- |
-| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location`, `home_id` | JSON 또는 NDJSON. 최종 응답에 `answer`, `display_answer`와 구조화된 결과 포함 |
+| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location`, `home_id`, `nearby_radius_m` | JSON 또는 NDJSON. 최종 응답에 `answer`, `display_answer`와 구조화된 결과 포함 |
 | `POST /api/v1/web/as/analyze` | `description`, 선택적인 `categories`, `symptoms`, `include_images`, `clarification_answer` | `WebAnalysisResult` |
 | `POST /api/v1/web/as/analyze-media` | `multipart/form-data`의 `payload` JSON 문자열과 반복 `files` | 같은 `WebAnalysisResult`. 사진 최대 5장·각 10MB, 동영상 1개·30MB·60초 |
 | `GET /api/v1/web/search/web?query=…` | 공개 웹 검색어 | 웹 결과, 검색 상태, 실패한 검색 엔진 |
@@ -79,21 +79,29 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 | 필드 | 내용 |
 | --- | --- |
 | `tools.news.articles[]` | `title`, `summary`, `publisher`, 원문 `url`, `source_id`, `publication_date`, `published_at`, `edition_date`, `event_date`, `category`, `evidence_basis` |
-| `tools.news.status` | `requested_date`는 요청 날짜 자료, `latest_available`은 당일 자료가 없어 찾은 최근 자료, `recent`는 날짜를 지정하지 않은 최근 검색, `unavailable`은 날짜를 확인할 수 있는 결과 없음 |
+| `tools.news.status` | `requested_date`는 요청 날짜 자료, `latest_available`은 당일 자료 대신 확보한 최근 자료, `recent`는 여러 날짜를 포함하는 검색 자료, `unavailable`은 검증된 결과 없음 |
 | `tools.news.category`, `requested_count` | 요청 분야와 목표 건수. 실제 건수는 `articles.length` |
+| `tools.news.requested_start_date`, `requested_end_date` | 질문에 지정한 범위 또는 기본 최근 기간 |
+| `tools.news.searched_start_date`, `searched_end_date`, `period_expanded` | 실제 검증에 적용한 기간과 범위 확장 여부 |
+| `tools.news.results_limited`, `notice` | 확인된 자료가 적은지 여부와 사용자 안내 |
 | `tools.weather` | 기상청 관측, 요청한 날짜 범위, 단기·중기 일별 예보, 출처·발표 시각 및 호출별 오류 |
 | `tools.nearby` | 검색 위치 유형, 반경, 실제 검색 업종, 결과 상태, 거리순 공개 업체 정보 |
 | `tools.calculations[]` | `operation`, `status`, 계산 설명 `answer`, 결과 `values`, 선택적인 `error_code` |
 | `tools.runs[]` | 실제 실행한 도구 이름, 상태, 밀리초 단위 소요 시간 |
+| `tools.section_order[]` | 수리와 구매처를 함께 요청한 경우 카드 표시 순서. `repair`, `nearby` 사용 |
 | `products`, `product_groups`, `product_search_status` | 기존 온라인 구매 후보, 공구·부품 연결과 검색 상태 |
 | `repair_result.procedure_status` | `reviewed`는 검토 가이드, `validated`는 검증된 생성 안내, `validation_failed`는 안전한 절차 검증 실패 |
 | `repair_result.applicability`, `validation_failure_codes` | 가이드 사용 조건과 실패한 서버 검증의 코드 |
 
 뉴스의 `published_at`에 실제 발행 시각이 있으면 발행 시각을 표시합니다. `publication_date`는 발행 날짜, `edition_date`는 판본 날짜, `event_date`는 자료가 명시한 사건이나 행사 날짜입니다. `latest_available` 카드에는 각 자료의 실제 날짜를 함께 표시합니다. `evidence_basis`는 `public_article` 공개 본문 발췌, `publisher_metadata` 발행처 공개 요약, `publisher_feed` 공식 RSS 요약, `search_excerpt` 검색 발췌입니다. `source_id`는 `sources[].id`와 일치합니다.
 
+일부 엔진이 실패해도 충분한 기사가 있으면 뉴스의 `search_status`는 `success`입니다. 일부 조회 오류가 있고 검증한 기사가 부족하거나 없으면 `partial`, 오류 없이 확인한 기사가 없으면 `no_results`입니다. 모든 검색 요청이 실패하면 `timeout`, `unavailable`, `error` 중 해당 상태가 옵니다. 자료 부족 안내는 `tools.news.notice` 또는 `display_answer`에서 한 번 표시합니다. 충분한 기사를 확보한 경우 엔진 상세 상태는 권한이 있는 `diagnostics.engine_failures`에 포함됩니다.
+
 `tools.weather.status`가 `partial`이면 확인된 필드를 표시합니다. `unconfigured`는 설정 필요, `location_required`는 위치 확인 필요, `unavailable`은 조회 실패로 표시합니다. `done_reason: "weather_search_summary"`에서는 `sources`의 기상청 검색 발췌와 실제 자료 종류를 표시합니다. `tools.nearby.errors`에 `auth_required`가 오면 등록한 집을 기준으로 검색하려면 로그인해야 한다고 안내합니다.
 
 검토 가이드의 사진은 `images[].origin="reviewed_guide"`로 전달됩니다. 사진 카드 표시는 `images` 배열을 기준으로 하며 `image_search_used`는 SearXNG 이미지 검색 결과에 해당합니다. `repair_result.repair_steps[].image_ids`를 같은 응답의 `images[].id`로 연결합니다. 같은 제조사 원문은 `repair_result.sources`의 링크를 한 번 표시합니다.
+
+조명 증상의 `repair_result.clarification.options`는 최대 6개입니다. `risk_level`과 `difficulty`가 `unknown`인 경우 미확인 상태를 표시합니다. 안전 문구와 작업 중단 조건은 같은 문구를 한 번만 표시하며, 확인된 위험이 있으면 상단에 둡니다.
 
 ### 단기·중기 날씨 표시
 
@@ -126,11 +134,13 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 
 단독 계산은 JSON 또는 NDJSON의 `done`으로 `done_reason: "calculation"`을 반환합니다. 복합 질문에서는 `answer`와 `tools.calculations`가 함께 전달됩니다. 카드의 계산값은 `values`에서 읽습니다. 소수 결과는 자릿수를 보존하는 문자열이고 일수와 자재 개수는 정수입니다. `invalid`, `limit_exceeded`에서는 오류 설명을 표시합니다.
 
+`material_quantity`의 `total`, `coverage_per_piece`, `coverage_unit`은 시공량과 자재 기준량입니다. 박스 계산에서는 `piece_quantity`, `piece_unit`, `pieces_per_box`, `box_quantity`를 함께 사용할 수 있습니다. 상자나 자재 자체의 요청 결과는 `quantity`와 `unit`을 기준으로 표시합니다. 페인트는 `coats`와 선택적인 `required_litres`, `can_litres`를 제공합니다.
+
 `completion_status: "incomplete"`에는 기존 `answer`와 중단 안내가 포함됩니다. `done_reason`은 반복 중단이면 `repetition`, 모델 출력 한도이면 `length`입니다. `done`은 NDJSON의 종료 이벤트이므로 화면에서 정상 완료 여부를 정할 때 `completion_status`를 사용합니다. 미완료 본문은 `부분 응답`으로 표시하고 다음 질문의 대화 이력을 조립할 때 제외합니다. 이전 서버의 응답에서 `completion_status`를 받지 못하면 기존 종료 처리를 적용할 수 있습니다.
 
 ### 일반 채팅의 주변 검색
 
-사용자가 선택한 집이 있으면 `home_id`를 전달합니다. `우리 집` 요청에서 집을 선택하지 않았다면 Core가 본인 소유의 기본 집을 조회합니다. 질문에 명시한 지역이 가장 우선하며, `내 주변` 요청은 사용자가 동의한 `current` 좌표를 사용합니다. 현재 위치가 없으면 지역 또는 위치를 다시 선택하도록 안내합니다.
+사용자가 선택한 집이 있으면 `home_id`를 전달합니다. `우리 집` 요청에서 집을 선택하지 않았다면 Core가 본인 소유의 기본 집을 조회합니다. 채팅의 `nearby_radius_m`을 생략하면 등록한 집의 검색에는 계정에 저장된 반경을 적용합니다. 질문에 명시한 지역이 가장 우선하며, `내 주변` 요청은 사용자가 동의한 `current` 좌표를 사용합니다. 현재 위치가 없으면 지역 또는 위치를 다시 선택하도록 안내합니다.
 
 업체 카드만 갱신할 때는 인증된 `POST /api/v1/web/search/nearby`를 사용할 수 있습니다. `scope`는 `home`, `current`, `area` 중 하나이며 질문에서 기준을 선택할 수 있으면 생략할 수 있습니다.
 
@@ -144,6 +154,8 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 ```
 
 응답 `places[]`에 `name`, `category`, `distance_m`, `address`, `phone`, `latitude`, `longitude`, `place_url`이 들어갑니다. `distance_m`은 직선거리입니다. `phone`, `place_url`은 제공된 공개 정보가 있을 때 표시합니다. `location_required`, `unconfigured`, `no_results`, `partial`, `unavailable`로 위치, 서버 설정, 후보 수, 일부 호출 실패, 제공자 연결 상태를 확인할 수 있습니다.
+
+`kind`는 `product_store` 구매 가능성이 있는 판매점, `retail` 업종 검색, `repair_service` 수리업체입니다. 구매 여부와 재고 확인 안내는 `notice`에 있습니다. `radius_expansion_suggested`를 받으면 사용자가 반경을 다시 선택할 수 있게 안내합니다. 기존 요청의 반경은 검색어를 추가하는 동안에도 유지됩니다.
 
 Core는 집의 좌표를 본인 JWT와 RLS가 적용된 `user_homes` 조회에서 가져옵니다. 결과에는 공개 업체의 주소와 좌표가 들어갑니다. `/api/v1/web/as/nearby`는 완료된 본인 분석과 그 분석의 집을 검증하는 기존 Market 경로를 사용합니다.
 

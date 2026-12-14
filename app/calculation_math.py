@@ -16,8 +16,17 @@ _MATH_SUFFIX = re.compile(r"\s*(?:의\s*값(?:을|은)?\s*|[을를]\s*)?(?:계�
 _ASK = r"(?:\s*(?:얼마(?:야|예요|인가요|인지)?|어떻게\s*돼(?:요)?|뭐야|값|된\s*값|계산값))?(?:\s*(?:알려|계산해|변환해|환산해|바꿔)\s*(?:줘요?|주세요|줄래요?|주실래요))?"
 _DENOMINATION = r"(?:(?:억|만|천)\s*)?원"
 _MATERIAL = re.compile(r"자재|타일|마루|합판|판재|보드|블록|벽지|패널|장판|페인트|몰탈")
-_MATERIAL_REQUEST = re.compile(r"수량|몇\s*(?:장|개|롤|포|통|박스|리터|l\b)|필요\s*개수|얼마나\s*필요", re.I)
+_MATERIAL_REQUEST = re.compile(r"수량|몇\s*(?:장|개|롤|포|통|박스|상자|리터|l\b)|필요\s*개수|얼마나\s*필요|필요(?:한)?\s*(?:박스|상자)\s*수", re.I)
 _MATERIAL_EXTRA = re.compile(rf"(?:여유(?:분|율)?|손실률|로스)\s*(?P<following>{_NUMBER})\s*%|(?P<preceding>{_NUMBER})\s*%\s*(?:여유|손실|로스)")
+_MATERIAL_METHOD = re.compile(r"(?:시공|설치|교체|도장)\s*(?:방법|순서|절차|하는\s*법)|방법(?:을|도)?\s*알려")
+_MATERIAL_PATTERN = re.compile(r"헤링본|대각선\s*(?:시공|배치)|사선\s*(?:시공|배치)")
+_PACK_SIZE = re.compile(r"(?:한|(?<!\d)1)\s*(?:박스|상자)\s*(?:에|당|마다)?\s*(?P<count>\d+(?:,\d{3})*)\s*(?P<unit>장|개|롤|통|포)")
+_BOX_REQUEST = re.compile(r"(?:몇\s*|필요(?:한)?\s*)(?:박스|상자)(?:\s*수)?|(?:박스|상자)\s*(?:수량|개수)")
+_PIECE_COUNT = re.compile(r"(?<![0-9.,])(?P<count>\d+(?:,\d{3})*)\s*(?P<unit>장|개|롤|통|포)(?=$|[^가-힣]|이나|이면|일\s*때|(?:이|가|을|를)\s)")
+_PIECE_PREFIX = re.compile(r"(?:장당|개당|롤당|박스당|상자당|통당|(?:한|(?<!\d)1)\s*(?:장|개|롤|박스|상자|통|포)\s*(?:당|의|에|이|기준)?)\s*(?:덮는\s*)?(?:면적(?:은|이)?\s*)?$")
+_SITE_PREFIX = re.compile(r"(?:전체\s*시공|실제\s*시공|시공(?:할)?|작업|바닥|벽면)\s*(?:의\s*)?(?:면적|크기)?\s*(?:은|이|가)?\s*$")
+_PROPERTY_PREFIX = re.compile(r"(?:전용|공급|분양|연|전체\s*주택|주택\s*전체|집\s*전체)\s*면적\s*(?:은|이|가)?\s*$")
+_PROPERTY_SUFFIX = re.compile(r"\s*(?:짜리\s*)?(?:아파트|주택|집)(?:의|에(?:서)?|는|를|을|\s*중|\s|$)")
 _VAT = re.compile(r"부가\s*(?:가치\s*)?세|\bVAT\b", re.I)
 _VAT_NONCALC = re.compile(r"세법|법령|정책|신고|공제|영세율|면세|서류|규정|왜|언제|세율(?:은|이|을)?\s*알려")
 _VAT_GROSS_INPUT = re.compile(r"포함(?:가|된|액|\s*금액)|포함\s*(?:가격이|가격은)|부가\s*(?:가치\s*)?세(?:가|는)?\s*포함돼|공급\s*가액(?:이|은|을)?\s*(?:얼마|계산|알려)")
@@ -132,6 +141,15 @@ _CONVERSION = re.compile(
     rf"(?P<target>{_UNIT})(?:로는?|으로는?|인가요|인지|이야|야|예요)?{_ASK}", re.I,
 )
 _MEASURE = re.compile(rf"(?<![A-WY-Za-wy-z0-9.,가-힣_])(?P<amount>{_NUMBER})\s*(?P<unit>{_UNIT})(?=$|[^A-Za-z0-9^]|[xX](?=\s*[0-9]))", re.I)
+_LENGTH = "(?:" + "|".join(re.escape(alias) for alias in sorted(_UNITS, key=len, reverse=True)
+                             if _UNITS[alias].dimension == "length") + ")"
+_RECTANGLE = re.compile(
+    rf"(?<![A-Za-z0-9.,_])(?:가로\s*)?(?P<a>{_NUMBER})\s*(?P<unit_a>{_LENGTH})?\s*"
+    rf"(?:[xX×*]|,?\s*세로)\s*(?P<b>{_NUMBER})\s*(?P<unit_b>{_LENGTH})(?![A-Za-z0-9^²³])", re.I,
+)
+_SQUARE_TILE = re.compile(rf"(?<![\d.,])(?P<size>{_NUMBER})\s*각(?![A-Za-z0-9])")
+_PAINT_RATE = re.compile(rf"(?P<rate>{_NUMBER})\s*(?:㎡|m2|m\^2|제곱미터)\s*/\s*(?:L|리터)(?![A-Za-z0-9])", re.I)
+_COATS = re.compile(rf"(?:도장|도포)\s*(?P<after>{_NUMBER})\s*회|(?P<before>{_NUMBER})\s*회\s*(?:도장|도포)")
 _RATE = re.compile(
     rf"(?P<amount>{_NUMBER})\s*(?P<currency>{_DENOMINATION})?\s*(?:에서|의|에|를|을)?\s*(?P<rate>{_NUMBER})\s*%\s*"
     rf"(?P<action>할인|인하|감소|인상|증가|상승|올리|내리)(?:\s*(?:했을\s*때|후(?:의)?|하(?:면|고|면\s*가격)|한|면|된|받으면|받은))?\s*"
@@ -269,47 +287,179 @@ def _conversion_result(text: str) -> CalculationResult | None:
                              values={"result": result, "unit": target.name})
 
 
-def _material_result(text: str) -> CalculationResult | None:
-    if not (_MATERIAL.search(text) and _MATERIAL_REQUEST.search(text)):
+@dataclass(frozen=True, slots=True)
+class _MaterialSize:
+    value: Fraction
+    dimension: str
+    role: str | None
+    rectangle: bool = False
+
+
+def _material_role(text: str, hit: re.Match[str], dimension: str) -> str | None:
+    before, after = text[max(0, hit.start() - 36):hit.start()], text[hit.end():hit.end() + 32]
+    if dimension == "area" and (_PROPERTY_PREFIX.search(before) or _PROPERTY_SUFFIX.match(after)):
+        return "property"
+    if _PIECE_PREFIX.search(before) or re.match(r"\s*(?:인\s*)?(?:타일|장판|마루|합판|벽지|판재|보드)(?:로|으로|\s*(?:규격|사이즈))", after):
+        return "piece"
+    if _SITE_PREFIX.search(before) or re.match(r"\s*(?:바닥|공간|벽면|시공\s*면적)", after):
+        return "site"
+    return None
+
+
+def _material_sizes(text: str, ignored: tuple[int, int] | None = None) -> list[_MaterialSize]:
+    sizes: list[tuple[int, _MaterialSize]] = []
+    occupied = [ignored] if ignored else []
+    for hit in _RECTANGLE.finditer(text):
+        first = _number(hit["a"]) * _UNITS[(hit["unit_a"] or hit["unit_b"]).casefold()].factor
+        second = _number(hit["b"]) * _UNITS[hit["unit_b"].casefold()].factor
+        if min(first, second) <= 0:
+            raise CalculationInputError("material_inputs")
+        role = _material_role(text, hit, "area")
+        if role != "property":
+            sizes.append((hit.start(), _MaterialSize(_bounded(first * second), "area", role, True)))
+        occupied.append(hit.span())
+    if "타일" in text:
+        for hit in _SQUARE_TILE.finditer(text):
+            length = _number(hit["size"]) / 1000
+            if length <= 0:
+                raise CalculationInputError("material_inputs")
+            sizes.append((hit.start(), _MaterialSize(_bounded(length * length), "area", "piece", True)))
+            occupied.append(hit.span())
+    for hit in _MEASURE.finditer(text):
+        if any(hit.start() < end and hit.end() > start for start, end in occupied):
+            continue
+        unit = _UNITS[hit["unit"].casefold()]
+        role = _material_role(text, hit, unit.dimension)
+        if role != "property":
+            sizes.append((hit.start(), _MaterialSize(_number(hit["amount"]) * unit.factor, unit.dimension, role)))
+    return [size for _, size in sorted(sizes, key=lambda item: item[0])]
+
+
+def _assign_material_sizes(sizes: list[_MaterialSize], *, packing: bool) -> tuple[_MaterialSize, _MaterialSize]:
+    if not sizes:
+        raise CalculationInputError("material_pack_total" if packing else "material_inputs")
+    if len(sizes) == 1:
+        raise CalculationInputError("material_site" if sizes[0].role == "piece" else "material_piece")
+    if (len(sizes) != 2 or sizes[0].dimension != sizes[1].dimension
+            or (sizes[0].role is not None and sizes[0].role == sizes[1].role) or any(size.value <= 0 for size in sizes)):
+        raise CalculationInputError("material_inputs")
+    first, second = sizes
+    if first.role == "piece" or second.role == "site" or (first.rectangle and not second.rectangle and not first.role and not second.role):
+        return second, first
+    return first, second
+
+
+def _paint_litres(text: str, sizes: list[_MaterialSize], rate: re.Match[str] | None, waste: Fraction) -> CalculationResult | None:
+    if "페인트" not in text or not any(size.dimension == "area" for size in sizes):
         return None
-    measures = list(_MEASURE.finditer(text))
-    if len(measures) not in {2, 4}:
-        raise CalculationInputError("material_inputs")
-    quantities = [(_number(hit["amount"]), _UNITS[hit["unit"].casefold()]) for hit in measures]
-    if any(value <= 0 for value, _ in quantities):
-        raise CalculationInputError("material_inputs")
-    if len(quantities) == 4:
-        pairs = [text[left.end():right.start()] for left, right in zip(measures[::2], measures[1::2], strict=True)]
-        if (any(unit.dimension != "length" for _, unit in quantities)
-                or any(not re.fullmatch(r"\s*(?:[xX×*]|(?:,?\s*세로))\s*", join) for join in pairs)):
-            raise CalculationInputError("material_inputs")
-        factors = [amount * unit.factor for amount, unit in quantities]
-        total, per_piece = factors[0] * factors[1], factors[2] * factors[3]
-        unit_label = "㎡"
-    else:
-        (first, unit1), (second, unit2) = quantities
-        if unit1.dimension != unit2.dimension:
-            raise CalculationInputError("material_inputs")
-        if re.search(r"(?:\b1|한)\s*(?:장|개|포|롤|통|박스|묶음)\s*(?:당|의|에|기준)?\s*$", text[:measures[0].start()]):
-            first, unit1, second, unit2 = second, unit2, first, unit1
-        total, per_piece = first * unit1.factor, second * unit2.factor
-        unit_label = {"area": "㎡", "length": "m", "volume": "L"}[unit1.dimension]
+    if rate is None or not (coats := _COATS.search(text)):
+        raise CalculationInputError("material_paint")
+    areas = [size for size in sizes if size.dimension == "area"]
+    if len(areas) != 1 or areas[0].value <= 0:
+        raise CalculationInputError("material_site")
+    coverage, passes = _number(rate["rate"]), _number(coats["after"] or coats["before"])
+    if coverage <= 0 or passes <= 0 or passes.denominator != 1:
+        raise CalculationInputError("material_paint")
+    total = areas[0].value
+    litres = _bounded(total * passes / coverage * (1 + waste / 100))
+    values: dict[str, str | int] = {"total": decimal_text(total), "coverage_per_piece": decimal_text(coverage), "coverage_unit": "㎡",
+                                    "quantity": decimal_text(litres, 6), "unit": "L", "coats": int(passes),
+                                    "allowance_percent": decimal_text(waste)}
+    answer = f"{_written(total, '㎡')}를 {int(passes)}회 도장하고 여유분 {decimal_text(waste)}%를 반영하면 약 {_written(litres, 'L', 6)}가 필요합니다."
+    if re.search(r"몇\s*통|통\s*수량", text):
+        cans = [size for size in sizes if size.dimension == "volume" and size.role == "piece" and size.value > 0]
+        if len(cans) != 1:
+            raise CalculationInputError("material_can")
+        count = math.ceil(_bounded(litres / cans[0].value))
+        values.update(quantity=count, unit="통", required_litres=decimal_text(litres, 6), can_litres=decimal_text(cans[0].value))
+        answer += f" 한 통이 {_written(cans[0].value, 'L')}이면 {count:,}통이 필요합니다."
+    return CalculationResult(operation="material_quantity", answer=answer, values=values)
+
+
+def _pack_values(quantity: int, unit: str, packing: re.Match[str]) -> tuple[dict[str, str | int], str]:
+    capacity = int(_number(packing["count"]))
+    if capacity <= 0 or packing["unit"] != unit:
+        raise CalculationInputError("material_pack")
+    boxes = (quantity + capacity - 1) // capacity
+    values = {"pieces_per_box": capacity, "box_quantity": boxes, "piece_quantity": quantity, "piece_unit": unit}
+    return values, f"한 박스에 {capacity:,}{unit}이면 {boxes:,}박스가 필요합니다."
+
+
+def material_packing_followup(text: str, previous: CalculationResult, previous_question: str) -> CalculationResult | None:
+    normalized = normalize_query(text)
+    if not _BOX_REQUEST.search(normalized) or not (packing := _PACK_SIZE.search(normalized)):
+        return None
+    material, previous_material = _MATERIAL.search(normalized), _MATERIAL.search(previous_question)
+    if material and previous_material and material[0] != previous_material[0]:
+        return None
+    quantity = previous.values.get("piece_quantity", previous.values.get("quantity"))
+    unit = previous.values.get("piece_unit", previous.values.get("unit"))
+    if previous.operation != "material_quantity" or previous.status != "success" or not isinstance(quantity, int) or not isinstance(unit, str):
+        return None
+    try:
+        values, answer = _pack_values(quantity, unit, packing)
+    except CalculationInputError as error:
+        return calculation_error("material_quantity", str(error))
+    values.update(quantity=values["box_quantity"], unit="박스")
+    return CalculationResult(operation="material_quantity", answer=f"앞서 계산한 {quantity:,}{unit} 기준으로 {answer}", values=values)
+
+
+def _material_result(text: str) -> CalculationResult | None:
+    material = _MATERIAL.search(text)
     allowance = _MATERIAL_EXTRA.search(text)
+    wants_quantity = _MATERIAL_REQUEST.search(text)
+    implicit = not _MATERIAL_METHOD.search(text) and (allowance or text.endswith("시공"))
+    packing = _PACK_SIZE.search(text)
+    wants_boxes = bool(_BOX_REQUEST.search(text))
+    if not ((material and (wants_quantity or implicit)) or (packing and wants_boxes)):
+        return None
+    if packing and wants_boxes:
+        counts = [hit for hit in _PIECE_COUNT.finditer(text) if not packing.start() <= hit.start() < packing.end()]
+        if len(counts) == 1:
+            quantity = int(_number(counts[0]["count"]))
+            values, answer = _pack_values(quantity, counts[0]["unit"], packing)
+            values.update(quantity=values["box_quantity"], unit="박스")
+            return CalculationResult(operation="material_quantity", answer=f"{quantity:,}{counts[0]['unit']} 기준으로 {answer}", values=values)
     waste = _number(allowance["following"] or allowance["preceding"]) if allowance else Fraction(0)
     if waste < 0:
         raise CalculationInputError("material_inputs")
+    rate = _PAINT_RATE.search(text)
+    sizes = _material_sizes(text, rate.span() if rate else None)
+    if paint := _paint_litres(text, sizes, rate, waste):
+        return paint
+    if _MATERIAL_PATTERN.search(text) and allowance is None:
+        raise CalculationInputError("material_pattern")
+    site, piece = _assign_material_sizes(sizes, packing=packing is not None)
+    total, per_piece = site.value, piece.value
+    unit_label = {"area": "㎡", "length": "m", "volume": "L"}[site.dimension]
     required = _bounded(total / per_piece * (1 + waste / 100))
     count = math.ceil(required)
-    match_unit = re.search(r"몇\s*(장|개|롤|포|통|박스)", text)
-    count_unit = match_unit[1] if match_unit else "개"
+    match_unit = re.search(r"몇\s*(장|개|롤|포|통|박스|상자)", text)
+    default_unit = "롤" if material and material[0] in {"벽지", "장판"} else "장"
+    count_unit = packing["unit"] if packing else match_unit[1] if match_unit else default_unit
+    if wants_boxes and packing is None and not re.search(r"(?:한|1)\s*(?:박스|상자)|박스당", text):
+        raise CalculationInputError("material_pack")
+    if wants_boxes and packing is None:
+        count_unit = "박스"
     particle = "이" if count_unit in {"장", "롤", "통"} else "가"
+    values = {"total": decimal_text(total), "coverage_per_piece": decimal_text(per_piece), "coverage_unit": unit_label,
+              "quantity": count, "unit": count_unit, "allowance_percent": decimal_text(waste)}
+    additional = ""
+    if packing:
+        packaged, explanation = _pack_values(count, count_unit, packing)
+        values.update(packaged)
+        if wants_boxes:
+            values.update(quantity=packaged["box_quantity"], unit="박스")
+        additional = f" {explanation}"
+    displayed_total = _written(total, unit_label, 5)
+    if Fraction(decimal_text(total, 5)) != total:
+        displayed_total = "약 " + displayed_total
     return CalculationResult(
         operation="material_quantity",
-        answer=(f"전체 {_written(total, unit_label)}를 한 {count_unit}당 {_written(per_piece, unit_label)}로 나누고 "
-                f"여유분 {decimal_text(waste)}%를 적용하면, 올림 기준 {count:,}{count_unit}{particle} 필요합니다. "
+        answer=(f"전체 {displayed_total}를 한 {count_unit}당 {_written(per_piece, unit_label)}로 나누고 "
+                f"여유분 {decimal_text(waste)}%를 적용하면, 올림 기준 {count:,}{count_unit}{particle} 필요합니다.{additional} "
                 "실제 구매량은 배치와 절단 손실에 따라 달라질 수 있습니다."),
-        values={"total": decimal_text(total), "coverage_per_piece": decimal_text(per_piece), "coverage_unit": unit_label,
-                "quantity": count, "unit": count_unit, "allowance_percent": decimal_text(waste)},
+        values=values,
     )
 
 
