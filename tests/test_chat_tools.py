@@ -11,7 +11,9 @@ from app.config import Settings
 from app.main import app
 from app.news import parse_official_press
 from app.news_http import PublicNewsClient
-from app.product_catalog import retail_groups
+from app.product_catalog import RETAIL_TRADES, retail_trades
+from app.repair_followup import issue_clarification
+from app.repair_schema import ChoiceDraft, ClarificationDraft
 from app.schemas import SearchSource
 from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
 
@@ -38,7 +40,9 @@ class NearbyStoreTests(unittest.TestCase):
                                ("가구 경첩", "가구 부속 전문점"), ("타일", "타일 매장"),
                                ("전구", "조명 매장"), ("몽키스패너", "공구점"), ("건축자재", "건축자재")):
             with self.subTest(item=item):
-                self.assertIn(expected, [query for group in retail_groups(item) for query in group.primary])
+                self.assertIn(expected, [RETAIL_TRADES[key].query for key in retail_trades(item)])
+        self.assertEqual(set(retail_trades("샤워기 헤드")), {"bath", "plumbing", "hardware", "daiso", "household", "mart", "home_center"})
+        self.assertEqual(set(retail_trades("방문 손잡이")), {"hardware", "door"})
 
 
 class ChatToolTests(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +51,7 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.transport_log = []
         self.news_queries = []
         self.model_calls = []
+        self.trade_choice = None
         self.home_owner = _USER_A
         self.home_exists = True
         self.saved_location = False
@@ -110,9 +115,11 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(self.news_failure)
             return httpx.Response(200, json={"results": self.news_hits, "unresponsive_engines": [["bing news", "parsing error"]]})
         self.assertEqual(host, "ollama.test")
-        self.model_calls.append(json.loads(request.content))
+        model_payload = json.loads(request.content)
+        self.model_calls.append(model_payload)
+        model_text = json.dumps(self.trade_choice) if self.trade_choice is not None and model_payload.get("format", {}).get("type") == "array" else "[[1]]\n"
         return httpx.Response(200, json={"model": "test", "done": True, "done_reason": "stop",
-                                         "message": {"role": "assistant", "content": "[[1]]\n"}})
+                                         "message": {"role": "assistant", "content": model_text}})
 
     def weather_stub(self, path, params):
         self.assertEqual(params.pop("serviceKey"), "sample+weather/key=")
@@ -364,7 +371,8 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done["done_reason"], "reviewed_guide")
         self.assertEqual(done["answer"], "".join(item["content"] for item in deltas))
         self.assertIn("시험 철물상", done["answer"])
-        self.assertEqual(done["tools"]["nearby"]["queries"], ["수도 자재점", "욕실용품점", "철물점", "배관자재"])
+        self.assertEqual(done["tools"]["nearby"]["queries"],
+                         ["욕실용품점", "수도 자재점", "철물점", "다이소", "생활용품점", "대형마트", "홈센터", "위생도기"])
         self.assertEqual(done["tools"]["section_order"], ["repair", "nearby"])
         self.assertEqual({item["name"] for item in done["tools"]["runs"]}, {"repair_procedure", "nearby"})
         self.assertFalse(self.model_calls)
@@ -375,16 +383,76 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
                 "address_name": "공개 업체 주소", "category_name": "서비스 > 상사"}
         cafe = {**base, "id": "2", "place_name": "철물 카페", "category_name": "음식점 > 카페"}
         repairer = {**base, "id": "3", "place_name": "수도 출장 수리", "category_name": "주택 > 수리"}
-        self.place_responses = {"수도 자재점": [], "욕실용품점": [repairer], "철물점": [base, cafe], "배관자재": [base]}
+        self.place_responses = {"수도 자재점": [], "욕실용품점": [repairer], "철물점": [base, cafe],
+                                "다이소": [], "생활용품점": [], "대형마트": [], "홈센터": [], "위생도기": []}
         data = (await self.chat("우리집 주변 샤워기 호스 구매처 찾아줘", headers=self.auth)).raise_for_status().json()
         result = data["tools"]["nearby"]
         self.assertEqual(result["kind"], "product_store")
         self.assertEqual([place["name"] for place in result["places"]], ["부산철물상회"])
         self.assertEqual({params["radius"] for _, params in self.kakao}, {"2500"})
-        self.assertEqual(len(result["queries"]), 4)
+        self.assertEqual(len(result["queries"]), 8)
+        self.assertEqual(result["radius_source"], "account")
         self.assertTrue(result["radius_expansion_suggested"])
-        self.assertIn("취급할 가능성", result["notice"])
+        self.assertIn("구매 가능성이 있는 판매점", result["notice"])
         self.assertFalse(self.model_calls or self.news_queries)
+
+    async def test_product_place_ranking_keeps_distinct_trades_even_when_hardware_is_closer(self):
+        def store(identifier, name, category, longitude="129.221", group=""):
+            return {"id": identifier, "place_name": name, "category_name": category, "x": longitude, "y": "35.221",
+                    "road_address_name": f"공개 업체 주소 {identifier}", "category_group_code": group}
+
+        hardware = [store(str(index), f"철물상 {index}", "생활 > 철물") for index in range(9)]
+        self.place_responses = {
+            "철물점": hardware,
+            "욕실용품점": [store("bath", "욕실 매장", "판매 > 욕실용품", "129.227")],
+            "수도 자재점": [hardware[0], store("pipe", "수도자재 판매점", "판매 > 수도자재", "129.229")],
+            "다이소": [store("daiso", "다이소 시험점", "판매 > 생활잡화", "129.226")],
+            "생활용품점": [store("household", "동네 생활용품점", "판매 > 생활용품", "129.232")],
+            "대형마트": [store("mart", "공개 마트", "판매 > 쇼핑", "129.235", "MT1")],
+            "홈센터": [store("home", "시험 홈센터", "판매 > 홈센터", "129.239")],
+        }
+        self.saved_radius = 3
+        data = (await self.chat("우리집 주변 샤워기 호스 구매할 수 있는 곳 찾아줘", headers=self.auth,
+                                product_search="on")).raise_for_status().json()
+        nearby = data["tools"]["nearby"]
+        expected = {"철물점", "욕실용품점", "수도·배관자재점", "다이소", "생활용품점", "대형마트", "홈센터"}
+        self.assertEqual({item["store_type"] for item in nearby["places"][:7]}, expected)
+        self.assertEqual(sum(item["name"] == "철물상 0" for item in nearby["places"]), 1)
+        self.assertTrue(all(item["product_availability"] == "unverified" for item in nearby["places"]))
+        self.assertEqual({query["radius"] for _, query in self.kakao}, {"3000"})
+        self.assertEqual(data["product_search_status"], "skipped")
+        self.assertFalse(self.news_queries or self.model_calls)
+        only = (await self.chat("우리집 주변 다이소 찾아줘", headers=self.auth)).raise_for_status().json()["tools"]["nearby"]
+        self.assertEqual(only["queries"], ["다이소"])
+        self.assertEqual([item["name"] for item in only["places"]], ["다이소 시험점"])
+
+    async def test_product_trade_classifier_only_supplies_allowed_types_to_kakao(self):
+        self.trade_choice = ["tools", "stationery"]
+        data = (await self.chat("우리집 주변 공예용 글루건 구매처 찾아줘", headers=self.auth)).raise_for_status().json()
+        result = data["tools"]["nearby"]
+        self.assertEqual(result["trade_basis"], "model_classified")
+        self.assertEqual(result["queries"][:2], ["공구점", "문구점"])
+        self.assertEqual(self.model_calls[0]["messages"][-1]["content"], "공예용 글루건")
+        self.trade_choice = ["그럴듯한 임의 문구 매장"]
+        before = len(self.kakao)
+        bad = (await self.chat("우리집 주변 고급 글루건 구매처 찾아줘", headers=self.auth)).raise_for_status().json()
+        self.assertEqual(bad["tools"]["nearby"]["errors"], ["retail_trade_unconfirmed"])
+        self.assertEqual(len(self.kakao), before)
+
+    async def test_radius_provenance_distinguishes_saved_settings_provider_cap_and_explicit_override(self):
+        self.saved_radius = 25
+        question = "우리집 주변 철물점 찾아줘"
+        clipped = (await self.chat(question, headers=self.auth)).raise_for_status().json()["tools"]["nearby"]
+        self.assertEqual((clipped["requested_radius_m"], clipped["radius_m"], clipped["radius_source"]), (25000, 20000, "account"))
+        self.assertIn("최대 반경 20km", clipped["notice"])
+        reply = (await self.chat(question, headers=self.auth, nearby_radius_m=1500)).raise_for_status().json()
+        explicit = reply["tools"]["nearby"]
+        self.assertEqual((explicit["requested_radius_m"], explicit["radius_m"], explicit["radius_source"]), (1500, 1500, "request"))
+        self.assertEqual([query["radius"] for _, query in self.kakao], ["20000", "1500"])
+        region = {"source": "selected_region", "address": "부산 기장읍", "radius_m": 1250}
+        data = (await self.chat("부산 기장읍 주변 철물점 찾아줘", headers=self.auth, location=region)).raise_for_status().json()
+        self.assertEqual(data["tools"]["nearby"]["radius_source"], "location")
+        self.assertEqual(self.kakao[-1][1]["radius"], "1250")
 
     async def test_compound_guide_survives_forbidden_home_and_follows_requested_order(self):
         prompt = "우리집 주변 샤워기 호스 구매처 찾아주고 교체 방법을 사진과 함께 알려줘"
@@ -408,7 +476,8 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
                                                                         {"role":"user", "content":choice["label"]}],
             "clarification_answer": {"question_id":card["id"], "option_id":choice["id"]}})
         result = reply.raise_for_status().json()["repair_result"]
-        self.assertIsNone(result["clarification"])
+        self.assertTrue(result["clarification"]["photo_requested"])
+        self.assertEqual(len(result["clarification"]["options"]), 5)
         self.assertEqual(result["possible_causes"][0]["status"], "possible")
         self.assertFalse(result["repair_steps"] or self.model_calls)
 
@@ -420,3 +489,70 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(repair["repair_steps"] or repair["clarification"])
         self.assertEqual(data["display_answer"], "")
         self.assertIn("사용을 중단", data["answer"])
+
+    async def test_signed_light_choices_require_confirmed_conditions_and_preserve_state_in_ndjson(self):
+        messages = []
+
+        async def submit(text, card=None, value=None, receipt=False, stream=False):
+            options = {}
+            if card:
+                chosen = next(option for option in card["options"] if option["value"] == value)
+                text = text or ("선택했어요." if receipt else chosen["label"])
+                options["clarification_answer"] = {"question_id": card["id"], "option_id": chosen["id"]}
+            messages.append({"role": "user", "content": text})
+            reply = (await self.http.post("/api/v1/chat", json={"messages": messages, "stream": stream, **options})).raise_for_status()
+            if stream:
+                *deltas, done = [json.loads(line) for line in reply.text.splitlines()]
+                self.assertEqual(done["answer"], "".join(event["content"] for event in deltas))
+                return done["repair_result"]
+            return reply.json()["repair_result"]
+
+        initial = await submit("주방 전등이 안 켜져")
+        scope = await submit("", initial["clarification"], "single_light_failure", receipt=True)
+        bulb = await submit("", scope["clarification"], "screw_bulb", receipt=True)
+        self.assertFalse(bulb["repair_steps"])
+        self.assertIn("전원 차단", bulb["clarification"]["question"])
+        before_confirmation = len(messages)
+        approved = await submit("", bulb["clarification"], "bulb_conditions_confirmed", receipt=True, stream=True)
+        self.assertEqual((approved["risk_level"], approved["difficulty"], approved["cause_certainty"], approved["procedure_status"]),
+                         ("low", "easy", "possible", "reviewed"))
+        self.assertEqual(len(approved["repair_steps"]), 5)
+        self.assertTrue(approved["applicability"] and approved["stop_conditions"])
+        self.assertNotIn("E27", str(approved))
+        del messages[before_confirmation:]
+        uncertain = await submit("설명서를 아직 확인하지 못했어요", bulb["clarification"], "bulb_conditions_confirmed")
+        self.assertFalse(uncertain["repair_steps"])
+        del messages[before_confirmation:]
+        denied = await submit("탄 냄새가 나고 전등에 물이 들어갔어요", bulb["clarification"], "bulb_conditions_confirmed")
+        self.assertEqual(denied["risk_level"], "high")
+        self.assertFalse(denied["repair_steps"] or denied["clarification"])
+
+    async def test_light_assessment_distinguishes_integrated_supply_and_unsuccessful_replacement(self):
+        for question, cause in (
+            ("일체형 LED 전등이에요", "컨버터"), ("다른 방 전등도 안 켜져요", "공통 전원"),
+            ("전구를 교체했는데도 안 켜져요", "호환"),
+        ):
+            with self.subTest(question=question):
+                data = (await self.chat(question)).raise_for_status().json()["repair_result"]
+                self.assertEqual(data["cause_certainty"], "possible")
+                self.assertIn(cause, data["possible_causes"][0]["name"])
+                self.assertFalse(data["repair_steps"] or data["clarification"])
+                self.assertEqual(data["service_search"], ["조명 수리"])
+        self.assertFalse(self.model_calls)
+        device = (await self.chat("일체형 PC예요", web_search="off")).raise_for_status().json()
+        self.assertIsNone(device["repair_result"])
+
+    async def test_model_repair_option_cannot_attest_to_bulb_safety_conditions(self):
+        history = ["주방 전등이 안 켜져", "해당 전등만 안 켜져요", "일반 교체형 전구예요"]
+        label = "위 조건을 모두 충족해요"
+        draft = ClarificationDraft(question="일반 모델에서 생성한 확인 질문입니다.", options=[
+            ChoiceDraft(label=label, value="bulb_conditions_confirmed"),
+            ChoiceDraft(label="확인하지 못했어요", value="unknown"),
+        ])
+        unrelated = issue_clarification(draft, history)
+        response = (await self.http.post("/api/v1/chat", json={
+            "messages": [{"role": "user", "content": turn} for turn in [*history, label]],
+            "clarification_answer": {"question_id": unrelated.id, "option_id": unrelated.options[0].id},
+        })).raise_for_status().json()["repair_result"]
+        self.assertFalse(response["repair_steps"])
+        self.assertIn("전원 차단", response["clarification"]["question"])

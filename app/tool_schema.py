@@ -105,6 +105,9 @@ class NearbyPlace(BaseModel):
     latitude: float
     longitude: float
     place_url: str | None = None
+    category_group_code: str | None = None
+    store_type: str | None = None
+    product_availability: Literal["unverified"] | None = None
 
 
 class NearbyResult(BaseModel):
@@ -112,6 +115,9 @@ class NearbyResult(BaseModel):
     location_source: Literal["home", "selected_region", "work_site", "current"] | None = None
     area: str | None = None
     radius_m: int | None = None
+    requested_radius_m: int | None = None
+    radius_source: Literal["request", "location", "account", "default"] | None = None
+    trade_basis: Literal["catalog", "model_classified"] | None = None
     queries: list[str] = Field(default_factory=list)
     places: list[NearbyPlace] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

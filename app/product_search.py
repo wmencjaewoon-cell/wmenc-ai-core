@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections import OrderedDict
 from dataclasses import dataclass
 from time import monotonic
@@ -6,11 +7,16 @@ from typing import Literal, Protocol
 
 from app.config import Settings
 from app.errors import ApiError
-from app.product_catalog import ProductKind, direct_queries, product_kind, product_query, purchase_is_local, wants_purchase
+from app.ollama import OllamaClient
+from app.product_catalog import (
+    RETAIL_TRADES, ProductKind, direct_queries, online_purchase_requested, product_kind,
+    product_query, purchase_is_local, wants_purchase,
+)
 from app.product_results import product_key, rank_products
 from app.product_schema import ProductGroup, ProductResult, ProductSearchMetadata, ProductSearchResponse, ProductStatus
 from app.repair_safety import detect_hazards
 from app.repair_schema import RepairItem, RepairResult
+from app.schemas import ChatRequest
 from app.search_query import check_search_privacy, local_only
 from app.searxng import SearXNGClient
 
@@ -45,6 +51,25 @@ class ProductTarget:
     query: str
     item: RepairItem | None = None
     category: Literal["query", "tool", "part"] = "query"
+
+
+async def classify_retail_trades(ollama: OllamaClient, item: str) -> tuple[str, ...]:
+    options = ", ".join(f"{key}={trade.label}" for key, trade in RETAIL_TRADES.items())
+    schema = {"type": "array", "items": {"type": "string", "enum": list(RETAIL_TRADES)}, "maxItems": 4}
+    try:
+        async with asyncio.timeout(8):
+            response = await ollama.structured(
+                ChatRequest(messages=[{"role": "user", "content": item}]),
+                system_prompt=f"상품명에 맞는 국내 오프라인 판매 업종을 관련성순으로 고르세요. "
+                f"허용 목록에서만 선택하고 업체명·재고는 답하지 마세요. 근거가 없으면 빈 배열입니다. {options}",
+                output_format=schema, num_predict=64, think=False,
+            )
+        values = json.loads(response.message.content)
+    except (ApiError, TimeoutError, ValueError):
+        return ()
+    if not isinstance(values, list) or len(values) > 4 or any(not isinstance(value, str) or value not in RETAIL_TRADES for value in values):
+        return ()
+    return tuple(dict.fromkeys(values))
 
 
 class ProductSearchService:
@@ -140,9 +165,10 @@ class ProductSearchService:
         )
 
     async def for_chat(
-        self, mode: str, text: str, *, history: list[str], report: RepairResult | None = None,
+        self, mode: str, text: str, *, history: list[str], report: RepairResult | None = None, nearby: bool = False,
     ) -> ProductSearchMetadata:
-        if mode == "off" or local_only(text) or purchase_is_local(text):
+        online = online_purchase_requested(text)
+        if mode == "off" or local_only(text) or purchase_is_local(text) or (nearby and not online):
             return ProductSearchMetadata()
         if report is not None and (
             report.recommended_action != "self_repair" or report.risk_level != "low" or report.hazards or not report.repair_steps
@@ -161,7 +187,7 @@ class ProductSearchService:
                 _, terms = direct_queries(text)
                 targets = [ProductTarget(kind, query) for kind, query in terms]
             else:
-                targets = self._repair_targets(report)
+                targets = self._repair_targets(report, text, explicit=online)
         except ApiError as exc:
             return ProductSearchMetadata(product_search_status="blocked" if exc.detail.code == "web_search_blocked" else "no_query")
         if not targets:
@@ -170,13 +196,17 @@ class ProductSearchService:
         return self._collect(targets, results, self.settings.product_search_max_total)
 
     @staticmethod
-    def _repair_targets(report: RepairResult) -> list[ProductTarget]:
+    def _repair_targets(report: RepairResult, text: str, *, explicit: bool) -> list[ProductTarget]:
+        requested = {kind.name: query for kind, query in direct_queries(text)[1]} if explicit else {}
         targets = []
         for category, items in (("part", report.parts), ("tool", report.tools)):
             for item in items:
                 kind = product_kind(item.name, report.issue_area)
-                if kind:
-                    targets.append(ProductTarget(kind, product_query(kind), item, category))
+                if kind is None or (requested and kind.name not in requested):
+                    continue
+                if item.purchase_condition and not kind.aliases.search(text):
+                    continue
+                targets.append(ProductTarget(kind, requested.get(kind.name) or product_query(kind), item, category))
         return targets
 
     def _collect(

@@ -68,6 +68,7 @@ class ReviewedGuide(BaseModel):
     images: list[ReviewedImage] = Field(default_factory=list, max_length=12)
     source_url: str | None = Field(default=None, max_length=2000)
     general_procedure: bool = False
+    required_confirmation: Literal["lighting_bulb"] | None = None
     step_notes: list[ProcedureStepNote] = Field(default_factory=list, max_length=7)
 
     @model_validator(mode="after")
@@ -76,6 +77,8 @@ class ReviewedGuide(BaseModel):
             public_https(self.source_url)
         if self.general_procedure and (self.source_url is None or len(self.step_notes) != len(self.manual.repair_steps)):
             raise ValueError("General procedures require a public source and notes for each step")
+        if self.required_confirmation and (not self.general_procedure or self.target_id != "replaceable_bulb"):
+            raise ValueError("Lighting confirmation applies only to the reviewed, user-replaceable bulb procedure")
         return self
 
     @field_validator("target_id")
@@ -130,7 +133,7 @@ class ReviewedGuides(BaseModel):
         clauses = [clause for value in observations for clause in re.split(r"[.!?。\n]", value) if clause]
         evidence = [compact(clause) for clause in clauses if not _UNCERTAIN.search(clause)]
         return sorted((guide for guide in self.guides
-                       if (guide.target_id, guide.operation) in permissions
+                       if guide.required_confirmation is None and (guide.target_id, guide.operation) in permissions
                        and any(mentions_target(clause, TARGET_BY_ID[guide.target_id]) for clause in clauses)
                        and all(any(compact(condition) in clause for clause in evidence) for condition in guide.applicability)),
                       key=lambda guide: _SOURCE_ORDER[guide.source])

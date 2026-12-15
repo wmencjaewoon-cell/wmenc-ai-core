@@ -85,13 +85,15 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 | `tools.news.searched_start_date`, `searched_end_date`, `period_expanded` | 실제 검증에 적용한 기간과 범위 확장 여부 |
 | `tools.news.results_limited`, `notice` | 확인된 자료가 적은지 여부와 사용자 안내 |
 | `tools.weather` | 기상청 관측, 요청한 날짜 범위, 단기·중기 일별 예보, 출처·발표 시각 및 호출별 오류 |
-| `tools.nearby` | 검색 위치 유형, 반경, 실제 검색 업종, 결과 상태, 거리순 공개 업체 정보 |
+| `tools.nearby` | 검색 위치 유형, 선택·실행 반경, 실제 검색어, 결과 상태, 공개 업체 정보 |
 | `tools.calculations[]` | `operation`, `status`, 계산 설명 `answer`, 결과 `values`, 선택적인 `error_code` |
 | `tools.runs[]` | 실제 실행한 도구 이름, 상태, 밀리초 단위 소요 시간 |
 | `tools.section_order[]` | 수리와 구매처를 함께 요청한 경우 카드 표시 순서. `repair`, `nearby` 사용 |
 | `products`, `product_groups`, `product_search_status` | 기존 온라인 구매 후보, 공구·부품 연결과 검색 상태 |
 | `repair_result.procedure_status` | `reviewed`는 검토 가이드, `validated`는 검증된 생성 안내, `validation_failed`는 안전한 절차 검증 실패 |
 | `repair_result.applicability`, `validation_failure_codes` | 가이드 사용 조건과 실패한 서버 검증의 코드 |
+| `repair_result.cause_certainty`, `risk_level`, `difficulty` | 원인 후보의 확실성, 위험도, 작업 난이도를 별도로 표시 |
+| `repair_result.service_search`, `parts[].purchase_condition` | 전문가 업체를 찾을 때 사용할 업종어와 별도 부품 구매 조건 |
 
 뉴스의 `published_at`에 실제 발행 시각이 있으면 발행 시각을 표시합니다. `publication_date`는 발행 날짜, `edition_date`는 판본 날짜, `event_date`는 자료가 명시한 사건이나 행사 날짜입니다. `latest_available` 카드에는 각 자료의 실제 날짜를 함께 표시합니다. `evidence_basis`는 `public_article` 공개 본문 발췌, `publisher_metadata` 발행처 공개 요약, `publisher_feed` 공식 RSS 요약, `search_excerpt` 검색 발췌입니다. `source_id`는 `sources[].id`와 일치합니다.
 
@@ -101,7 +103,9 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 
 검토 가이드의 사진은 `images[].origin="reviewed_guide"`로 전달됩니다. 사진 카드 표시는 `images` 배열을 기준으로 하며 `image_search_used`는 SearXNG 이미지 검색 결과에 해당합니다. `repair_result.repair_steps[].image_ids`를 같은 응답의 `images[].id`로 연결합니다. 같은 제조사 원문은 `repair_result.sources`의 링크를 한 번 표시합니다.
 
-조명 증상의 `repair_result.clarification.options`는 최대 6개입니다. `risk_level`과 `difficulty`가 `unknown`인 경우 미확인 상태를 표시합니다. 안전 문구와 작업 중단 조건은 같은 문구를 한 번만 표시하며, 확인된 위험이 있으면 상단에 둡니다.
+텍스트 진단에 `repair_result.clarification`이 오면 현재 질문과 최대 6개 선택지를 표시합니다. 선택 시 전체 이전 사용자 메시지를 순서대로 보존하고 선택 문구를 새 사용자 메시지로 추가합니다. 새 요청의 `clarification_answer`에는 현재 카드의 `id`를 `question_id`로, 방금 선택한 `options[].id`를 `option_id`로 전송합니다. 유형과 조건을 차례로 묻는 경우 매 응답의 새 카드로 이 흐름을 반복합니다. 오래된 카드의 토큰은 이어진 대화의 새 카드에서 사용할 수 없습니다. `photo_requested`에는 전문 A/S 사진 분석으로 이어지는 선택을 제공할 수 있습니다.
+
+조명 증상에서 `cause_certainty: "possible"`은 원인 후보가 있다는 뜻입니다. `risk_level`과 `difficulty`가 `unknown`이면 미확인으로 표시합니다. 확인된 전원 차단·안전한 접근·제조사 허용·위험 징후 없음에 해당하는 교체형 광원에는 `procedure_status: "reviewed"`와 적용 조건이 옵니다. 위험 대응은 `done_reason: "observed_safety"`와 첫 안전 안내로 먼저 도착할 수 있습니다. 안전 문구와 작업 중단 조건은 한 번씩 표시합니다.
 
 ### 단기·중기 날씨 표시
 
@@ -140,7 +144,9 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 
 ### 일반 채팅의 주변 검색
 
-사용자가 선택한 집이 있으면 `home_id`를 전달합니다. `우리 집` 요청에서 집을 선택하지 않았다면 Core가 본인 소유의 기본 집을 조회합니다. 채팅의 `nearby_radius_m`을 생략하면 등록한 집의 검색에는 계정에 저장된 반경을 적용합니다. 질문에 명시한 지역이 가장 우선하며, `내 주변` 요청은 사용자가 동의한 `current` 좌표를 사용합니다. 현재 위치가 없으면 지역 또는 위치를 다시 선택하도록 안내합니다.
+사용자가 선택한 집이 있으면 `home_id`를 전달합니다. `우리 집` 요청에서 집을 선택하지 않았다면 Core가 본인 소유의 기본 집을 조회합니다. 질문에 명시한 지역이 가장 우선하며, `내 주변` 요청은 사용자가 동의한 `current` 좌표를 사용합니다. 현재 위치가 없으면 지역 또는 위치를 다시 선택하도록 안내합니다.
+
+반경은 명시적인 채팅 `nearby_radius_m` 또는 검색 요청 `radius_m`, 선택 위치의 `location.radius_m`, 접근 가능한 본인 계정의 저장 반경, 서버 기본값 순으로 사용합니다. 값은 미터입니다. `radius_source`는 각각 `request`, `location`, `account`, `default`입니다. 설정값은 `requested_radius_m`, 카카오에 보낸 값은 `radius_m`입니다. 카카오 한도는 20,000m이며, 한도를 적용했으면 두 값이 달라집니다. [카카오 로컬 키워드 검색](https://developers.kakao.com/docs/ko/local/dev-guide)
 
 업체 카드만 갱신할 때는 인증된 `POST /api/v1/web/search/nearby`를 사용할 수 있습니다. `scope`는 `home`, `current`, `area` 중 하나이며 질문에서 기준을 선택할 수 있으면 생략할 수 있습니다.
 
@@ -153,9 +159,11 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 }
 ```
 
-응답 `places[]`에 `name`, `category`, `distance_m`, `address`, `phone`, `latitude`, `longitude`, `place_url`이 들어갑니다. `distance_m`은 직선거리입니다. `phone`, `place_url`은 제공된 공개 정보가 있을 때 표시합니다. `location_required`, `unconfigured`, `no_results`, `partial`, `unavailable`로 위치, 서버 설정, 후보 수, 일부 호출 실패, 제공자 연결 상태를 확인할 수 있습니다.
+응답 `places[]`에 `name`, `category`, `distance_m`, `address`, `phone`, `latitude`, `longitude`, `place_url`이 들어갑니다. `distance_m`은 직선거리입니다. `store_type`은 검색 상품에 맞춰 분류된 판매점 종류이고 `category`와 `category_group_code`는 카카오 정보입니다. 상품 구매처에는 `product_availability: "unverified"`가 있습니다. Core가 여러 업종을 고르게 배치하므로 화면은 응답 배열 순서를 유지합니다. `phone`과 `place_url`은 제공된 공개 정보가 있을 때 표시합니다. `location_required`, `unconfigured`, `no_results`, `partial`, `unavailable`로 위치, 서버 설정, 후보 수, 일부 호출 실패, 제공자 연결 상태를 확인할 수 있습니다.
 
 `kind`는 `product_store` 구매 가능성이 있는 판매점, `retail` 업종 검색, `repair_service` 수리업체입니다. 구매 여부와 재고 확인 안내는 `notice`에 있습니다. `radius_expansion_suggested`를 받으면 사용자가 반경을 다시 선택할 수 있게 안내합니다. 기존 요청의 반경은 검색어를 추가하는 동안에도 유지됩니다.
+
+상품 구매처의 `trade_basis`는 검토한 업종표를 사용하면 `catalog`, 새 품목의 업종을 모델이 분류하면 `model_classified`입니다. 반환하는 모든 업체는 카카오 결과입니다. 주변 구매처만 요청하면 `products`가 비어 있고, 온라인과 오프라인을 함께 요청하면 `products`와 `tools.nearby`를 각각 표시합니다. 상품 카드의 `price`가 `null`이면 판매처에서 확인하도록 표시합니다. 수리 부품의 `purchase_condition`이 있으면 호스에 패킹이 포함됐는지처럼 해당 조건을 부품명과 함께 표시합니다.
 
 Core는 집의 좌표를 본인 JWT와 RLS가 적용된 `user_homes` 조회에서 가져옵니다. 결과에는 공개 업체의 주소와 좌표가 들어갑니다. `/api/v1/web/as/nearby`는 완료된 본인 분석과 그 분석의 집을 검증하는 기존 Market 경로를 사용합니다.
 

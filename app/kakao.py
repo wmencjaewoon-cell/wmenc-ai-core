@@ -77,8 +77,9 @@ class KakaoLocalClient:
 
     async def search(self, query: str, center: tuple[float, float], radius: int) -> list[tuple[str, NearbyPlace]]:
         lat, lng = center
+        radius = min(radius, KAKAO_MAX_RADIUS_M)
         rows = await self._documents("keyword.json", {
-            "query": query, "x": str(lng), "y": str(lat), "radius": min(radius, KAKAO_MAX_RADIUS_M),
+            "query": query, "x": str(lng), "y": str(lat), "radius": radius,
             "sort": "distance", "size": 15,
         })
         places = []
@@ -92,6 +93,7 @@ class KakaoLocalClient:
                 name=name, category=clean_text(row.get("category_name"), 160), distance_m=distance, address=address,
                 phone=clean_text(row.get("phone"), 32) or None, latitude=point[0], longitude=point[1],
                 place_url=_map_url(row.get("place_url")),
+                category_group_code=clean_text(row.get("category_group_code"), 12) or None,
             )
             identity = clean_text(row.get("id"), 64) or f"{name}:{address}"
             places.append((identity, place))

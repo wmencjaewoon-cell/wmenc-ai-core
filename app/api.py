@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
+from app.as_analysis.lighting import lighting_facts
 from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
 from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
 from app.calculation import Calculations, plan_calculations
@@ -23,7 +24,7 @@ from app.model_usage import measure_model
 from app.nearby import NearbySearchRequest, nearby_answer, requests_home
 from app.news import news_answer, news_notice
 from app.ollama import OllamaChat, OllamaClient
-from app.product_catalog import purchase_is_local, wants_purchase
+from app.product_catalog import online_purchase_requested, wants_purchase
 from app.product_schema import ProductSearchMetadata, ProductSearchResponse
 from app.product_search import ProductSearchService, purchase_answer
 from app.prompts import (
@@ -54,7 +55,7 @@ from app.schemas import (
     SearchMetadata,
     WebSearchResponse,
 )
-from app.search_query import MAX_QUERY_LENGTH, explicit_web_search, local_only
+from app.search_query import MAX_QUERY_LENGTH, explicit_web_search, local_only, normalize_query
 from app.searxng import SearXNGClient
 from app.system_context import SystemContext
 from app.supabase import SupabaseSession
@@ -201,8 +202,13 @@ class PreparedRepair(PreparedResponse):
         ), lambda result: result.result.procedure_status or result.result.analysis_status)
 
     async def find_products(self, report: RepairResult) -> ProductSearchMetadata:
+        if self.procedure and self.procedure.guide.required_confirmation and (
+            self.context.body.product_search == "auto" and not wants_purchase(self.context.question.text)
+        ):
+            return ProductSearchMetadata()
         return await self.execution.run("product_search", lambda: self.products.for_chat(
             self.context.body.product_search, self.context.question.text, history=self.context.user_turns, report=report,
+            nearby=bool(self.tools and self.tools.nearby),
         ), lambda result: result.product_search_status)
 
 
@@ -310,6 +316,7 @@ async def _prepare_chat(
     started = execution.started
     system_context = SystemContext.capture(ollama.settings.system_timezone)
     question = analyze_question(body.messages)
+    user_turns = [message.content for message in body.messages if message.role == "user"]
     selection = None
     if body.clarification_answer is not None:
         previous = [message for message in body.messages[:-1] if message.role == "user"]
@@ -322,7 +329,7 @@ async def _prepare_chat(
 
     calculations = Calculations()
     if selection is None:
-        previous_user_turn = next((message.content for message in reversed(body.messages[:-1]) if message.role == "user"), "")
+        previous_user_turn = user_turns[-2] if len(user_turns) > 1 else ""
         calculations = plan_calculations(body.messages[-1].content, system_context, previous_user_turn=previous_user_turn)
         if calculations.results:
             execution.results.calculations = list(calculations.results)
@@ -335,12 +342,15 @@ async def _prepare_chat(
                                    tools=execution.results)
                 return
 
-    repair = repair_context(body, question, selection, system_context) if is_repair_question(question, selection) else None
-    restricted = bool(question.risk or (repair and repair.hazards))
+    lighting = lighting_facts([normalize_query(turn) for turn in user_turns], selection)
+    repair = (repair_context(body, question, selection, system_context, lighting)
+              if is_repair_question(question, selection, lighting) else None)
+    restricted = bool(repair.hazards if repair else question.risk)
     plan = plan_tools(question, system_context, repair=bool(repair), restricted=restricted)
+    online = online_purchase_requested(question.text) and body.product_search != "off" and not local_only(question.text)
     private_answer = await context_answer(
         question.text, body.location, user, allow_local=plan.nearby and not repair and not plan.weather
-        and not tools.nearby.enabled and body.home_id is None and not requests_home(question.text), weather=plan.weather,
+        and not online and not tools.nearby.enabled and body.home_id is None and not requests_home(question.text), weather=plan.weather,
     )
     if private_answer is not None:
         text, reason = private_answer
@@ -388,19 +398,28 @@ async def _prepare_chat(
                                     radius_m=body.nearby_radius_m), user,
             ), lambda result: result.status)
         except ApiError as error:
-            combined = repair or plan.weather or calculations.results or (freshness and freshness.topic == "news")
+            combined = repair or online or plan.weather or calculations.results or (freshness and freshness.topic == "news")
             if not combined:
                 raise
             if error.status_code == 401:
                 nearby = NearbyResult(status="location_required", location_source="home", errors=["auth_required"],
                                       notice="등록한 집 주변 구매처를 보려면 로그인해 주세요.")
-            elif repair and error.status_code in {403, 502, 503, 504}:
+            elif (repair or online) and error.status_code in {403, 502, 503, 504}:
                 nearby = NearbyResult(status="unavailable", errors=[error.detail.code], notice="주변 업체를 확인하지 못했습니다.")
             else:
                 raise
         execution.results.nearby = nearby
         nearby_text = "등록한 집 주변 구매처를 보려면 로그인해 주세요." if "auth_required" in nearby.errors else nearby_answer(nearby)
         if not repair and freshness is None:
+            if online:
+                listings = await execution.run(
+                    "product_search", lambda: products.for_chat(body.product_search, question.text, history=user_turns, nearby=True),
+                    lambda result: result.product_search_status,
+                )
+                yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                                   purchase_answer(listings), listings, "product_search", tools=execution.results,
+                                   supplement="\n\n".join([*supplements, nearby_text]), display_override=weather_advice or None)
+                return
             yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
                                nearby_text, ProductSearchMetadata(), "nearby_search", tools=execution.results,
                                supplement="\n\n".join(supplements), display_override=weather_advice or None)
@@ -479,12 +498,10 @@ async def _prepare_chat(
                            display_override="\n\n".join((answer, weather_advice)) if weather_advice else None)
         return
 
-    user_turns = [message.content for message in body.messages if message.role == "user"]
     if purchasing:
         listings = await execution.run("product_search", lambda: products.for_chat(body.product_search, question.text, history=user_turns),
                                        lambda result: result.product_search_status)
-        answer = ("온라인으로 구매할 후보를 검색할 수 있습니다. 방문 구매처는 판매점의 위치와 재고를 확인해 주세요."
-                  if purchase_is_local(question.text) else purchase_answer(listings))
+        answer = purchase_answer(listings)
         yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model, answer, listings, "product_search",
                            tools=execution.results, supplement=supplement)
         return

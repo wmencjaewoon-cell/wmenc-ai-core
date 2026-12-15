@@ -249,7 +249,7 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 `search_used`가 `true`이면 공개 자료가 답변에 사용됐습니다. 일반 검색 기반 대화는 Ollama가 사용한 요약을 선택하고, 뉴스와 검증된 기상청 검색 요약은 Core가 직접 표시합니다. 발췌 번호의 링크는 같은 ID의 `sources[].url`에서 가져옵니다.
 
-수리 질문은 사용자 증상과 가능한 원인을 구분합니다. 전등이 켜지지 않는 증상에는 이미 본 사실을 선택하는 추가 질문을 제공하고, 탄 냄새·스파크·과열·누수 같은 위험이 확인되면 안전 안내를 먼저 전송합니다. WM AI는 우명건축의 AI로 자신을 소개하며, 회사의 서비스·가격·실적·상품은 확인된 자료가 필요합니다.
+수리 질문은 관찰한 증상, 가능한 원인, 위험도와 작업 난이도를 구분합니다. 전등이 켜지지 않으면 영향 범위, 조명 유형, 안전 조건을 필요한 순서대로 확인합니다. 제조사가 사용자 교체를 허용한 광원에서 위험 징후가 없고 전원 차단과 안전한 접근을 확인한 경우 검토된 교체 가이드를 제공합니다. 탄 냄새·스파크·과열·물기·파손이 보고되면 모델 호출을 기다리지 않고 안전 안내를 보냅니다. WM AI는 우명건축의 AI로 자신을 소개하며, 회사의 서비스·가격·실적·상품은 확인된 자료가 필요합니다.
 
 | `search_status` | 의미 |
 | --- | --- |
@@ -287,7 +287,7 @@ Windows에서 실제 서비스 접근을 확인할 때는 아래 검증기를 �
 
 Mac에서는 `.venv/bin/python -m scripts.verify_kma_weather`를 사용합니다. 검증기는 부산의 현재, 내일·모레·글피, 중기, 10일 예보와 재조회 결과를 출력합니다. HTTP 오류, 제공자 오류 코드 및 예보 데이터 확인 범위는 [날씨 검증 보고서](reports/kma-weather-validation-2026-12-11.md)에 정리했습니다.
 
-운영자가 Market에서 사용 중인 카카오 앱의 REST API 키를 `KAKAO_REST_API_KEY`에 설정합니다. 주변 검색은 소유한 집, 사용자가 선택한 지역, 동의한 현재 위치를 기준으로 카카오 로컬을 호출합니다. 등록한 집에서 별도의 반경을 받지 않으면 계정에 저장된 반경을 적용합니다. 상품 검색에서 후보가 적으면 같은 반경으로 관련 업종을 추가 조회하고, 재고를 확인할 수 있는 공개 연락처와 지도 링크를 반환합니다. 등록된 집의 좌표는 사용자 토큰으로 조회합니다. [카카오 로컬 API](https://developers.kakao.com/docs/ko/local/dev-guide) · [실제 검증 보고서](reports/chat-stability-validation-2026-12-14.md)
+운영자가 Market에서 사용 중인 카카오 앱의 REST API 키를 `KAKAO_REST_API_KEY`에 설정합니다. 주변 검색은 소유한 집, 선택한 지역, 동의한 현재 위치를 기준으로 카카오 로컬을 호출합니다. 반경은 명시한 요청값, 선택 위치값, 계정 저장값, 서버 기본값 순으로 읽으며 카카오 한도는 20km입니다. `radius_source`와 `requested_radius_m`으로 실제 표시 반경을 확인할 수 있습니다. 상품별로 관련 업종을 조회하고 업종별 대표 후보를 먼저 배치합니다. 새 품목은 허용 목록의 판매 업종을 모델로 분류할 수 있습니다. 업체 연락처와 지도 링크는 카카오가 제공한 공개 정보이며, 지점의 판매 여부와 재고는 별도 확인이 필요합니다. [카카오 로컬 API](https://developers.kakao.com/docs/ko/local/dev-guide) · [실제 검증 보고서](reports/purchase-lighting-validation-2026-12-15.md)
 
 카드를 그리는 클라이언트는 최종 응답의 `display_answer`를 사용해 중복 본문을 줄일 수 있습니다. `answer`와 NDJSON `delta`는 전체 Markdown을 유지합니다. 상세 채팅 `diagnostics`는 인증한 UUID가 `WM_AI_WEB_TEST_USER_IDS`에 포함된 경우 제공됩니다. [웹 API 계약](docs/web-ai-api.md#채팅-도구-결과) · [채팅 품질 실제 검증](reports/chat-quality-validation-2026-12-11.md)
 
@@ -341,7 +341,7 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 샤워기 호스 등 사용자 교체형 급수 부품은 서버가 급수 차단과 작업 후 누수 확인을 수리 단계 앞뒤에 배치합니다. Ollama가 생성한 분리·조립 단계는 부품과 조치가 사용자의 요청에 맞고 안전 조건을 통과할 때만 그 사이에 들어갑니다.
 
-추가 질문의 선택지를 보내려면 이전 사용자 메시지를 그대로 유지하고 새 사용자 메시지를 추가합니다. `clarification_answer.question_id`에는 받은 `clarification.id`를, `clarification_answer.option_id`에는 선택한 `clarification.options[].id`를 넣습니다. 두 값은 서버가 발급합니다. 앱이 재시작됐거나 다른 대화의 ID를 보낸 경우 `422 invalid_clarification_answer`가 반환되므로 질문을 다시 받아야 합니다. `photo_requested`는 사진으로 확인이 필요한 경우를 표시하며, 현재 분석 입력은 텍스트입니다.
+추가 질문의 선택지를 보내려면 이전 사용자 메시지를 그대로 유지하고 새 사용자 메시지를 추가합니다. `clarification_answer.question_id`에는 현재 `clarification.id`를, `clarification_answer.option_id`에는 선택한 `clarification.options[].id`를 넣습니다. 서버가 후속 질문을 반환하면 새 카드의 ID로 같은 요청 방식을 반복합니다. Core가 재시작됐거나 다른 대화의 ID를 보낸 경우 `422 invalid_clarification_answer`가 반환되므로 질문을 다시 받아야 합니다. `photo_requested`는 전문 A/S 사진 입력으로 확인할 수 있는 항목을 표시합니다.
 
 ```json
 {
@@ -405,7 +405,7 @@ curl -sS -N http://127.0.0.1:8100/api/v1/chat \
   --data '{"messages":[{"role":"user","content":"샤워기 호스 교체 방법과 필요한 부품 알려줘."}],"stream":true,"product_search":"auto","web_search":"off","image_search":"off"}'
 ```
 
-`product_search=auto`는 명시적인 온라인 구매 요청과 검증된 저위험 셀프 수리에 적용합니다. `on`은 지원 범위 내 검색을 요청하고 `off`는 상품 검색을 생략합니다. 웹·이미지 옵션은 별도로 설정할 수 있습니다. `needs_more_info`, `complex` 또는 위험 징후가 있는 수리의 구매 후보는 제한합니다. 시공 정보나 제품 규격이 부족하면 기존 추가 질문과 안전 판정을 우선합니다.
+`product_search=auto`는 명시적인 온라인 구매 요청과 검증된 저위험 셀프 수리에 적용합니다. `on`은 지원 범위 내 검색을 요청하고 `off`는 상품 검색을 생략합니다. 주변 판매점만 요청한 경우 카카오 결과를 사용하고 온라인 후보를 만들지 않습니다. 온라인·오프라인을 함께 요청하면 두 결과를 각각 제공합니다. 수리 부품의 `purchase_condition`은 패킹이 호스에 포함된 경우처럼 별도 구매가 필요한 조건입니다. `needs_more_info`, `complex` 또는 위험 징후가 있는 수리에서는 구매 후보를 제한하고 필요한 관찰과 안전 안내를 우선합니다.
 
 `products`의 `link_type`은 `product_page`, `search_page`, `comparison_page`입니다. 서버는 검색 인덱스가 돌려준 URL과 제목을 사용합니다. `product_url`은 상품 상세로 분류한 링크에만 있으며 `source_url`은 모든 후보의 실제 검색 결과 주소입니다. `search_result_only`는 검색 인덱스에서 얻은 후보입니다. 현재 공급자는 판매 페이지를 별도로 요청하지 않으며, `sale_page_verified`는 직접 검증 가능한 공급자용 상태입니다. `price_basis=search_snippet`은 검색 요약에 표시된 가격이며 판매가와 재고는 판매처에서 확인해야 합니다. 확인할 값이 없으면 `price`, `currency`, `availability`, `specifications` 등에 `null`을 반환합니다. 규격이 검색 제목에서 일치해도 실제 부품과의 호환성은 `unverified`입니다.
 

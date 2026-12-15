@@ -37,11 +37,21 @@ KINDS = (
     _kind("나사", r"목재\s*나사|피스\s*나사|고정\s*나사", "기존 나사의 길이와 지름, 피치·머리 모양을 비교하세요."),
     _kind("타일 줄눈재", r"줄눈재|타일\s*메지", "타일과 줄눈 폭, 사용 환경을 확인하세요."),
     _kind("욕실 실리콘", r"(?:욕실|방수|방균)\s*실리콘|실리콘\s*실란트", "시공 면의 재질 및 사용 환경을 확인하세요."),
+    _kind("방문 손잡이", r"(?:실내\s*)?(?:방문|문)\s*손잡이|방문(?:용)?\s*레버|door lever", "문 두께, 타공 위치, 손잡이 방향과 래치 규격을 제조사 자료와 비교하세요."),
+    _kind("전구", r"(?:LED\s*)?전구|light bulb", "등기구 제조사가 허용한 소켓, 정격, 광원 종류와 전력 범위를 제품 설명서로 확인하세요."),
 )
-_SPEC = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,2}|/[1-9]\d?)?\s*(?:mm|cm|m|인치|밀리미터|센티미터|미터|[″\"]|도)(?![a-z가-힣])", re.IGNORECASE)
+_SPEC = re.compile(
+    r"(?<![\d.])\d{1,3}(?:\.\d{1,2}|/[1-9]\d?)?\s*(?:mm|cm|m|인치|밀리미터|센티미터|미터|[″\"]|도|w|v)(?![a-z가-힣])"
+    r"|(?<![a-z0-9])(?:e\d{2}|gu\d{1,2}(?:\.\d)?|gx\d{2})(?![a-z0-9])", re.IGNORECASE,
+)
 _BRANDS = re.compile(r"\b(?:blum|hettich|bahco|stanley|knipex|wera|bosch|makita|dewalt)\b|블룸|헤티히|바코|스탠리|크니펙스|세신버팔로|로얄앤코|대림바스|다이소|닥터피엘", re.IGNORECASE)
-_PURCHASE = re.compile(r"구매|구입|구매처|판매처|살\s*수|어디(?:에서|서)?\s*사|파는\s*(?:곳|데)|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
-_LOCAL = re.compile(r"근처|주변\s*(?:가게|판매)|동네|오프라인|방문\s*구매")
+_PURCHASE = re.compile(r"구매|구입|구매처|판매처|살\s*수|어디(?:에서|서)?\s*사|파는\s*(?:곳|데|가게|매장)|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
+_LOCAL = re.compile(r"주변|근처|인근|가까운|근방|동네|오프라인|방문\s*(?:구매|구입)")
+_ONLINE = re.compile(r"온라인|온\s*[·ㆍ/–]?\s*오프라인|인터넷\s*(?:구매|구입|주문|판매)|쇼핑몰|택배|배송\s*(?:구매|주문)|\bonline\b", re.I)
+_AFTER_CHANNEL = re.compile(r"^\s*(?:구매처|판매처|상품|구매)?\s*(?:은|는|을|를)?\s*(?:제외|빼고|없이|말고|아니)", re.I)
+_ONLINE_ONLY = re.compile(r"온라인\s*(?:(?:으로|에서)\s*)?만(?:\s|$)")
+_ITEM_PREFIX = re.compile(r"^.*?(?:주변|근처|인근|근방|가까운)\s*(?:에(?:서)?\s+)?")
+_ITEM_CHANNEL = re.compile(r"온라인\s*(?:및|과|하고|또는)?\s*오프라인|온라인|오프라인|인터넷|(?:를|을)(?=\s|$)")
 _BENCH_TOOL = re.compile(r"^\s*손(?:\s*으로)?\s*$")
 _TOOL_STORES = ("공구점", "철물점")
 _HARDWARE_STORES = ("철물점", "가구 부속 전문점")
@@ -58,29 +68,73 @@ _STORE_TYPES = {
 
 
 @dataclass(frozen=True, slots=True)
-class RetailGroup:
-    items: re.Pattern[str]
-    primary: tuple[str, ...]
-    fallback: tuple[str, ...]
+class RetailTrade:
+    label: str
+    query: str
     evidence: re.Pattern[str]
+    alternate: str | None
 
 
-_RETAIL_GROUPS = tuple(RetailGroup(re.compile(items, re.I), primary, fallback, re.compile(evidence))
-                       for items, primary, fallback, evidence in (
-    (r"샤워\s*(?:기|호스|줄)|수전|수도\s*꼭지|패킹|오링|배수\s*트랩|배수구\s*거름망",
-     _PLUMBING_STORES, ("철물점", "배관자재"), r"철물|수도\s*(?:부속|자재)|욕실|위생\s*도기|배관|수전"),
-    (r"경첩|힌지|손잡이|도어\s*록|가구\s*(?:보호\s*패드|부속)|나사",
-     _HARDWARE_STORES, ("건축철물", "가구 부자재"), r"철물|경첩|도어록|하드웨어|가구\s*(?:부속|부자재)"),
-    (r"타일|줄눈재|메지|욕실\s*실리콘|장판|마루|합판|벽지|건축\s*자재|건자재",
-     ("타일 매장", "건축자재"), ("건재상", "인테리어 자재"), r"타일|건재|건축\s*자재|건자재|마루|벽지|장판|합판|마감재"),
-    (r"전구|등기구|형광등|조명|LED", ("조명 매장", "전기자재"), ("조명가게", "철물점"), r"조명|전기\s*(?:자재|용품)|전구|철물"),
-    (r"공구|스패[너나]|렌치|드라이버|줄자|수평계|니퍼|펜치",
-     _TOOL_STORES, ("산업용 공구", "공구 철물"), r"공구|철물|산업\s*용품"),
+# Classification and Kakao matching share these entries. Market uses the verified item mapping above.
+RETAIL_TRADES = {
+    key: RetailTrade(label, query, re.compile(evidence, re.I), alternate)
+    for key, label, query, evidence, alternate in (
+        ("bath", "욕실용품점", "욕실용품점", r"욕실\s*(?:용품|자재|매장)|위생\s*도기|수전\s*(?:판매|전문)|대림\s*바스|로얄앤코", "위생도기"),
+        ("plumbing", "수도·배관자재점", "수도 자재점", r"수도\s*(?:부속|자재)|배관\s*(?:부속|자재)|배관재", "배관자재"),
+        ("lighting", "조명 전문점", "조명 매장", r"조명|전구|램프|라이팅", "조명가게"),
+        ("electrical", "전기자재점", "전기자재", r"전기\s*(?:자재|재료|용품)|전재료", "전기용품점"),
+        ("door", "도어 부속 판매점", "도어 부속", r"도어\s*(?:부속|하드웨어)|도어록|문\s*손잡이|열쇠", "열쇠 도어록"),
+        ("furniture", "가구 부속 전문점", "가구 부속 전문점", r"가구\s*(?:부속|부자재|자재)|경첩|힌지", "가구 자재"),
+        ("tile", "타일 전문점", "타일 매장", r"타일|줄눈재", "타일 자재"),
+        ("finish", "인테리어 자재점", "인테리어 자재", r"인테리어\s*(?:자재|재료)|마감재|마루|벽지|장판|도배\s*자재", "마감재 매장"),
+        ("materials", "건축자재점", "건축자재", r"건재|건축\s*자재|건자재|목재|합판", "건재상"),
+        ("tools", "공구점", "공구점", r"공구|산업\s*용품", "산업용 공구"),
+        ("hardware", "철물점", "철물점", r"철물", "건축철물"),
+        ("daiso", "다이소", "다이소", r"다이소", None),
+        ("home_center", "홈센터", "홈센터", r"홈\s*센터|홈\s*임프루브먼트|홈디포|레로이\s*멀린|빌드\s*센터", "DIY 자재 매장"),
+        ("household", "생활용품점", "생활용품점", r"(?:생활|가정|주방|잡화)\s*(?:용품|잡화)|생활\s*잡화점", "생활잡화"),
+        ("mart", "대형마트", "대형마트", r"대형\s*마트|할인점|이마트(?!\s*(?:에브리데이|24))|홈플러스(?!\s*익스프레스)|롯데\s*마트|코스트코|트레이더스|하나로\s*마트", None),
+        ("paint", "페인트·도료점", "페인트 매장", r"페인트|도료", "도료 판매점"),
+        ("garden", "원예용품점", "원예용품", r"원예|농자재|정원\s*용품", "정원용품점"),
+        ("stationery", "문구점", "문구점", r"문구|사무\s*용품", None),
+        ("electronics", "전자용품점", "전자용품점", r"전자\s*(?:자재|부품|용품)|컴퓨터\s*(?:부품|용품)", "전자부품"),
+        ("pet", "반려동물용품점", "반려동물용품점", r"(?:반려동물|애완|반려견)\s*용품|펫\s*(?:용품|샵|숍)", "펫용품"),
+    )
+}
+
+_RETAIL_GROUPS = tuple((re.compile(items, re.I), keys.split()) for items, keys in (
+    (r"샤워\s*(?:기\s*)?(?:호스|줄|코일|헤드|기)|shower\s*(?:hose|head)",
+     "bath plumbing hardware daiso household mart home_center"),
+    (r"수전|수도\s*꼭지|패킹|오링|배수\s*트랩|배수구\s*거름망", "plumbing bath hardware"),
+    (r"경첩|힌지|가구\s*(?:손잡이|보호\s*패드|부속)|고정\s*나사", "furniture hardware"),
+    (r"(?:방문|실내\s*문|(?<![가-힣])문)\s*손잡이|도어\s*록|건축\s*철물", "hardware door"),
+    (r"전구|형광등|등기구|조명|전등|LED\s*램프|light bulb", "lighting electrical hardware daiso mart"),
+    (r"공구|스패[너나]|렌치|드라이버|줄자|수평계|니퍼|펜치", "tools hardware daiso household home_center"),
+    (r"타일|줄눈재|메지", "tile materials finish"),
+    (r"장판|마루|합판|벽지|건축\s*자재|건자재|욕실\s*실리콘", "materials finish"),
+    (r"페인트|도료", "paint materials"),
+))
+_STORE_REQUESTS = tuple((re.compile(pattern), key, query) for pattern, key, query in (
+    (r"다이소", "daiso", "다이소"), (r"홈\s*센터", "home_center", "홈센터"),
+    (r"대형\s*마트|이마트(?:\s*트레이더스)?|홈플러스|롯데\s*마트|코스트코|하나로\s*마트", "mart", ""),
+    (r"철물점|건축\s*철물점", "hardware", ""), (r"공구점", "tools", "공구점"),
+    (r"생활\s*용품점", "household", "생활용품점"), (r"수도\s*자재점|배관\s*자재점", "plumbing", ""),
+    (r"욕실\s*용품점", "bath", "욕실용품점"), (r"타일\s*(?:매장|전문점)", "tile", "타일 매장"),
+    (r"조명\s*(?:매장|전문점)", "lighting", "조명 매장"), (r"전기\s*자재점", "electrical", "전기자재"),
+    (r"가구\s*(?:부속|자재)\s*(?:점|전문점)", "furniture", "가구 부속 전문점"),
+    (r"건축\s*자재점", "materials", "건축자재"), (r"열쇠집|도어\s*부속\s*(?:점|판매점)", "door", ""),
 ))
 
 
-def retail_groups(text: str) -> tuple[RetailGroup, ...]:
-    return tuple(group for group in _RETAIL_GROUPS if group.items.search(text))
+def retail_trades(text: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(key for items, keys in _RETAIL_GROUPS if items.search(text) for key in keys))
+
+
+def explicit_retail(text: str) -> tuple[tuple[str, str], ...]:
+    stores = []
+    for pattern, key, query in _STORE_REQUESTS:
+        stores.extend((match.start(), key, query or match.group()) for match in pattern.finditer(text))
+    return tuple(dict.fromkeys((key, query) for _, key, query in sorted(stores)))
 
 
 def wants_purchase(text: str) -> bool:
@@ -88,7 +142,26 @@ def wants_purchase(text: str) -> bool:
 
 
 def purchase_is_local(text: str) -> bool:
-    return bool(_LOCAL.search(text))
+    return local_purchase_requested(text) and not online_purchase_requested(text)
+
+
+def local_purchase_requested(text: str) -> bool:
+    return not _ONLINE_ONLY.search(text) and any(
+        not _AFTER_CHANNEL.match(text[match.end():]) for match in _LOCAL.finditer(text)
+    )
+
+
+def online_purchase_requested(text: str) -> bool:
+    return any(not _AFTER_CHANNEL.match(text[match.end():]) for match in _ONLINE.finditer(text))
+
+
+def unlisted_product(text: str) -> str | None:
+    if not (match := _PURCHASE.search(text)):
+        return None
+    phrase = _ITEM_PREFIX.sub("", text[:match.start()])
+    phrase = _ITEM_CHANNEL.sub(" ", phrase).strip(" ,.!?")
+    phrase = re.sub(r"\s+", " ", phrase)
+    return phrase if re.fullmatch(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9 -]{1,47}", phrase) else None
 
 
 def kinds_in(text: str) -> list[ProductKind]:
@@ -129,4 +202,12 @@ def direct_queries(text: str) -> tuple[str, list[tuple[ProductKind, str]]]:
     if purchase_is_local(text):
         raise ApiError(400, "invalid_product_query", "온라인에서 찾을 공구나 부품의 이름을 입력해 주세요.")
     kinds = kinds_in(text)
+    if not kinds and (name := unlisted_product(text)):
+        kinds = [_kind(name, r"\s*".join(map(re.escape, name.split())), "판매 페이지의 제품 용도와 규격을 확인하세요.")]
     return text, [(kind, product_query(kind, text if len(kinds) == 1 else "")) for kind in kinds]
+
+
+def part_purchase_condition(item: str, parts: list[str]) -> str | None:
+    if (KINDS[0].aliases.search(item) and any(KINDS[1].aliases.search(part) and not KINDS[0].aliases.search(part) for part in parts)):
+        return "호스에 맞는 패킹이 포함되거나 내장되어 있으면 추가 구매가 필요 없습니다. 포함되지 않은 경우에만 규격을 확인해 따로 준비하세요."
+    return None

@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field
 
 RiskLevel = Literal["low", "medium", "high", "unknown"]
 Difficulty = Literal["easy", "moderate", "hard", "unknown"]
@@ -102,6 +102,7 @@ class RepairItem(ImageLinks):
     name: str
     id: str | None = None
     product_ids: list[int] = Field(default_factory=list)
+    purchase_condition: str | None = None
 
 
 class RepairStep(StepDraft, ImageLinks):
@@ -135,8 +136,14 @@ class RepairResult(RepairData):
     estimated_cost: str | None = None
     clarification: Clarification | None = None
     professional_checks: list[str] = Field(default_factory=list)
+    service_search: list[str] = Field(default_factory=list)
     likely_parts: list[RepairItem] = Field(default_factory=list)
     repair_overview: list[str] = Field(default_factory=list)
     stop_conditions: list[str] = Field(default_factory=list)
     sources: list[RepairSource] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def cause_certainty(self) -> Literal["unknown", "possible"]:
+        return "possible" if self.possible_causes else "unknown"

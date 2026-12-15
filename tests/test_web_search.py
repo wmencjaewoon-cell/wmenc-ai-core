@@ -568,7 +568,9 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         payload = {"question_id": card["id"], "option_id": selected["id"]}
         history = [{"role": "user", "content": first}, {"role": "assistant", "content": data["answer"]}]
         reply = (await self.chat("선택했어요.", history=history, clarification_answer=payload)).raise_for_status().json()
-        self.assertIsNone(reply["repair_result"]["clarification"])
+        next_card = reply["repair_result"]["clarification"]
+        self.assertIn("사용할 때", next_card["question"])
+        self.assertNotEqual(next_card["question"], card["question"])
         self.assertIn(selected["label"], reply["repair_result"]["observations"])
         sent = json.loads(self.ollama_requests[-1]["messages"][-1]["content"])
         self.assertEqual(sent["answered_clarification"]["label"], selected["label"])

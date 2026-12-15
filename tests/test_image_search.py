@@ -294,8 +294,9 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(light["image_search_status"], "skipped")
         self.assertIn("전기 전문가", light["answer"])
         self.assertIn("사용을 중단", light["answer"])
-        self.assertEqual(len(self.ollama), 2)
-        self.assertIn("배선", self.ollama[-1]["messages"][0]["content"])
+        self.assertEqual(len(self.ollama), 1)
+        self.assertEqual(light["done_reason"], "observed_safety")
+        self.assertFalse(light["repair_result"]["repair_steps"])
 
     async def test_image_ranking_rejects_wrong_subjects_even_with_high_scores(self):
         self.image_payload = {"results": [

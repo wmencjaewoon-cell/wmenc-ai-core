@@ -76,7 +76,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         app.state.searxng = searxng
         app.state.products = products
-        app.state.tools = ToolServices(NearbySearch(kakao, settings.nearby_radius_m), weather)
+        app.state.tools = ToolServices(NearbySearch(kakao, settings.nearby_radius_m, ollama), weather)
         app.state.supabase = SupabaseClient(settings)
         app.state.analysis = pipeline
         app.state.analysis_jobs = jobs

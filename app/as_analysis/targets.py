@@ -37,6 +37,7 @@ TARGETS = (
     Target("drain_strainer", ("배수 거름망", "배수구 거름망", "싱크대 거름망", "싱크대 배수 거름망"), "배수구 막힘 수리"),
     Target("wallpaper_seam", ("벽지 이음부", "벽지 이음매", "벽지 접합부"), "벽지 부분 보수"),
     Target("furniture_felt_pad", ("가구 바닥 펠트 패드", "가구 다리 펠트 패드", "가구 바닥 보호 패드"), "가구 보호 패드 교체"),
+    Target("replaceable_bulb", ("교체형 전구", "교체형 광원"), "조명 수리"),
 )
 TARGET_BY_ID = {target.id: target for target in TARGETS}
 _BY_NAME = {compact(name): target for target in TARGETS for name in target.names}

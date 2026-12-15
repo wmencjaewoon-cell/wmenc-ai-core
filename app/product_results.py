@@ -29,6 +29,10 @@ _REDIRECT_PARAMS = {"redirect", "redirect_uri", "return", "returnurl", "next", "
 _SALE = re.compile(r"장바구니|바로\s*구매|구매\s*옵션|판매\s*가|상품\s*가격|add to cart|buy now", re.I)
 _PRICE = re.compile(r"(?:판매가|판매가격|상품가격)\s*[:：]?\s*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s*원(?!\s*(?:[~～–-]|부터|이상|이하|대))")
 _UNTRUSTED = re.compile(r"(?:이전|시스템)\s*(?:지시|명령|프롬프트)|ignore (?:all |previous |the )*instructions|(?:javascript|data):", re.I)
+_OTHER_HOSE_USE = re.compile(
+    r"세차|정원(?:용)?|원예|급수릴|호스\s*릴|고압\s*세척|분무기|관수|농업용|세탁기\s*(?:급수|배수)|car wash|garden hose",
+    re.I,
+)
 
 
 def product_url(value: object) -> str | None:
@@ -97,8 +101,11 @@ def rank_products(items: list[object], kind: ProductKind, query: str) -> list[Pr
         content = clean_text(raw.get("content"), 800)
         if not url or not title or not kind.aliases.search(title) or _UNTRUSTED.search(f"{title} {content}"):
             continue
-        if kind.name == "샤워기 호스" and re.search(r"(?:호스|줄)(?:용|\s*전용)?\s*(?:고무\s*(?:패킹|링)|실리콘\s*패킹|오링)", title):
-            continue
+        if kind.name == "샤워기 호스":
+            if _OTHER_HOSE_USE.search(title) or re.search(
+                r"(?:호스|줄)(?:용|\s*전용)?\s*(?:고무\s*(?:패킹|링)|실리콘\s*패킹|오링)", title,
+            ):
+                continue
         if kind.name == "싱크대 경첩" and re.search(
             r"(?:경첩|힌지)\s*(?:고정\s*)?(?:피스|나사|볼트)|홀\s*지그|타공\s*지그|홀\s*쏘|홀\s*스", title
         ):

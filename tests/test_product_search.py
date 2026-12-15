@@ -126,6 +126,28 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked.status_code, 400)
         self.assertEqual(len(self.searches), 1)
 
+    async def test_online_hose_excludes_other_uses_and_both_channels_keep_online_results(self):
+        bath = "https://www.coupang.com/vp/products/5134567"
+        self.custom = [
+            hit("https://www.coupang.com/vp/products/5134568", "세차용 샤워기 호스 10m", "판매가 9,000원"),
+            hit("https://www.coupang.com/vp/products/5134569", "샤워기 호스용 고무 패킹"),
+            hit(bath, "욕실 손샤워기 호스", "판매가 11,900원"),
+            hit(bath + "?utm_source=fixture", "욕실 손샤워기 호스"),
+        ]
+        local = (await self.chat("부산 기장읍 주변 샤워기 호스 구매처 알려줘", product_search="on")).json()
+        self.assertEqual(local["product_search_status"], "skipped")
+        self.assertFalse(self.searches)
+        online = (await self.chat("샤워기 호스 온라인 구매처 알려줘")).json()
+        self.assertEqual([item["product_url"] for item in online["products"]], [bath])
+        self.assertIsNone(online["tools"]["nearby"])
+        both = (await self.chat("샤워기 호스 온라인 및 오프라인 구매처 알려줘")).json()
+        self.assertEqual([item["product_url"] for item in both["products"]], [bath])
+        self.assertIn("kakao_unconfigured", both["tools"]["nearby"]["errors"])
+        online_only = (await self.chat("샤워기 호스 오프라인 구매처 말고 온라인으로만 찾아줘")).json()
+        self.assertEqual([item["product_url"] for item in online_only["products"]], [bath])
+        self.assertIsNone(online_only["tools"]["nearby"])
+        self.assertFalse(online["products"][0]["availability"])
+
     async def test_auto_on_off_and_plain_stream_use_independent_modes(self):
         normal = (await self.chat("몽키스패너가 어떻게 생겼어?")).json()
         purchase = (await self.chat("몽키스패너 어디서 사?")).json()
@@ -153,11 +175,14 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["recommended_action"], "self_repair")
         self.assertEqual(len(report["tools"]), 1)
         self.assertEqual(len(items), 3)
-        self.assertEqual(len(self.searches), 3)
+        self.assertEqual(len(self.searches), 2)
         self.assertEqual(len(self.models), 1)
-        self.assertEqual({item["id"] for item in items}, {group["item_id"] for group in done["product_groups"]})
+        packing = next(item for item in report["parts"] if item["name"] == "고무 패킹")
+        self.assertIn("포함되거나 내장", packing["purchase_condition"])
+        self.assertFalse(packing["product_ids"])
+        self.assertEqual({item["id"] for item in items if item != packing}, {group["item_id"] for group in done["product_groups"]})
         self.assertTrue(all(group["compatibility_status"] == "unverified" for group in done["product_groups"]))
-        self.assertTrue(all(item["product_ids"] for item in items))
+        self.assertTrue(all(item["product_ids"] for item in items if item != packing))
 
     async def test_unknown_or_hazard_does_not_recommend_parts(self):
         self.draft = shower_guide()

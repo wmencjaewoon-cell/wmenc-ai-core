@@ -20,10 +20,17 @@ _DOMAIN_PATTERNS = tuple((name, re.compile(pattern)) for name, pattern in (
 ))
 _ELECTRICAL_DANGER = re.compile(
     r"분전반|배전반|배선|전선|감전|스파크|합선|누전|전기.{0,8}내부|"
-    r"(?:차단기|콘센트).{0,12}(?:내부|탄|연기|불꽃|과열)|반복.{0,6}차단|wiring|sparks?", re.I,
+    r"(?:차단기|콘센트).{0,12}(?:내부|탄|연기|불꽃|과열|반복)|반복.{0,6}차단|"
+    r"소켓.{0,10}(?:파손|손상|깨졌|깨져)|"
+    r"(?:조명|등기구|스위치|소켓|콘센트|LED\s*컨버터|안정기).{0,12}(?:분해|뜯|열어|벗기|탈거)|wiring|sparks?", re.I,
 )
 LIGHT_NOT_TURNING_ON = re.compile(r"안(?:켜|들어[와오옵옴])|(?:켜지지|들어오지|점등되지)않|점등(?:안됨|불량)")
-_LIGHT_SIGN = r"(?:탄|타는)\s*냄새|스파크|불꽃|연기|과열|누수|물.{0,5}(?:닿|떨어|들어)|감전"
+_LIGHT_SUBJECT = re.compile(r"전등|조명|전구|등기구|형광등|광원|일체형\s*LED", re.I)
+_LIGHT_WATER = r"누수|물.{0,5}(?:닿|떨어|들어|새)|물기|젖었"
+_LIGHT_SIGN = (
+    rf"(?:탄|타는)\s*냄새|스파크|불꽃|연기|과열|{_LIGHT_WATER}|감전"
+    r"|(?:소켓|등기구|전구).{0,10}(?:파손|손상|깨졌|깨져|갈라졌)|(?:전선|배선).{0,6}(?:노출|보여)"
+)
 _LIGHT_DANGER_SIGNS = re.compile(_LIGHT_SIGN)
 _NEGATED_LIGHT_SIGNS = re.compile(
     rf"(?:{_LIGHT_SIGN})(?:\s*(?:나|와|과|,|·)\s*(?:{_LIGHT_SIGN}))*\s*(?:은|는|가|이|도)?\s*"
@@ -65,13 +72,26 @@ def diagnosis_service_terms(description: str, answer: dict[str, str] | None, haz
 
 
 def light_failure(description: str) -> bool:
-    return detect_domain(description) == "light" and bool(LIGHT_NOT_TURNING_ON.search(re.sub(r"\s+", "", description)))
+    return lighting_subject(description) and bool(LIGHT_NOT_TURNING_ON.search(re.sub(r"\s+", "", description)))
+
+
+def lighting_subject(text: str) -> bool:
+    return bool(_LIGHT_SUBJECT.search(text))
 
 
 def observed_electrical_danger(text: str) -> bool:
-    lighting = detect_domain(text) == "light"
+    lighting = lighting_subject(text)
     observed = _NEGATED_LIGHT_SIGNS.sub(" ", text) if lighting else text
     return bool(_ELECTRICAL_DANGER.search(observed) or (lighting and _LIGHT_DANGER_SIGNS.search(observed)))
+
+
+def observed_lighting_warning(text: str) -> bool:
+    return lighting_subject(text) and bool(_LIGHT_DANGER_SIGNS.search(_NEGATED_LIGHT_SIGNS.sub(" ", text)))
+
+
+def observed_lighting_water(text: str) -> bool:
+    return any(lighting_subject(clause) and re.search(_LIGHT_WATER, _NEGATED_LIGHT_SIGNS.sub(" ", clause))
+               for clause in re.split(r"[.!?;\n]|\s+(?:그리고|또한)\s+", text))
 
 
 def observed_safety(text: str) -> dict | None:
@@ -83,7 +103,7 @@ def observed_safety(text: str) -> dict | None:
         flags.remove("electrical")
     if electrical_danger and "electrical" not in flags:
         flags.append("electrical")
-    emergency = bool(_EMERGENCY.search(text))
+    emergency = bool(_EMERGENCY.search(_NEGATED_LIGHT_SIGNS.sub(" ", text) if lighting_subject(text) else text))
     if not flags and not emergency:
         return None
     notices = [HAZARD_NOTICES[flag] for flag in flags]

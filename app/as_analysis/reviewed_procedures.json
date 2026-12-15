@@ -79,6 +79,49 @@
         {"precautions": "나사를 한쪽만 과도하게 조이지 마세요.", "completion_check": "손잡이 양쪽이 문에 고르게 맞닿고 흔들리지 않습니다."},
         {"precautions": "래치가 걸리면 문을 닫아서 시험하지 마세요.", "completion_check": "양쪽에서 레버를 놓으면 래치와 손잡이가 원위치로 돌아옵니다."}
       ]
+    },
+    {
+      "id": "user_replaceable_bulb",
+      "status": "published",
+      "reviewed_at": "2026-12-15",
+      "source": "manufacturer",
+      "source_url": "https://www.ikea.com/gb/en/customer-service/knowledge/articles/3g4e39g8-9f14-4516-8d96-89e07g8d1fbb.html",
+      "target_id": "replaceable_bulb",
+      "operation": "replace",
+      "general_procedure": true,
+      "required_confirmation": "lighting_bulb",
+      "applicability": [
+        "제조사가 사용자의 외부 광원 교체를 허용함",
+        "연기나 탄 냄새, 스파크, 과열, 물기, 파손 또는 노출된 배선이 없음",
+        "전원이 안전하게 차단됐음을 확인했고 냉각 및 안전한 접근이 가능함"
+      ],
+      "manual": {
+        "status": "ok",
+        "service_search": ["조명 수리"],
+        "limitations": ["위험도와 난이도는 확인된 외부 광원 교체 범위에 해당합니다. 아래 출처는 규격 비교를 설명하는 제조사 예시입니다. 사용 중인 등기구의 설명서를 적용하세요."],
+        "tools": ["제품 설명서"],
+        "parts": ["호환되는 교체형 전구"],
+        "repair_steps": [
+          {"phase": "prepare", "target": null, "title": "전원 차단과 냉각 확인", "detail": "전원이 안전하게 차단된 상태에서만 준비합니다. 전구와 주변이 충분히 식을 때까지 기다립니다. 제품 설명서에서 사용자가 교체할 수 있는 범위인지 다시 확인합니다."},
+          {"phase": "compatibility", "target": "replaceable_bulb", "title": "기존 표기와 제조사 규격 비교", "detail": "기존 교체형 전구 또는 제품 설명서의 소켓 형식, 공급 전압, 허용 전력과 광원 유형을 새 제품의 표기와 비교합니다. 적힌 내용을 확인할 수 없으면 작업을 중단합니다."},
+          {"phase": "remove", "target": "replaceable_bulb", "title": "외부 광원만 분리", "detail": "충분히 식은 교체형 전구의 제조사가 지정한 잡는 부위를 받칩니다. 돌려 끼우는 형식은 기존 교체형 전구를 손으로 천천히 풀어 분리합니다."},
+          {"phase": "repair", "target": "replaceable_bulb", "title": "호환되는 광원 장착", "detail": "새 부품인 호환되는 교체형 전구를 제조사가 지정한 방향으로 정확히 맞춰 손으로 끼웁니다. 기울거나 처음부터 걸리면 힘을 주지 말고 작업을 멈춥니다."},
+          {"phase": "verify", "target": null, "title": "조립 상태 확인", "detail": "손을 뗀 뒤 외관에서 광원이 기울거나 흔들려 보이지 않는지 확인합니다. 정상적인 사용 중에도 같은 증상이나 이상 징후가 보이면 사용을 중단하고 점검을 요청합니다."}
+        ],
+        "stop_conditions": [
+          "뜨겁거나 안전하게 전원이 차단됐는지 확인할 수 없으면 작업을 시작하지 마세요.",
+          "손이 안전하게 닿지 않거나 광원 규격이 맞지 않거나 고착돼 있으면 작업을 중단하세요.",
+          "탄 냄새, 스파크, 과열, 물기, 파손 또는 노출된 배선이 보이면 접근하지 말고 전기 점검을 요청하세요."
+        ],
+        "purchase_search": [{"item": "호환되는 교체형 전구", "store_types": ["조명 전문점", "전기자재점"]}]
+      },
+      "step_notes": [
+        {"precautions": "전원이 차단됐는지 모를 때는 광원에 손을 대지 마세요.", "completion_check": "안전한 작업 위치와 충분한 냉각이 확인됩니다."},
+        {"precautions": "비슷한 모양만 보고 규격을 판단하지 마세요.", "completion_check": "설명서의 허용 범위와 교체품에 적힌 규격을 대조했습니다."},
+        {"precautions": "제품의 분리 방식이 다르거나 광원이 움직이지 않으면 멈추세요.", "completion_check": "허용된 외부 광원만 분리됐습니다."},
+        {"precautions": "장착이 뻑뻑하거나 기울면 힘을 주지 마세요.", "completion_check": "하던 작업 범위에서 광원이 지정된 위치에 맞습니다."},
+        {"precautions": "증상을 재현하려고 조명을 반복 조작하지 마세요.", "completion_check": "조립이 끝났으며 광원의 틀어짐이나 외부 파손이 보이지 않습니다."}
+      ]
     }
   ]
 }

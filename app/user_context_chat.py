@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from app.errors import ApiError
-from app.product_catalog import wants_purchase
+from app.product_catalog import explicit_retail, local_purchase_requested, wants_purchase
 from app.search_query import normalize_query
 from app.supabase import SupabaseSession, auth_required
 from app.user_context import UserContextService, coarse_region
@@ -20,8 +20,7 @@ _COMPANY_DATA = re.compile(
     r"(?:입찰\s*전략|낙찰\s*내역|실제\s*투찰|투찰\s*금액|입찰\s*자료|공사\s*원가|수익률?|이익률|기밀|내부\s*자료|비공개\s*자료|실제\s*견적|인건비\s*내역)"
     r"|(?:내부|비공개)\s*(?:자료|문서|입찰\s*전략)|(?:실제|우리|회사)\s*투찰\s*금액"
 )
-_LOCAL_AREA = re.compile(r"주변|근처|인근|가까운|근방|동네|오프라인|방문\s*구매")
-_RETAIL = re.compile(r"판매점|판매처|철물점|공구점|자재\s*상점|가게|매장|파는\s*곳|살\s*곳|구매할\s*곳|수리\s*(?:업체|기사|점)|설비\s*업체|열쇠\s*(?:업체|집)")
+_RETAIL = re.compile(r"판매점|판매처|자재\s*상점|가게|매장|파는\s*곳|살\s*곳|구매할\s*곳|수리\s*(?:업체|기사|점)|설비\s*업체|열쇠\s*(?:업체|집)")
 _AREA_TOKEN = r"(?:[가-힣][가-힣0-9·]{0,23}(?:특별시|광역시|특별자치시|특별자치도|[시도군구읍면동리역])|서울|부산|대구|인천|대전|광주|경기|제주|세종)"
 _NAMED_AREA = re.compile(
     rf"(?<![\w-])(?P<area>{_AREA_TOKEN}(?:\s+{_AREA_TOKEN}){{0,3}})\s*(?:(?:의|에|에서)\s*)?"
@@ -43,8 +42,8 @@ def named_search_region(question: str) -> str | None:
 
 
 def is_local_purchase(question: str) -> bool:
-    return bool((wants_purchase(question) or _RETAIL.search(question))
-                and (_LOCAL_AREA.search(question) or named_search_region(question)))
+    return bool((wants_purchase(question) or explicit_retail(question) or _RETAIL.search(question))
+                and (local_purchase_requested(question) or named_search_region(question)))
 
 
 @dataclass(frozen=True, slots=True)

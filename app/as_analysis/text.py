@@ -6,11 +6,14 @@ from difflib import SequenceMatcher
 
 from pydantic import ValidationError
 
-from app.as_analysis.rules import light_failure, observed_electrical_danger
+from app.as_analysis.lighting import LightingFacts, lighting_assessment
+from app.as_analysis.rules import (
+    diagnosis_service_terms, observed_electrical_danger, observed_lighting_warning, observed_lighting_water,
+)
 from app.chat_intent import Question
 from app.errors import ApiError
 from app.ollama import OllamaClient
-from app.product_catalog import product_kind
+from app.product_catalog import part_purchase_condition, product_kind
 from app.repair_followup import SelectedOption, issue_clarification
 from app.repair_prompt import REPAIR_SYSTEM_PROMPT
 from app.repair_safety import (
@@ -98,20 +101,6 @@ _DOOR_CONTACT = re.compile(r"(?:방문|문짝|문).{0,18}바닥.{0,8}(?:끌려|�
 _DIRECT_ASSERTION = re.compile(r"(?:일반적으로|주로).{0,45}(?:경우입니다|때문입니다)|(?:누수|고장).{0,20}(?:해당합니다|확정)")
 _GUIDE_UNVERIFIED = "이번 응답에서는 안전한 작업 순서와 확인 절차를 검증하지 못했습니다."
 _CONDITIONAL = "사용자가 접근할 수 있는 외부 부위이고 제품 설명서와 준비 조건을 확인한 경우에만 진행하세요."
-_LIGHT_CHOICES = (
-    ("single_light_failure", "해당 전등만 안 켜져요"),
-    ("multiple_power_failure", "다른 조명도 안 켜져요"),
-    ("previous_flicker", "이전에 깜빡이거나 밝기가 달라졌어요"),
-    ("recent_replacement", "최근에 전등을 교체했어요"),
-    ("electrical_warning", "탄 냄새, 스파크, 과열, 누수 중 하나를 이미 확인했어요"),
-    ("unknown", "정확히 모르겠어요"),
-)
-_LIGHT_CAUSES = {
-    "single_light_failure": ("해당 조명의 광원이나 등기구 이상", "다른 조명이 정상이라면 해당 조명에 국한된 문제일 수 있습니다.", "광원과 등기구, 해당 조명의 전원 상태를 구분하려면 현장 점검이 필요합니다."),
-    "multiple_power_failure": ("공통 전원이나 공급 구역의 이상", "여러 조명이 함께 작동하지 않으면 같은 공급 구역에 영향이 있을 수 있습니다.", "건물 전원 문제와 구역 내부의 문제는 설명만으로 구분할 수 없습니다."),
-    "previous_flicker": ("조명 구동부 또는 전원 상태 이상", "이전에 깜빡임이나 밝기 변화가 있었다면 구동부나 전원 상태가 관련됐을 수 있습니다.", "조명 구동부 상태와 실제 전원 상태는 확인되지 않았습니다."),
-    "recent_replacement": ("교체한 조명의 호환 또는 설치 상태", "교체 후에 증상이 시작됐다면 제품 호환이나 설치 상태를 점검할 근거가 됩니다.", "증상이 시작된 시점과 제품 규격은 현장에서 확인해야 합니다."),
-}
 
 
 @dataclass(slots=True)
@@ -124,6 +113,7 @@ class RepairContext:
     latest_report: str
     hazards: tuple[RepairHazard, ...]
     system_context: SystemContext
+    lighting: LightingFacts | None = None
 
     @property
     def safety_notice(self) -> str:
@@ -149,11 +139,11 @@ class RepairCompletion:
     guide_images: ImageSearchMetadata | None = None
 
 
-def is_repair_question(question: Question, selection: SelectedOption | None) -> bool:
+def is_repair_question(question: Question, selection: SelectedOption | None, lighting: LightingFacts | None = None) -> bool:
     if not selection and _TRANSFORM_TEXT.search(question.text):
         return False
     return bool(
-        selection or question.risk or detect_hazards(question.text) or observed_electrical_danger(question.text)
+        selection or lighting or question.risk or detect_hazards(question.text) or observed_electrical_danger(question.text)
         or (question.work and not question.company and not _SOFTWARE.search(question.text)
             and (_HOUSEHOLD.search(question.text) or question.intent == "repair"
                  or re.search(r"^정정|^아까|^오른쪽|^왼쪽|^안쪽|^앞쪽|^뒤쪽", question.text)))
@@ -162,6 +152,7 @@ def is_repair_question(question: Question, selection: SelectedOption | None) -> 
 
 def repair_context(
     body: ChatRequest, question: Question, selection: SelectedOption | None, system_context: SystemContext,
+    lighting: LightingFacts | None = None,
 ) -> RepairContext:
     user_turns = [message.content for message in body.messages if message.role == "user"]
     latest = _OBSERVATION_CLEANUP.sub("", question.text).strip()
@@ -173,15 +164,19 @@ def repair_context(
     if selection and selection.value != "unknown" and not contradictory_location(selection.label, latest):
         candidates.append(selection.label)
     observations = list(dict.fromkeys(item[:220] for item in candidates if public_text(item, passive=True)))
-    hazard_text = " ".join(dict.fromkeys([*candidates, question.text, *(user_turns[-2:-1] if selection else [])]))
+    hazard_text = ". ".join(dict.fromkeys([*candidates, question.text, *(user_turns[-2:-1] if selection else [])]))
     hazards = list(detect_hazards(hazard_text))
     if question.risk and question.risk not in hazards:
         hazards.append(question.risk)
-    if light_failure(latest) and question.intent != "repair" and not observed_electrical_danger(hazard_text):
+    electrical_danger = observed_electrical_danger(hazard_text) or (lighting is not None and lighting.warning)
+    if lighting and not electrical_danger:
         hazards = [hazard for hazard in hazards if hazard != "electrical"]
-    elif observed_electrical_danger(hazard_text) and "electrical" not in hazards:
+    elif electrical_danger and "electrical" not in hazards:
         hazards.append("electrical")
-    return RepairContext(body, question, selection, user_turns, observations, latest, tuple(dict.fromkeys(hazards)), system_context)
+    if observed_lighting_water(hazard_text):
+        hazards.append("electrical_leak")
+    return RepairContext(body, question, selection, user_turns, observations, latest,
+                         tuple(dict.fromkeys(hazards)), system_context, lighting)
 
 
 async def complete_repair(
@@ -189,16 +184,27 @@ async def complete_repair(
     evidence: str, excerpts: dict[int, str],
 ) -> RepairCompletion:
     model = ollama.settings.ollama_model
-    if result := _lighting_assessment(context):
+    if "electrical" in context.hazards and (
+        observed_lighting_warning(context.latest_report)
+        or (context.lighting is not None and context.lighting.warning)
+    ):
+        result = _hazard_result(context, context.hazards)
+        result.service_search = diagnosis_service_terms(context.latest_report, None, result.hazards)
+        return RepairCompletion(model, "observed_safety", result, _render_answer(result, context.safety_notice, {}))
+    if context.lighting is not None and not context.hazards:
+        result = lighting_assessment(context.lighting, _summary(context, "조명"), context.user_turns)
+        if result.professional_checks:
+            result.service_search = diagnosis_service_terms(context.latest_report, None, []) or ["조명 수리"]
         return RepairCompletion(model, "observed_symptom", result, _render_answer(result, "", {}))
     reason = "error"
     try:
         model, reason, draft = await _generate_draft(ollama, context, evidence)
         result = _validate_repair(draft, context, search, images, excerpts)
-    except ApiError:
+    except ApiError as error:
         if not context.hazards:
             raise
         result = _hazard_result(context, context.hazards, unavailable=True)
+        result.validation_failure_codes.append(error.detail.code)
     else:
         known = " ".join(context.observations or [context.latest_report])
         if (context.question.intent == "repair" and not context.needs_hinge_details and draft.recommended_action == "self_repair"
@@ -215,6 +221,9 @@ async def complete_repair(
                 result.validation_failure_codes.append(error.detail.code)
     if result.validation_failure_codes:
         logger.info("chat_repair_validation codes=%s", ",".join(result.validation_failure_codes))
+    if result.recommended_action == "complex":
+        selected = {"label": context.selection.label} if context.selection else None
+        result.service_search = diagnosis_service_terms(context.latest_report, selected, result.hazards)
     notice = context.safety_notice or " ".join(HAZARD_NOTICES[item] for item in result.hazards)
     return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts))
 
@@ -354,34 +363,10 @@ def _hazard_result(
     )
 
 
-def _lighting_assessment(context: RepairContext) -> RepairResult | None:
-    if context.hazards or context.question.intent == "repair" or not light_failure(context.latest_report):
-        return None
-    result = RepairResult(
-        issue_area="조명", problem_summary=_summary(context, "조명"), observations=context.observations,
-        risk_level="unknown", difficulty="unknown", recommended_action="needs_more_info", limitations=[_LIMITED],
-        safe_checks=["이미 본 증상만 알려 주세요. 상태 확인을 위해 전등이나 차단기를 조작할 필요는 없습니다."],
-        stop_conditions=["탄 냄새, 스파크, 과열 또는 조명 주변의 물기가 있었다면 해당 조명에 접근하지 말고 전기 안전 점검을 요청하세요."],
-    )
-    if context.selection is None:
-        result.clarification = issue_clarification(ClarificationDraft(
-            question="이미 관찰한 내용 중 어떤 상황이었나요? 위험 징후가 있었다면 그 항목을 먼저 선택해 주세요.",
-            options=[ChoiceDraft(value=value, label=label) for value, label in _LIGHT_CHOICES],
-        ), context.user_turns)
-        return result
-    result.analysis_status = "limited"
-    if cause := _LIGHT_CAUSES.get(context.selection.value):
-        result.possible_causes = [PossibleCause(name=cause[0], reason=cause[1], unverified=cause[2])]
-    result.professional_checks = ["증상이 지속되면 이미 확인한 범위와 발생 시점을 관리 주체나 전기 전문가에게 알려 주세요."]
-    result.limitations.append("이 정보만으로 실제 원인이나 수리 범위를 확정하기 어렵습니다.")
-    return result
-
-
 def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> Clarification | None:
-    if context.selection:
-        return None
-    stated_location = bool(_STATED_LOCATION.search(context.latest_report))
-    stated_time = bool(_STATED_TIME.search(context.latest_report))
+    known = " ".join(context.observations)
+    stated_location = bool(_STATED_LOCATION.search(known))
+    stated_time = bool(_STATED_TIME.search(known))
     if context.needs_issue_area:
         draft = ClarificationDraft(
             question="문제가 생긴 설비나 시설을 어느 범위에서 확인하셨나요?",
@@ -417,6 +402,8 @@ def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> 
             photo_requested=draft.photo_requested if draft else False,
         )
     if not draft or not public_text(draft.question, passive=True):
+        return None
+    if context.selection and compact(draft.question) == compact(context.selection.question):
         return None
     if (_LOCATION_QUESTION.search(draft.question) and stated_location) or (_TIME_QUESTION.search(draft.question) and stated_time):
         return None
@@ -502,8 +489,6 @@ def _validate_repair(
             return result
         result.analysis_status = "limited"
         result.limitations.append("이미 알려주신 내용만으로 작업 범위를 정하기 어렵습니다.")
-        if context.selection and context.selection.value == "unknown":
-            return result
         result.recommended_action = "complex"
     if draft.recommended_action == "self_repair" and draft.risk_level == "low" and draft.guide and not context.needs_hinge_details:
         may_offer = context.question.intent == "repair" or context.selection is not None
@@ -557,7 +542,8 @@ def _attach_guide(
         tools.setdefault(kind.name if kind else compact(item), item)
     result.tools = [RepairItem(id=f"tool-{index}", name=item, image_ids=_image_ids(item, images, {"tool"}))
                     for index, item in enumerate(tools.values(), 1)]
-    result.parts = [RepairItem(id=f"part-{index}", name=item, image_ids=_image_ids(item, images, {"part"}))
+    result.parts = [RepairItem(id=f"part-{index}", name=item, image_ids=_image_ids(item, images, {"part"}),
+                               purchase_condition=part_purchase_condition(item, list(parts.values())))
                     for index, item in enumerate(parts.values(), 1)]
     sources = {source.id: source for source in result.sources}
     for index, step in enumerate(guide.steps, 1):
@@ -598,12 +584,14 @@ def _render_answer(result: RepairResult, notice: str, excerpts: dict[int, str]) 
         choices = "\n".join(f"- {item.label}" for item in question.options)
         sections.append(f"### 추가 확인\n{question.question}\n{choices}")
         if question.photo_requested:
-            sections.append("사진이 있다면 해당 부위의 상태를 설명해 주세요. 현재 채팅은 텍스트 분석을 지원합니다.")
+            sections.append("안전한 곳에서 이미 찍은 외관이나 제품 설명서 사진이 있으면 전문 A/S 사진 분석에 첨부할 수 있습니다.")
     if result.repair_steps:
         sections.append(_CONDITIONAL)
         for heading, items in (("공구", result.tools), ("부품", result.parts)):
             if items:
-                sections.append(f"**{heading}** — " + ", ".join(item.name for item in items))
+                sections.append(f"**{heading}** — " + ", ".join(
+                    f"{item.name} ({item.purchase_condition})" if item.purchase_condition else item.name for item in items
+                ))
         sections.append("### 수리 방법\n" + "\n".join(
             f"{index}. **{step.title}** — {step.description}\n   주의: {step.precautions}\n   완료 확인: {step.completion_check}"
             for index, step in enumerate(result.repair_steps, 1)
