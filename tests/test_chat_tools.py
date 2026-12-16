@@ -2,7 +2,7 @@ import json
 import unittest
 from datetime import datetime
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -12,7 +12,7 @@ from app.main import app
 from app.news import parse_official_press
 from app.news_http import PublicNewsClient
 from app.product_catalog import RETAIL_TRADES, retail_trades
-from app.repair_followup import issue_clarification
+from app.repair_followup import issue_clarification, issue_review_state, read_review_state
 from app.repair_schema import ChoiceDraft, ClarificationDraft
 from app.schemas import SearchSource
 from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
@@ -50,6 +50,8 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(PublicNewsClient, "fetch", return_value=None))
         self.transport_log = []
         self.news_queries = []
+        self.image_hits = []
+        self.image_queries = []
         self.model_calls = []
         self.trade_choice = None
         self.home_owner = _USER_A
@@ -110,6 +112,9 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json=[{"id": str(HOME), "user_id": self.home_owner, "is_default": True,
                                              "latitude": 35.22, "longitude": 129.22}])
         if host == "searx.test":
+            if params["categories"] == "images":
+                self.image_queries.append(params["q"])
+                return httpx.Response(200, json={"results": self.image_hits, "unresponsive_engines": []})
             self.news_queries.append(params)
             if self.news_failure:
                 return httpx.Response(self.news_failure)
@@ -556,3 +561,108 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         })).raise_for_status().json()["repair_result"]
         self.assertFalse(response["repair_steps"])
         self.assertIn("전원 차단", response["clarification"]["question"])
+
+    async def test_reviewed_light_photo_followup_filters_metadata_and_revokes_on_new_warning(self):
+        self.settings.image_search_enabled = True
+        self.image_hits = [
+            {"title": "전기차 라이트 장착 교체형 전구 소켓", "url": "https://www.ikea.com/car",
+             "img_src": "https://cdn.example.com/car.jpg", "content": "차량 라이트 전구 장착"},
+            {"title": "교체형 전구 장착 매뉴얼", "url": "https://blog.example.net/manual",
+             "img_src": "https://cdn.example.com/blog.jpg", "content": "교체형 전구 장착"},
+            {"title": "교체형 전구 장착", "url": "https://www.ikea.com/lighting/guide",
+             "img_src": "https://cdn.example.com/bulb.jpg", "content": "외부 교체형 전구 장착"},
+        ]
+        room = str(uuid4())
+        turns = []
+
+        async def turn(question, **opts):
+            return (await self.http.post("/api/v1/chat", json={
+                "messages": [*turns, {"role": "user", "content": question}], "web_search": "off",
+                "conversation_id": room, **opts,
+            })).raise_for_status()
+
+        card = None
+        for choice in ("", "single_light_failure", "screw_bulb", "bulb_conditions_confirmed"):
+            payload = {}
+            question = "주방 전등이 안 켜져"
+            if choice:
+                option = next(option for option in card["options"] if option["value"] == choice)
+                question = option["label"]
+                payload["clarification_answer"] = {"question_id": card["id"], "option_id": option["id"]}
+            result = (await turn(question, **payload)).json()
+            turns.extend([{"role": "user", "content": question}, {"role": "assistant", "content": result["answer"]}])
+            card = result["repair_result"]["clarification"]
+        token = result["repair_context_token"]
+        self.assertTrue(token)
+        without_state = (await turn("사진도 보여줘", conversation_id=str(uuid4()), repair_context_token=token)).json()
+        self.assertFalse(without_state["images"] or without_state["repair_result"]["repair_steps"])
+        self.assertTrue(without_state["repair_result"]["clarification"])
+        legacy_messages = [*turns, {"role": "user", "content": "사진도 보여줘"}]
+
+        async def confirm_without_room(card):
+            choice = next(option for option in card["options"] if option["value"] == "bulb_conditions_confirmed")
+            return await self.http.post("/api/v1/chat", json={
+                "messages": [*legacy_messages, {"role": "user", "content": choice["label"]}],
+                "clarification_answer": {"question_id": card["id"], "option_id": choice["id"]},
+                "web_search": "off",
+            })
+
+        replay = await confirm_without_room(without_state["repair_result"]["clarification"])
+        self.assertEqual(replay.status_code, 422)
+        legacy = (await self.http.post("/api/v1/chat", json={"messages": legacy_messages})).raise_for_status().json()
+        legacy_reply = (await confirm_without_room(legacy["repair_result"]["clarification"])).raise_for_status().json()
+        self.assertEqual(legacy_reply["repair_result"]["procedure_status"], "reviewed")
+        self.assertTrue(legacy_reply["images"])
+        *deltas, done = [json.loads(line) for line in (await turn("이것도 사진이랑 같이 알려줘",
+                                          repair_context_token=token, stream=True)).text.splitlines()]
+        self.assertEqual(done["answer"], "".join(event["content"] for event in deltas))
+        self.assertEqual([step["step_id"] for step in done["repair_result"]["repair_steps"]],
+                         [step["step_id"] for step in result["repair_result"]["repair_steps"]])
+        self.assertEqual(done["image_queries"], ["교체형 전구 장착"])
+        self.assertEqual({item["content_verification"] for item in done["images"]}, {"reviewed", "not_checked"})
+        self.assertNotIn("car.jpg", str(done["images"]))
+        self.assertNotIn("blog.jpg", str(done["images"]))
+        compatibility, = [step for step in done["repair_result"]["repair_steps"] if step["phase"] == "compatibility"]
+        self.assertTrue(compatibility["image_ids"])
+        turns.extend([{"role": "user", "content": "이것도 사진이랑 같이 알려줘"},
+                      {"role": "assistant", "content": done["answer"]}])
+        renewed = done["repair_context_token"]
+        danger = (await turn("이것도 사진이랑 같이 알려줘. 탄 냄새가 나요", repair_context_token=renewed)).json()
+        self.assertEqual(danger["done_reason"], "observed_safety")
+        self.assertIsNone(danger["repair_context_token"])
+        after = (await turn("사진도 보여줘", repair_context_token=renewed)).json()
+        self.assertFalse(after["images"] or after["repair_result"]["repair_steps"])
+        self.assertFalse(self.model_calls)
+
+    async def test_followups_reuse_reviewed_tools_public_weather_geography_and_material_operands(self):
+        async def follow(previous, question):
+            return (await self.http.post("/api/v1/chat", json={"messages": [
+                {"role": "user", "content": previous}, {"role": "user", "content": question},
+            ], "web_search": "off"})).raise_for_status().json()
+
+        tools = await follow("방문 손잡이 교체 방법 알려줘", "필요한 공구는?")
+        self.assertEqual([item["name"] for item in tools["repair_result"]["tools"]], ["십자 드라이버"])
+        self.assertFalse(tools["repair_result"]["repair_steps"])
+        weather = await follow("오늘 부산 날씨 알려줘", "그럼 내일은?")
+        self.assertEqual(weather["tools"]["weather"]["requested_start_date"], "2026-12-11")
+        self.assertEqual(weather["tools"]["followup"]["subject"], "부산")
+        material = await follow("10평에 600각 타일 여유분 5%, 몇 장 필요해?", "여유분 15%로 다시 계산해줘")
+        self.assertEqual(material["tools"]["calculations"][0]["values"]["quantity"], 106)
+        self.assertFalse(self.model_calls)
+        different = await follow("방문 손잡이 교체 방법 알려줘", "일체형 PC의 종류를 알려줘")
+        self.assertIsNone(different["repair_result"])
+        self.assertIsNone(different["tools"]["followup"])
+
+    async def test_review_state_is_bound_to_account_room_history_and_expiration(self):
+        room, owner = uuid4(), uuid4()
+        turns = ["교체형 전구", "확인했습니다"]
+        with patch("app.repair_followup.time", return_value=10000) as clock:
+            token = issue_review_state(room, owner, turns, guide_id="user_replaceable_bulb",
+                                       fixture="screw_bulb", scope="single_light_failure", flicker=False)
+            self.assertIsNotNone(read_review_state(token, room, owner, turns))
+            self.assertIsNone(read_review_state(token, room, uuid4(), turns))
+            self.assertIsNone(read_review_state(token, uuid4(), owner, turns))
+            self.assertIsNone(read_review_state(token, room, owner, turns + ["다른 질문"]))
+            self.assertIsNone(read_review_state(token[:-2] + "xx", room, owner, turns))
+            clock.return_value = 11800
+            self.assertIsNone(read_review_state(token, room, owner, turns))

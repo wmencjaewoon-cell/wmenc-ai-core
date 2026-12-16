@@ -1,0 +1,54 @@
+import re
+from dataclasses import dataclass
+from urllib.parse import urlencode
+
+
+@dataclass(frozen=True, slots=True)
+class Merchant:
+    name: str
+    aliases: re.Pattern[str]
+    domains: tuple[str, ...]
+    search_page: tuple[str, str] | None = None
+
+
+MERCHANTS = {
+    key: Merchant(name, re.compile(aliases, re.I), domains, search_page)
+    for key, name, aliases, domains, search_page in (
+        ("coupang", "쿠팡", r"쿠팡|\bcoupang\b", ("coupang.com",), ("https://www.coupang.com/np/search", "q")),
+        ("naver", "네이버 쇼핑", r"네이버\s*(?:쇼핑|스마트\s*스토어|플러스\s*스토어)|스마트\s*스토어",
+         ("smartstore.naver.com", "brand.naver.com", "search.shopping.naver.com", "shopping.naver.com", "shopping.live.naver.com"),
+         ("https://search.shopping.naver.com/ns/search", "query")),
+        ("gmarket", "G마켓", r"G\s*마켓|지마켓|\bgmarket\b", ("gmarket.co.kr",),
+         ("https://www.gmarket.co.kr/n/search", "keyword")),
+        ("auction", "옥션", r"옥션|\bauction\b", ("auction.co.kr",), ("https://browse.auction.co.kr/search", "keyword")),
+        ("11st", "11번가", r"11\s*번가|십일번가|\b11st\b", ("11st.co.kr",),
+         ("https://search.11st.co.kr/MW/search", "searchKeyword")),
+        ("daiso", "다이소몰", r"다이소(?:몰)?", ("daisomall.co.kr",), None),
+        ("danawa", "다나와", r"다나와|\bdanawa\b", ("danawa.com",), ("https://search.danawa.com/dsearch.php", "query")),
+        ("hanssem", "한샘몰", r"한샘몰", ("hanssem.com",), None),
+        ("royal", "로얄앤코", r"로얄앤코", ("iroyalbath.com",), None),
+        ("dr_piel", "닥터피엘", r"닥터피엘", ("dr-piel.com",), None),
+    )
+}
+
+MAIN_MARKETPLACES = ("coupang", "naver", "gmarket", "auction", "11st", "daiso")
+
+
+def requested_merchant(text: str) -> str | None:
+    for key, merchant in MERCHANTS.items():
+        if match := merchant.aliases.search(text):
+            if key in MAIN_MARKETPLACES or key in {"danawa", "hanssem"}:
+                return key
+            if re.match(r"\s*(?:에서|몰|공식\s*홈페이지)", text[match.end():]):
+                return key
+    return None
+
+
+def merchant_for_host(host: str) -> str | None:
+    return next((key for key, merchant in MERCHANTS.items()
+                 if any(host == domain or host.endswith("." + domain) for domain in merchant.domains)), None)
+
+
+def merchant_search_url(key: str, terms: str) -> str | None:
+    page = MERCHANTS[key].search_page
+    return f"{page[0]}?{urlencode({page[1]: terms})}" if page else None

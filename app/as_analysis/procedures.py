@@ -2,7 +2,7 @@ import logging
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.lighting import lighting_assessment
@@ -28,9 +28,12 @@ class ReviewedProcedure:
     report: dict
     trace: AnalysisTrace
     assessment: RepairResult | None = None
+    fixture: str | None = None
 
 
-def select_procedure(context: RepairContext, guides: ReviewedGuides, model: str) -> ReviewedProcedure | None:
+def select_procedure(
+    context: RepairContext, guides: ReviewedGuides, model: str, *, previous_guide: str | None = None,
+) -> ReviewedProcedure | None:
     question = context.question
     if context.hazards or _NONSTANDARD.search(question.text):
         return None
@@ -52,7 +55,8 @@ def select_procedure(context: RepairContext, guides: ReviewedGuides, model: str)
             return None
         target = matching[0]
     for guide in guides.guides:
-        if (not guide.general_procedure or guide.required_confirmation != confirmation
+        if ((previous_guide is not None and guide.id != previous_guide)
+                or not guide.general_procedure or guide.required_confirmation != confirmation
                 or guide.target_id != target.id or guide.operation != "replace"):
             continue
         scope = [{"target": target.name, "operation": guide.operation}]
@@ -74,7 +78,7 @@ def select_procedure(context: RepairContext, guides: ReviewedGuides, model: str)
             logger.info("reviewed_procedure_invalid guide_id=%s code=%s step=%s", guide.id, error.code, error.step)
             continue
         if report["recommended_action"] == "self_repair" and not report["hazards"] and trace.steps:
-            return ReviewedProcedure(guide, report, trace, assessment)
+            return ReviewedProcedure(guide, report, trace, assessment, context.lighting.fixture if context.lighting else None)
     return None
 
 
@@ -82,8 +86,11 @@ async def complete_procedure(
     procedure: ReviewedProcedure, guides: ReviewedGuides, searxng: SearXNGClient, *, include_images: bool,
 ) -> RepairCompletion:
     guide, report, trace = procedure.guide, procedure.report, procedure.trace
-    visuals = await build_visuals(uuid4(), report, trace, guides, searxng, include_images=include_images,
-                                  allow_search=not guide.images and guide.required_confirmation is None)
+    picture_scope = not guide.required_confirmation or procedure.fixture == "screw_bulb"
+    visuals = await build_visuals(
+        uuid5(NAMESPACE_URL, guide.id), report, trace, guides, searxng, include_images=include_images and picture_scope,
+        allow_search=not guide.images or bool(guide.required_confirmation), reviewed_step_search=True,
+    )
     target = TARGET_BY_ID[guide.target_id]
     sources = [RepairSource(id=1, title=f"{target.name} 제조사 안내", url=guide.source_url)] if guide.source_url else []
     steps = [RepairStep(
@@ -101,11 +108,22 @@ async def complete_procedure(
     part_names = [item.name for item in result.parts]
     for part in result.parts:
         part.purchase_condition = part_purchase_condition(part.name, part_names)
+    has_matches = any(asset.verification_status == "metadata_matched" for asset in visuals.images)
+    unsuccessful = [query.status for query in visuals.searches if query.status != "success"]
+    if not visuals.searches:
+        status = "skipped"
+    elif visuals.images:
+        status = "partial" if unsuccessful or any(not query.linked_count for query in visuals.searches) else "success"
+    elif all(query.status == "searxng_timeout" for query in visuals.searches):
+        status = "timeout"
+    elif all(query.status == "searxng_unavailable" for query in visuals.searches):
+        status = "unavailable"
+    else:
+        status = "no_results"
     images = ImageSearchMetadata(
-        image_search_used=any(asset.verification_status == "metadata_matched" for asset in visuals.images),
-        image_search_status=("partial" if any(query.status != "success" for query in visuals.searches) else "success")
-        if visuals.searches else "skipped",
+        image_search_used=has_matches, image_search_status=status,
         image_queries=[query.query for query in visuals.searches],
+        image_search_checks=[query.model_dump() for query in visuals.searches],
         images=[ImageResult(
             id=asset.id, title=asset.description, description=asset.description, image_url=asset.image_url,
             source_url=asset.source_url, source_domain=urlsplit(asset.source_url).hostname,

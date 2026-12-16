@@ -1,8 +1,10 @@
 import re
 from datetime import datetime, timezone
+from fractions import Fraction
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from app.product_catalog import ProductKind, _BRANDS, _SPEC
+from app.product_catalog import ProductCriteria, _BRANDS, specification_role, specifications_in
+from app.product_merchants import MERCHANTS, merchant_for_host
 from app.product_schema import ProductResult
 from app.search_results import clean_text, public_url, url_key
 
@@ -13,7 +15,8 @@ _MERCHANTS = {
     "dr-piel.com": "닥터피엘", "bareun-soo.com": "바른생활수", "369shop.co.kr": "369리빙",
     "jojomall.co.kr": "조조몰", "toolnshop.kr": "툴앤샵", "iveranda.com": "아이베란다",
     "chulmin.co.kr": "철물의민족", "metal-corea.com": "철물코리아", "chulmoolstore.co.kr": "철물스토어",
-    "navimro.com": "나비엠알오", "smartstore.naver.com": "네이버 스마트스토어", "shoppinghow.kakao.com": "카카오 쇼핑하우",
+    "navimro.com": "나비엠알오", "smartstore.naver.com": "네이버 스마트스토어", "brand.naver.com": "네이버 브랜드스토어",
+    "shoppinghow.kakao.com": "카카오 쇼핑하우",
     "chungnyuntiletools.com": "씨앤공구", "kcjmall.com": "KCJ몰", "shop.wisely.store": "와이즐리",
 }
 _EXCLUDED_HOSTS = ("blog.naver.com", "tistory.com", "youtube.com", "youtu.be", "wikipedia.org", "clien.net", "kin.naver.com")
@@ -33,6 +36,9 @@ _OTHER_HOSE_USE = re.compile(
     r"세차|정원(?:용)?|원예|급수릴|호스\s*릴|고압\s*세척|분무기|관수|농업용|세탁기\s*(?:급수|배수)|car wash|garden hose",
     re.I,
 )
+_METRIC = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m|밀리미터|센티미터|미터)$")
+_METRES = {"mm": 1000, "밀리미터": 1000, "cm": 100, "센티미터": 100, "m": 1, "미터": 1}
+_PRICE_TITLE = re.compile(r"\|\s*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s*원\s*$")
 
 
 def product_url(value: object) -> str | None:
@@ -52,6 +58,8 @@ def _seller(host: str) -> tuple[str, str]:
     for domain, name in _MERCHANTS.items():
         if host == domain or host.endswith("." + domain):
             return domain, name
+    if key := merchant_for_host(host):
+        return MERCHANTS[key].domains[0], MERCHANTS[key].name
     return host.removeprefix("www."), host
 
 
@@ -61,7 +69,8 @@ def _page_type(url: str, title: str, content: str, host: str, domain: str):
     params = {key.casefold(): value for key, value in parse_qsl(parsed.query)}
     if _NON_STORE.search(path) or "진열안함" in path or any(host == value or host.endswith("." + value) for value in _EXCLUDED_HOSTS):
         return None
-    if host == "prod.danawa.com" and params.get("pcode", "").isdigit():
+    if ((host == "prod.danawa.com" and params.get("pcode", "").isdigit())
+            or (merchant_for_host(host) == "naver" and re.search(r"/catalog/\d+(?:/|$)", path))):
         return "comparison_page"
     if (host.startswith("search.") and domain in _MERCHANTS) or _LIST.search(path) or _LIST.search(title):
         return "search_page" if domain in _MERCHANTS or _SALE.search(content) else None
@@ -84,15 +93,32 @@ def product_key(item: ProductResult):
 
 
 def _spec_tokens(text: str) -> set[str]:
-    return {re.sub(r"\s+", "", m.group().casefold()).replace("밀리미터", "mm").replace("인치", '"').replace("″", '"')
-            for m in _SPEC.finditer(text)}
+    return {re.sub(r"\s+", "", spec.casefold()).replace("밀리미터", "mm").replace("인치", '"').replace("″", '"')
+            for spec in specifications_in(text)}
 
 
-def rank_products(items: list[object], kind: ProductKind, query: str) -> list[ProductResult]:
+def _comparable(spec: str) -> str | Fraction:
+    if match := _METRIC.fullmatch(spec):
+        return Fraction(match[1]) / _METRES[match[2]]
+    return spec
+
+
+def _spec_matches(request: ProductCriteria, requested: set[str], indexed: set[str]) -> tuple[bool, bool]:
+    confirmed = []
+    for spec in requested:
+        bounds = {_comparable(value) for value in indexed
+                  if specification_role(value, request.kind) == specification_role(spec, request.kind)}
+        if bounds and _comparable(spec) not in bounds:
+            return False, False
+        confirmed.append(bool(bounds))
+    return True, all(confirmed)
+
+
+def rank_products(items: list[object], request: ProductCriteria) -> list[ProductResult]:
     found = []
     retrieved = datetime.now(timezone.utc)
-    requested_specs = _spec_tokens(query)
-    requested_brand = _BRANDS.search(query)
+    kind = request.kind
+    requested_specs = _spec_tokens(" ".join(request.specs))
     for raw in items:
         if not isinstance(raw, dict):
             continue
@@ -111,6 +137,9 @@ def rank_products(items: list[object], kind: ProductKind, query: str) -> list[Pr
         ):
             continue
         host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        merchant_id = merchant_for_host(host)
+        if request.merchant and request.merchant != merchant_id:
+            continue
         domain, merchant = _seller(host)
         link_type = _page_type(url, title, content, host, domain)
         if link_type is None:
@@ -119,30 +148,50 @@ def rank_products(items: list[object], kind: ProductKind, query: str) -> list[Pr
         brand = clean_text(raw.get("brand"), 60) or (
             indexed_brand.group() if indexed_brand and indexed_brand.group() != "다이소" else None
         )
-        brand_match = requested_brand is None or requested_brand.group().casefold() in (f"{title} {brand or ''}").casefold()
-        if not brand_match:
+        if request.brand and request.brand.casefold() not in f"{title} {brand or ''}".casefold():
             continue
         specs = _spec_tokens(title) if link_type == "product_page" else set()
-        if requested_specs and specs and not requested_specs.intersection(specs):
+        eligible, matched = _spec_matches(request, requested_specs, specs)
+        if not eligible:
             continue
         price = _PRICE.search(content) if link_type == "product_page" and not re.search(r"배송비|최저가|쿠폰|할인\s*적용", content) else None
+        if price is None and link_type == "product_page" and host == "prdm.daisomall.co.kr":
+            price = _PRICE_TITLE.search(title)
         image = (product_url(raw.get("image_url")) or product_url(raw.get("img_src")) or product_url(raw.get("thumbnail")))
         found.append(ProductResult(
-            id=1, title=title, brand=brand, merchant=merchant, source_url=url,
+            id=1, title=title, brand=brand, merchant=merchant, merchant_id=merchant_id, source_url=url,
             product_url=url if link_type == "product_page" else None,
             image_url=image if link_type == "product_page" else None, description=content or None,
             price=int(price.group(1).replace(",", "")) if price else None,
             currency="KRW" if price else None, price_basis="search_snippet" if price else None,
             specifications={"indexed_title": ", ".join(sorted(specs))} if specs else None,
-            specification_match=("matched_in_search_metadata" if requested_specs <= specs else "unconfirmed")
+            specification_match=("matched_in_search_metadata" if matched else "unconfirmed")
             if requested_specs else "not_requested",
             engine=clean_text(raw.get("engine"), 80) or None, retrieved_at=retrieved, link_type=link_type,
         ))
-    ordered = sorted(found, key=lambda item: (
-        {"product_page": 0, "comparison_page": 1, "search_page": 2}[item.link_type],
-        item.specification_match == "unconfirmed",
+    return order_products(found, request.price_order)
+
+
+def order_products(items: list[ProductResult], price_order: bool = False) -> list[ProductResult]:
+    def tier(item: ProductResult) -> tuple[int, bool, bool]:
+        return (
+            {"product_page": 0, "comparison_page": 1, "search_page": 2}[item.link_type],
+            item.specification_match == "unconfirmed", price_order and item.price is None,
+        )
+
+    ordered = sorted(items, key=lambda item: (
+        tier(item), (item.price or 0) if price_order else 0,
+        not price_order and item.merchant_id not in {"coupang", "naver"}, item.image_url is None,
     ))
     unique = {}
     for item in ordered:
         unique.setdefault(product_key(item), item)
-    return list(unique.values())
+    if price_order:
+        return list(unique.values())
+    seen = {}
+    ranked = []
+    for item in unique.values():
+        key = (tier(item), item.merchant_id or item.merchant)
+        ranked.append((key[0], seen.get(key, 0), item))
+        seen[key] = seen.get(key, 0) + 1
+    return [item for _, _, item in sorted(ranked, key=lambda row: row[:2])]

@@ -52,7 +52,7 @@ Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버�
 
 | 메서드 및 경로 | 입력 | 출력 |
 | --- | --- | --- |
-| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드와 선택적인 `location`, `home_id`, `nearby_radius_m` | JSON 또는 NDJSON. 최종 응답에 `answer`, `display_answer`와 구조화된 결과 포함 |
+| `POST /api/v1/web/chat` | 기존 `messages`, `stream`, 검색 모드, 위치 필드 및 선택적인 `conversation_id`, `repair_context_token` | JSON 또는 NDJSON. 최종 응답에 `answer`, `display_answer`와 구조화된 결과 포함 |
 | `POST /api/v1/web/as/analyze` | `description`, 선택적인 `categories`, `symptoms`, `include_images`, `clarification_answer` | `WebAnalysisResult` |
 | `POST /api/v1/web/as/analyze-media` | `multipart/form-data`의 `payload` JSON 문자열과 반복 `files` | 같은 `WebAnalysisResult`. 사진 최대 5장·각 10MB, 동영상 1개·30MB·60초 |
 | `GET /api/v1/web/search/web?query=…` | 공개 웹 검색어 | 웹 결과, 검색 상태, 실패한 검색 엔진 |
@@ -90,6 +90,8 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 | `tools.runs[]` | 실제 실행한 도구 이름, 상태, 밀리초 단위 소요 시간 |
 | `tools.section_order[]` | 수리와 구매처를 함께 요청한 경우 카드 표시 순서. `repair`, `nearby` 사용 |
 | `products`, `product_groups`, `product_search_status` | 기존 온라인 구매 후보, 공구·부품 연결과 검색 상태 |
+| `product_attempts[]`, `merchant_search_links[]` | 실행한 검색어·판매처·결과 집계와 별도로 제공하는 공식 판매처 검색 페이지 |
+| `tools.followup` | 후속 요청의 `action`, 해결 상태 `status`, 선택적으로 확인된 `subject` |
 | `repair_result.procedure_status` | `reviewed`는 검토 가이드, `validated`는 검증된 생성 안내, `validation_failed`는 안전한 절차 검증 실패 |
 | `repair_result.applicability`, `validation_failure_codes` | 가이드 사용 조건과 실패한 서버 검증의 코드 |
 | `repair_result.cause_certainty`, `risk_level`, `difficulty` | 원인 후보의 확실성, 위험도, 작업 난이도를 별도로 표시 |
@@ -106,6 +108,29 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 텍스트 진단에 `repair_result.clarification`이 오면 현재 질문과 최대 6개 선택지를 표시합니다. 선택 시 전체 이전 사용자 메시지를 순서대로 보존하고 선택 문구를 새 사용자 메시지로 추가합니다. 새 요청의 `clarification_answer`에는 현재 카드의 `id`를 `question_id`로, 방금 선택한 `options[].id`를 `option_id`로 전송합니다. 유형과 조건을 차례로 묻는 경우 매 응답의 새 카드로 이 흐름을 반복합니다. 오래된 카드의 토큰은 이어진 대화의 새 카드에서 사용할 수 없습니다. `photo_requested`에는 전문 A/S 사진 분석으로 이어지는 선택을 제공할 수 있습니다.
 
 조명 증상에서 `cause_certainty: "possible"`은 원인 후보가 있다는 뜻입니다. `risk_level`과 `difficulty`가 `unknown`이면 미확인으로 표시합니다. 확인된 전원 차단·안전한 접근·제조사 허용·위험 징후 없음에 해당하는 교체형 광원에는 `procedure_status: "reviewed"`와 적용 조건이 옵니다. 위험 대응은 `done_reason: "observed_safety"`와 첫 안전 안내로 먼저 도착할 수 있습니다. 안전 문구와 작업 중단 조건은 한 번씩 표시합니다.
+
+### 현재 대화의 후속 요청
+
+메시지의 최근 사용자 요청을 기준으로 상품, 검토 수리 대상, 공개 날씨 지역과 자재 계산 입력을 찾습니다. `tools.followup.status: "clarification_required"`와 `done_reason: "context_required"`가 오면 필요한 대상을 묻는 `answer`를 표시합니다. 사용자가 명시한 새 주제는 새 요청으로 처리합니다. 전등 사진 후속 요청에는 검토 가이드의 같은 `repair_steps[].step_id`를 사용할 수 있습니다.
+
+안전 확인을 마친 검토 조명 가이드를 이어 쓰려면 처음 추가 질문을 요청할 때부터 대화방에서 일관된 UUID를 `conversation_id`로 전달합니다. 가이드 응답의 `repair_context_token`은 다음 요청에 전체 이전 사용자 메시지와 함께 보냅니다. 새 토큰이 오면 그 토큰으로 교체하고, 응답에서 생략되거나 `null`이면 현재 토큰을 제거합니다. 선택지와 검토 가이드 토큰을 인증 계정, 대화 UUID와 이전 사용자 메시지에 묶습니다. 가이드 토큰 발급 후 30분이 지나거나 Core가 재시작되거나 위험 징후가 보고되면 새로 안전을 확인합니다. UI에서는 현재 대화의 메모리에서만 보관합니다. 기존 요청 형식에서도 안전 조건을 다시 확인하면 보류했던 사진 요청을 이어갑니다.
+
+```ts
+const request = {
+  messages: [...history, { role: 'user', content: '사진도 보여줘' }],
+  conversation_id: conversationId,
+  repair_context_token: lastResult.repair_context_token ?? undefined,
+  stream: true,
+}
+```
+
+이미지 검색 검증 집계는 `image_search_checks[]`의 `query`, `result_count`, `linked_count`, `status`에 있습니다. `content_verification: "reviewed"`는 내용을 확인한 제조사 예시이며 `"not_checked"`는 단계에 맞는 출처·제목·설명 메타데이터를 확인했다는 뜻입니다. 각 사진을 해당 `repair_steps[].image_ids`로 연결합니다. 제조사 예시 이미지는 사용 중인 설비의 모델이나 규격 판정에 사용하지 않습니다.
+
+### 온라인 판매처 후속 검색
+
+`쿠팡에서 찾아줘`, `1.5m짜리로 찾아줘`, `더 저렴한 제품은?` 같은 요청은 같은 대화의 상품과 기존 검색 조건을 사용합니다. `products[].merchant_id`는 판매처 식별자입니다. `product_queries`와 `product_attempts[]`는 실제 요청한 검색어와 단계별 결과를 제공합니다. `product_price_order: true`일 때는 검색에서 확인한 가격만 비교에 사용하며 배송비와 옵션별 가격은 판매 페이지에서 확인해야 합니다.
+
+`product_page`에는 상품 상세 주소 `product_url`이 있습니다. 검색 페이지와 가격 비교 페이지는 각각 `search_page`, `comparison_page`이며 `source_url`을 사용합니다. 개별 상세 링크를 찾지 못한 판매처의 공식 검색 페이지는 `merchant_search_links`에 별도로 담습니다. 이 배열은 상품 수, 가격, 재고 집계에서 제외합니다. 이전 웹 화면에서도 `display_answer`로 공식 검색 링크 안내를 볼 수 있습니다.
 
 ### 단기·중기 날씨 표시
 
@@ -132,7 +157,9 @@ const markdown = result.display_answer ?? legacyMarkdown(result.answer)
 
 ### 채팅 진단 표시
 
-`diagnostics`는 Supabase 인증을 완료한 계정이 `WM_AI_WEB_TEST_USER_IDS`에 포함된 경우 JSON과 NDJSON `done`에 나타납니다. 전체 사용자 모드에서도 상세 진단은 같은 UUID 목록으로 제어합니다. `elapsed_ms`는 Core 처리 시간, `model_calls`와 `model_elapsed_ms`는 실제 Ollama 호출 수와 소요 시간입니다. `tools`는 도구별 상태와 시간, `news_articles`는 반환 기사 수, `engine_failures`는 검색 엔진별 분류와 확인 가능한 HTTP 상태, `weather_issues`와 `weather_cache`는 기상청 오류와 캐시 통계입니다. `completion_status`와 `done_reason`은 채팅 공통 필드와 같습니다. 인증과 사용량 제한 등 HTTP 오류 및 NDJSON `error`는 기존 오류 형식을 사용합니다.
+`diagnostics`는 Supabase 인증을 완료한 계정이 `WM_AI_WEB_TEST_USER_IDS`에 포함된 경우 JSON과 NDJSON `done`에 나타납니다. 전체 사용자 모드에서도 상세 진단은 같은 UUID 목록으로 제어합니다. `elapsed_ms`는 Core 처리 시간, `model_calls`와 `model_elapsed_ms`는 실제 Ollama 호출 수와 소요 시간입니다. `input_tokens`와 `output_tokens`는 Ollama가 수치를 반환한 호출의 합계입니다. `num_ctx`, `num_predict`는 마지막 호출의 한도, `model_done_reason`은 Ollama가 반환한 종료 사유입니다. 모델 미호출이나 중간 취소로 수치를 얻지 못하면 해당 값은 `null`입니다.
+
+`tools`는 도구별 상태와 시간, `news_articles`는 반환 기사 수, `engine_failures`는 엔진별 분류와 확인 가능한 HTTP 상태, `weather_issues`와 `weather_cache`는 기상청 오류와 캐시 통계입니다. `completion_status`와 `done_reason`은 Core의 채팅 공통 필드입니다. 인증과 사용량 제한 등 HTTP 오류 및 NDJSON `error`는 기존 형식을 사용합니다.
 
 ### 계산과 미완료 응답 표시
 

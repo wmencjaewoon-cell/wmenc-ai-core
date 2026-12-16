@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.as_analysis.diagnostics import AnalysisTrace, ValidatedStep
 from app.as_analysis.repair_validation import HAZARDOUS_TARGET, contains_unsafe_work
-from app.as_analysis.reviewed_guides import AssetKind, ReviewedGuides, public_https
+from app.as_analysis.reviewed_guides import AssetKind, ReviewedGuide, ReviewedGuides, public_https
 from app.as_analysis.targets import TARGET_BY_ID, compact, mentions_target
 from app.errors import ApiError
 from app.product_catalog import ProductKind, product_kind
@@ -22,6 +22,14 @@ from app.searxng import SearXNGClient
 
 _ACTIONS = {"adjust": ("조정", "조임"), "clean": ("청소", "세척"), "restore": ("보수", "복구"), "replace": ("교체", "장착")}
 _GENERIC_TERMS = {"작업", "방법", "확인", "정상", "수리", "참고", "단계", "교체", "사용"}
+_BULB_MANUFACTURERS = frozenset({"ikea.com", "philips.com", "philips-hue.com", "signify.com", "ledvance.com", "osram.com"})
+_BULB_SUBJECT = re.compile(r"교체형\s*(?:전구|광원)|나사식\s*전구|전구\s*소켓|light\s*bulbs?|screw[- ](?:base|in)\s*bulbs?", re.I)
+_OTHER_BULB_USE = re.compile(r"전기차|차량|자동차|바이크|번호판|헤드라이트|연예|배선|전선|차단기|스위치|car|vehicle|headlight|wiring", re.I)
+_REVIEWED_PHASES = {
+    "compatibility": ("규격", "치수", "소켓", "호환", "specification", "fitting", "socket"),
+    "remove": ("분리", "탈거", "분해", "remove", "removal"),
+    "repair": ("장착", "연결", "끼우", "설치", "install", "fit", "insert", "교체"),
+}
 
 
 class SpecialistStep(ValidatedStep, ImageLinks):
@@ -63,6 +71,7 @@ class ImagePlan:
     step_words: frozenset[str] = field(default_factory=frozenset)
     product: ProductKind | None = None
     item: RepairItem | None = None
+    manufacturer_domains: frozenset[str] = frozenset()
 
     @property
     def query(self) -> str:
@@ -94,11 +103,47 @@ def _plans(visuals: RepairVisuals, trace: AnalysisTrace) -> list[ImagePlan]:
     return plans
 
 
+def _reviewed_plans(visuals: RepairVisuals, guide: ReviewedGuide) -> list[ImagePlan]:
+    target = TARGET_BY_ID[guide.target_id]
+    host = urlsplit(guide.source_url or "").hostname
+    manufacturer = frozenset({host}) if host else frozenset()
+    if guide.required_confirmation == "lighting_bulb":
+        manufacturer |= _BULB_MANUFACTURERS
+    if not manufacturer:
+        return []
+    plans = []
+    for step in visuals.steps:
+        if step.target_id != target.id or step.phase not in _REVIEWED_PHASES:
+            continue
+        if guide.required_confirmation and step.phase == "remove":
+            continue
+        phase = _REVIEWED_PHASES[step.phase]
+        subject = f"{target.name} 소켓" if guide.required_confirmation and step.phase == "compatibility" else target.name
+        detail = frozenset(re.findall(r"[가-힣A-Za-z]{2,}", step.title)) - _GENERIC_TERMS
+        plans.append(ImagePlan("repair_step", subject, (step.step_id,), target.id, phase, detail,
+                               manufacturer_domains=manufacturer))
+    return plans
+
+
 def _matches(plan: ImagePlan, image: ImageResult, trusted_domains: frozenset[str]) -> bool:
     if not image.source_url:
         return False
     text = f"{image.title or ''} {image.description or ''}"
     if contains_unsafe_work(text) or HAZARDOUS_TARGET.search(text):
+        return False
+    if plan.manufacturer_domains:
+        host = urlsplit(image.source_url).hostname or ""
+        if not any(host == domain or host.endswith("." + domain) for domain in plan.manufacturer_domains):
+            return False
+        title = text.casefold()
+        if plan.target_id == "replaceable_bulb":
+            return bool(_BULB_SUBJECT.search(text) and not _OTHER_BULB_USE.search(text)
+                        and any(word in title for word in plan.action_words if word != "교체"))
+        if target := TARGET_BY_ID.get(plan.target_id or ""):
+            named = mentions_target(text, target)
+            if target.id == "wood_door_handle":
+                named = named or bool(re.search(r"passage\s*(?:door\s*)?lever|door\s*(?:handle|lever)|방문\s*(?:레버|손잡이)", text, re.I))
+            return named and any(word in title for word in plan.action_words if word != "교체")
         return False
     if plan.product:
         return plan.product.aliases.search(text) is not None
@@ -113,7 +158,7 @@ def _matches(plan: ImagePlan, image: ImageResult, trusted_domains: frozenset[str
 
 async def build_visuals(
     test_id: UUID, report: dict, trace: AnalysisTrace, guides: ReviewedGuides, searxng: SearXNGClient, *, include_images: bool,
-    allow_search: bool = True,
+    allow_search: bool = True, reviewed_step_search: bool = False,
 ) -> RepairVisuals:
     visuals = RepairVisuals(
         steps=[SpecialistStep(**step.model_dump(), step_id=f"{test_id.hex}-{index}")
@@ -154,7 +199,8 @@ async def build_visuals(
     if not allow_search or not searxng.image_enabled:
         return visuals
 
-    plans = [plan for plan in _plans(visuals, trace) if not any(
+    candidates = _reviewed_plans(visuals, guide) if reviewed_step_search and guide else _plans(visuals, trace)
+    plans = [plan for plan in candidates if not any(
         image.kind == plan.kind and set(image.related_step_ids).intersection(plan.steps) for image in visuals.images
     )][:searxng.settings.image_search_max_queries]
 

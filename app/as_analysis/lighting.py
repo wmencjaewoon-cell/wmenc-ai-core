@@ -4,7 +4,7 @@ from typing import Literal
 
 from app.as_analysis.rules import detect_domain, light_failure, lighting_subject, observed_electrical_danger
 from app.product_catalog import wants_purchase
-from app.repair_followup import SelectedOption, issue_clarification
+from app.repair_followup import ReviewedState, SelectedOption, issue_clarification
 from app.repair_safety import public_text
 from app.repair_schema import ChoiceDraft, ClarificationDraft, PossibleCause, RepairResult
 
@@ -98,11 +98,11 @@ def _related(text: str) -> bool:
                 (light_failure(text) or _ONE.search(text) or _MANY.search(text) or _fixture(text) or _BULB_REQUEST.search(text)))
 
 
-def lighting_facts(turns: list[str], selection: SelectedOption | None) -> LightingFacts | None:
+def lighting_facts(turns: list[str], selection: SelectedOption | None, *, continuing: bool = False) -> LightingFacts | None:
     trusted = selection is not None and selection.flow == "lighting"
     value = selection.value if trusted else ""
     latest = turns[-1]
-    if selection is None and wants_purchase(latest) and not (light_failure(latest) or _BULB_REQUEST.search(latest)):
+    if not continuing and selection is None and wants_purchase(latest) and not (light_failure(latest) or _BULB_REQUEST.search(latest)):
         return None
     labels = dict((*_SCOPES, *_FIXTURES, *_SAFETY))
     selected_values = tuple(dict.fromkeys(
@@ -119,7 +119,7 @@ def lighting_facts(turns: list[str], selection: SelectedOption | None) -> Lighti
             break
         facts.insert(0, turn)
     previous_lighting = any(_related(turn) for turn in facts[:-1])
-    relevant = _related(latest) or (previous_lighting and (latest in labels.values() or bool(selected_values)
+    relevant = _related(latest) or (previous_lighting and (continuing or latest in labels.values() or bool(selected_values)
                 or observed_electrical_danger("전등 " + latest) or _UNSAFE_ACCESS.search(latest)
                 or _POWER_OFF_CONFIRMED.search(latest) or _NO_DANGER.search(latest)
                 or _CONDITIONS_UNCONFIRMED.search(latest)))
@@ -144,6 +144,16 @@ def lighting_facts(turns: list[str], selection: SelectedOption | None) -> Lighti
         value == "bulb_access_blocked" or any(_UNSAFE_ACCESS.search(turn) for turn in facts),
         conditions, value == "bulb_conditions_unknown" or bool(_CONDITIONS_UNCONFIRMED.search(latest)),
         symptoms, tuple(dict.fromkeys(facts)), selected_values,
+    )
+
+
+def resume_reviewed_lighting(state: ReviewedState, question: str) -> LightingFacts | None:
+    if state.fixture not in {"screw_bulb", "user_replaceable"}:
+        return None
+    warning = observed_electrical_danger("전등 " + question)
+    return LightingFacts(
+        state.scope, state.fixture, bool(_REPLACED.search(question)), state.flicker, warning,
+        bool(_UNSAFE_ACCESS.search(question)), True, bool(_CONDITIONS_UNCONFIRMED.search(question)), True, (), (),
     )
 
 
@@ -178,7 +188,9 @@ def _causes(facts: LightingFacts) -> list[PossibleCause]:
     return [PossibleCause(name=name, reason=reason, unverified=unverified) for name, reason, unverified in values]
 
 
-def lighting_assessment(facts: LightingFacts, report: str, user_turns: list[str]) -> RepairResult:
+def lighting_assessment(
+    facts: LightingFacts, report: str, user_turns: list[str], *, choice_scope: str | None = None,
+) -> RepairResult:
     checks = ["이미 관찰한 사실만 확인해 주세요. 전등이나 차단기를 조작해 증상을 다시 확인할 필요는 없습니다."]
     result = RepairResult(
         issue_area="조명", problem_summary=report,
@@ -214,7 +226,8 @@ def lighting_assessment(facts: LightingFacts, report: str, user_turns: list[str]
             options, photo = _SCOPES, False
         card = ClarificationDraft(question=question, options=[ChoiceDraft(value=key, label=label) for key, label in options],
                                   photo_requested=photo)
-        result.clarification = issue_clarification(card, user_turns, prior_values=facts.selected_values, flow="lighting")
+        prior_values = tuple(dict.fromkeys(value for value in (*facts.selected_values, facts.scope, facts.fixture) if value))
+        result.clarification = issue_clarification(card, user_turns, prior_values=prior_values, flow="lighting", scope=choice_scope)
         return result
     result.analysis_status = "limited"
     result.recommended_action = "complex"

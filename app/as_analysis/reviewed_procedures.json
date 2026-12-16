@@ -83,7 +83,7 @@
     {
       "id": "user_replaceable_bulb",
       "status": "published",
-      "reviewed_at": "2026-12-15",
+      "reviewed_at": "2026-12-16",
       "source": "manufacturer",
       "source_url": "https://www.ikea.com/gb/en/customer-service/knowledge/articles/3g4e39g8-9f14-4516-8d96-89e07g8d1fbb.html",
       "target_id": "replaceable_bulb",
@@ -121,6 +121,16 @@
         {"precautions": "제품의 분리 방식이 다르거나 광원이 움직이지 않으면 멈추세요.", "completion_check": "허용된 외부 광원만 분리됐습니다."},
         {"precautions": "장착이 뻑뻑하거나 기울면 힘을 주지 마세요.", "completion_check": "하던 작업 범위에서 광원이 지정된 위치에 맞습니다."},
         {"precautions": "증상을 재현하려고 조명을 반복 조작하지 마세요.", "completion_check": "조립이 끝났으며 광원의 틀어짐이나 외부 파손이 보이지 않습니다."}
+      ],
+      "images": [
+        {
+          "kind": "repair_step",
+          "phase": "compatibility",
+          "step_number": 2,
+          "description": "나사식 전구의 금속 베이스 모양을 비교하는 제조사 예시입니다. 기존 전구의 규격은 제품 설명서에서 확인하세요.",
+          "image_url": "https://www.ikea.com/kr/ko/images/products/solhetta-led-bulb-e26-806-lumen-dimmable-globe-opal-white__0988839_pe818255_s5.jpg?f=s",
+          "source_url": "https://www.ikea.com/kr/ko/p/solhetta-led-bulb-e26-806-lumen-dimmable-globe-opal-white-70583928/"
+        }
       ]
     }
   ]

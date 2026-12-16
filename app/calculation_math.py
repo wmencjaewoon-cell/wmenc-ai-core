@@ -17,7 +17,7 @@ _ASK = r"(?:\s*(?:얼마(?:야|예요|인가요|인지)?|어떻게\s*돼(?:요)?
 _DENOMINATION = r"(?:(?:억|만|천)\s*)?원"
 _MATERIAL = re.compile(r"자재|타일|마루|합판|판재|보드|블록|벽지|패널|장판|페인트|몰탈")
 _MATERIAL_REQUEST = re.compile(r"수량|몇\s*(?:장|개|롤|포|통|박스|상자|리터|l\b)|필요\s*개수|얼마나\s*필요|필요(?:한)?\s*(?:박스|상자)\s*수", re.I)
-_MATERIAL_EXTRA = re.compile(rf"(?:여유(?:분|율)?|손실률|로스)\s*(?P<following>{_NUMBER})\s*%|(?P<preceding>{_NUMBER})\s*%\s*(?:여유|손실|로스)")
+_MATERIAL_EXTRA = re.compile(rf"(?:여유(?:분|율)?|손실률|로스)(?:을|를)?\s*(?P<following>{_NUMBER})\s*%|(?P<preceding>{_NUMBER})\s*%\s*(?:여유|손실|로스)")
 _MATERIAL_METHOD = re.compile(r"(?:시공|설치|교체|도장)\s*(?:방법|순서|절차|하는\s*법)|방법(?:을|도)?\s*알려")
 _MATERIAL_PATTERN = re.compile(r"헤링본|대각선\s*(?:시공|배치)|사선\s*(?:시공|배치)")
 _PACK_SIZE = re.compile(r"(?:한|(?<!\d)1)\s*(?:박스|상자)\s*(?:에|당|마다)?\s*(?P<count>\d+(?:,\d{3})*)\s*(?P<unit>장|개|롤|통|포)")
@@ -188,6 +188,14 @@ def _written(amount: Fraction, unit: str = "", places: int = 12) -> str:
 
 def material_allowance_clause(question: str) -> bool:
     return bool(_MATERIAL_EXTRA.fullmatch(normalize_query(question).rstrip(".!?。")))
+
+
+def revise_material_allowance(question: str, previous: str) -> str | None:
+    change = _MATERIAL_EXTRA.search(question)
+    result = numeric_calculation(previous)
+    if change is None or result is None or result.operation not in {"material_quantity", "material_packages"} or result.status != "success":
+        return None
+    return f"{_MATERIAL_EXTRA.sub(' ', previous)} {change.group()}"
 
 
 def _rate_result(match: re.Match[str]) -> CalculationResult:

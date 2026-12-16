@@ -11,13 +11,14 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
-from app.as_analysis.lighting import lighting_facts
+from app.as_analysis.lighting import lighting_facts, resume_reviewed_lighting
 from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
 from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
 from app.calculation import Calculations, plan_calculations
 from app.chat_intent import analyze_question
 from app.errors import ApiError
 from app.fresh_search import fresh_search
+from app.followup_context import FollowupAction, reference_action, resolve_followup
 from app.grounded_answer import GroundedAnswer
 from app.image_search import prepare_image_search
 from app.model_usage import measure_model
@@ -38,7 +39,7 @@ from app.prompts import (
     WM_AI_SYSTEM_PROMPT,
     WORK_UNCERTAINTY_PROMPT,
 )
-from app.repair_followup import read_selection
+from app.repair_followup import chat_choice_scope, clear_review_state, issue_review_state, read_review_state, read_selection
 from app.repair_safety import HAZARD_NOTICES
 from app.repair_schema import RepairResult
 from app.repetition import RepetitionGuard
@@ -60,7 +61,7 @@ from app.searxng import SearXNGClient
 from app.system_context import SystemContext
 from app.supabase import SupabaseSession
 from app.tool_execution import ToolExecution, ToolServices, plan_tools
-from app.tool_schema import NearbyResult, ToolResults
+from app.tool_schema import FollowupResolution, NearbyResult, ToolResults
 from app.user_api import AUTH_RESPONSES, OptionalUserSession, require_session
 from app.user_context_chat import context_answer
 from app.weather import weather_answer, weather_work_advice
@@ -127,6 +128,7 @@ class PreparedResponse:
     tools: ToolResults | None = field(default=None, kw_only=True)
     supplement: str = field(default="", kw_only=True)
     trace: ToolExecution | None = field(default=None, kw_only=True, repr=False)
+    repair_context_token: str | None = field(default=None, kw_only=True, repr=False)
 
     def fields(self) -> dict[str, object]:
         return {
@@ -144,6 +146,7 @@ class PreparedResponse:
         return {
             "display_answer": answer if display is None else display,
             "diagnostics": diagnostics.model_dump(mode="json") if diagnostics else None,
+            "repair_context_token": self.repair_context_token,
         }
 
 
@@ -176,6 +179,7 @@ class PreparedRepair(PreparedResponse):
     execution: ToolExecution
     procedure: ReviewedProcedure | None = None
     nearby_text: str = ""
+    followup_action: FollowupAction | None = None
 
     def complete_answer(self, completion: RepairCompletion) -> str:
         sections = (completion.answer, self.nearby_text)
@@ -184,6 +188,8 @@ class PreparedRepair(PreparedResponse):
         return self.with_supplement("\n\n".join(filter(None, sections)))
 
     def display(self, completion: RepairCompletion) -> str:
+        if self.procedure and self.followup_action == "alternative":
+            return completion.answer
         stops = set(completion.result.stop_conditions)
         notices = [HAZARD_NOTICES[hazard] for hazard in self.context.hazards if HAZARD_NOTICES[hazard] not in stops]
         return safety_prefix(" ".join(notices)).strip()
@@ -193,15 +199,30 @@ class PreparedRepair(PreparedResponse):
             body = self.context.body
             completion = await self.execution.run("repair_procedure", lambda: complete_procedure(
                 self.procedure, self.analysis.guides, self.search_client,
-                include_images=body.image_search == "on" or (body.image_search == "auto" and self.context.question.visual),
+                include_images=(self.followup_action not in {"tools", "purchase", "alternative"}
+                                and (body.image_search == "on" or (body.image_search == "auto" and self.context.question.visual))),
             ), lambda _: "reviewed")
             self.images = completion.guide_images or self.images
+            if self.followup_action == "photos" and not self.images.images:
+                notice = ("이미지 검색을 끈 상태입니다." if body.image_search == "off" else
+                          "수리 단계와 출처를 확인할 수 있는 추가 사진을 확보하지 못했습니다.")
+                completion.result.limitations.append(notice)
+                completion.answer += f"\n\n{notice}"
+            if self.followup_action in {"tools", "purchase", "alternative"}:
+                self._focus(completion)
             return completion
         return await self.execution.run("repair_analysis", lambda: self.analysis.for_chat(
             self.context, self.search, self.images, self.evidence, self.excerpts,
         ), lambda result: result.result.procedure_status or result.result.analysis_status)
 
     async def find_products(self, report: RepairResult) -> ProductSearchMetadata:
+        if self.followup_action in {"photos", "tools", "alternative", "details"}:
+            return ProductSearchMetadata()
+        if self.followup_action == "purchase" and self.procedure:
+            return await self.execution.run("product_search", lambda: self.products.for_chat(
+                self.context.body.product_search, f"{report.issue_area} 온라인 구매처",
+                history=self.context.user_turns, report=report,
+            ), lambda result: result.product_search_status)
         if self.procedure and self.procedure.guide.required_confirmation and (
             self.context.body.product_search == "auto" and not wants_purchase(self.context.question.text)
         ):
@@ -210,6 +231,27 @@ class PreparedRepair(PreparedResponse):
             self.context.body.product_search, self.context.question.text, history=self.context.user_turns, report=report,
             nearby=bool(self.tools and self.tools.nearby),
         ), lambda result: result.product_search_status)
+
+    def _focus(self, completion: RepairCompletion) -> None:
+        result = completion.result
+        if self.followup_action == "tools":
+            items = ", ".join(item.name for item in result.tools)
+            completion.answer = f"**{result.issue_area} 교체 준비물**\n\n{items or '검토 가이드에 별도 공구가 필요하지 않습니다.'}"
+        elif self.followup_action == "purchase":
+            items = ", ".join(item.name for item in result.parts)
+            completion.answer = (f"**필요한 부품**\n\n{items}\n\n"
+                                 "구매하기 전에 기존 부품과 제조사 설명서의 규격을 비교하세요.")
+        else:
+            completion.answer = (f"**{result.issue_area}**에는 앞서 안내한 검토 절차를 적용할 수 있습니다. "
+                                 "다른 방식이 필요한 경우 제품 모델이나 기존 고정 방식을 알려 주세요.")
+
+    def output_result(self, result: RepairResult) -> RepairResult:
+        if not self.procedure or self.followup_action not in {"tools", "purchase", "alternative"}:
+            return result
+        return result.model_copy(update={
+            "repair_steps": [], "tools": result.tools if self.followup_action == "tools" else [],
+            "parts": result.parts if self.followup_action == "purchase" else [],
+        })
 
 
 @dataclass(slots=True)
@@ -223,7 +265,9 @@ class PreparedText(PreparedResponse):
     def display(self) -> str:
         if self.display_override is not None:
             return self.display_override
-        if self.done_reason in {"calculation", "system_time", "weather", "nearby_search", "product_search"}:
+        if self.done_reason == "product_search":
+            return purchase_answer(self.products, cards=True)
+        if self.done_reason in {"calculation", "system_time", "weather", "nearby_search"}:
             return ""
         return self.answer
 
@@ -316,21 +360,55 @@ async def _prepare_chat(
     started = execution.started
     system_context = SystemContext.capture(ollama.settings.system_timezone)
     question = analyze_question(body.messages)
+    original_question = question.text
     user_turns = [message.content for message in body.messages if message.role == "user"]
+    user_id = user.user_id if user else None
+    choice_scope = chat_choice_scope(body.conversation_id, user_id)
+    followup = resolve_followup(question.text, user_turns[:-1]) if body.clarification_answer is None else None
+    review_state = None
+    if followup is not None:
+        if followup.target is None and (followup.action not in {"details", "alternative"} or len(user_turns) == 1):
+            execution.results.followup = FollowupResolution(action=followup.action, status="clarification_required")
+            answer = {
+                "weather_day": "어느 지역의 날씨를 확인할까요?",
+                "allowance": "여유분을 적용할 시공 면적과 자재 규격을 알려 주세요.",
+                "product_filter": "어떤 상품을 찾으시나요? 품목명과 필요한 규격을 알려 주세요.",
+            }.get(followup.action, "어떤 제품이나 수리 방법을 말씀하시는지 알려 주세요.")
+            yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                               answer, ProductSearchMetadata(), "context_required", tools=execution.results)
+            return
+        if followup.target:
+            execution.results.followup = FollowupResolution(action=followup.action, subject=followup.target, status="resolved")
+            if followup.text:
+                question = analyze_question([body.messages[-1].model_copy(update={"content": followup.text})])
+                question = replace(question, visual=followup.action == "photos" or question.visual)
+            if followup.lighting and followup.action != "safety_update":
+                review_state = read_review_state(body.repair_context_token, body.conversation_id, user_id, user_turns[:-1])
+            if followup.product and followup.action != "photos":
+                listings = await execution.run("product_search", lambda: products.for_chat(
+                    body.product_search, original_question, history=user_turns, criteria=followup.product,
+                ), lambda result: result.product_search_status)
+                yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                                   purchase_answer(listings), listings, "product_search", tools=execution.results)
+                return
     selection = None
     if body.clarification_answer is not None:
         previous = [message for message in body.messages[:-1] if message.role == "user"]
-        selection = read_selection(body.clarification_answer, [message.content for message in previous])
+        selection = read_selection(body.clarification_answer, [message.content for message in previous], scope=choice_scope)
         prior = analyze_question(previous)
         question = replace(
             question, intent="repair" if question.intent == "repair" else "symptom",
             risk=question.risk or prior.risk, web=question.web if question.intent == "repair" else False,
         )
+        if (selection.flow == "lighting" and selection.value == "bulb_conditions_confirmed"
+                and reference_action(prior.text) == "photos"):
+            question = replace(question, visual=True)
 
     calculations = Calculations()
     if selection is None:
         previous_user_turn = user_turns[-2] if len(user_turns) > 1 else ""
-        calculations = plan_calculations(body.messages[-1].content, system_context, previous_user_turn=previous_user_turn)
+        calculation_text = question.text if followup and followup.action == "allowance" else body.messages[-1].content
+        calculations = plan_calculations(calculation_text, system_context, previous_user_turn=previous_user_turn)
         if calculations.results:
             execution.results.calculations = list(calculations.results)
             clock_only = all(result.operation == "date_time" for result in calculations.results)
@@ -342,10 +420,21 @@ async def _prepare_chat(
                                    tools=execution.results)
                 return
 
-    lighting = lighting_facts([normalize_query(turn) for turn in user_turns], selection)
-    repair = (repair_context(body, question, selection, system_context, lighting)
+    normalized = [normalize_query(turn) for turn in user_turns]
+    continuing = bool(followup and followup.lighting)
+    if continuing:
+        normalized = [turn for turn in normalized[:-1] if reference_action(turn) is None] + normalized[-1:]
+    lighting = (resume_reviewed_lighting(review_state, original_question) if review_state else
+                lighting_facts(normalized, selection, continuing=continuing))
+    if continuing and lighting is None:
+        lighting = lighting_facts([question.text], None)
+    if continuing and lighting and review_state is None:
+        lighting = replace(lighting, conditions_confirmed=False)
+    repair = (repair_context(body, question, selection, system_context, lighting, choice_scope=choice_scope)
               if is_repair_question(question, selection, lighting) else None)
     restricted = bool(repair.hazards if repair else question.risk)
+    if restricted:
+        clear_review_state(body.conversation_id, user_id)
     plan = plan_tools(question, system_context, repair=bool(repair), restricted=restricted)
     online = online_purchase_requested(question.text) and body.product_search != "off" and not local_only(question.text)
     private_answer = await context_answer(
@@ -361,7 +450,16 @@ async def _prepare_chat(
                            text, ProductSearchMetadata(), reason, tools=execution.results, supplement=calculations.answer)
         return
 
-    procedure = select_procedure(repair, analysis.guides, ollama.settings.ollama_model) if repair else None
+    procedure = (select_procedure(repair, analysis.guides, ollama.settings.ollama_model,
+                                  previous_guide=review_state.guide_id if review_state else None) if repair else None)
+    if continuing and procedure is None and not restricted and lighting and lighting.can_replace:
+        # An expired or retired guide must go through the current confirmation flow.
+        repair.lighting = replace(lighting, conditions_confirmed=False)
+    if followup and followup.action == "photos" and repair and not continuing and not restricted and procedure is None:
+        yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                           "연결할 검토 수리 절차를 확인하지 못했습니다. 제품 종류와 사진이 필요한 작업 단계를 알려 주세요.",
+                           ProductSearchMetadata(), "context_required", tools=execution.results)
+        return
     freshness = plan.freshness
     supplements = [calculations.answer] if calculations.results else []
     weather_advice = ""
@@ -445,10 +543,12 @@ async def _prepare_chat(
         search_body = body.model_copy(update={"web_search": "off", "image_search": "off"})
     elif repair and (question.web is None or repair.needs_issue_area):
         question = replace(question, web=False)
-    if procedure is not None:
+    if procedure is not None or continuing:
         search_body = search_body.model_copy(update={"image_search": "off"})
-        if body.web_search == "auto":
+        if body.web_search == "auto" or continuing:
             question = replace(question, web=False)
+    if followup is not None and followup.target and followup.action == "photos":
+        search_body = search_body.model_copy(update={"web_search": "off"})
     web_task = asyncio.create_task(execution.run("web_search", lambda: prepare_web_search(
         search_body, question, search, ollama, system_context=system_context, freshness=freshness,
     ), lambda result: result[0].search_status))
@@ -467,8 +567,21 @@ async def _prepare_chat(
     if metadata.search_used and not excerpts:
         metadata = metadata.model_copy(update={"search_used": False})
     if repair:
+        token = None
+        if (body.conversation_id is not None and procedure and procedure.guide.required_confirmation
+                and repair.lighting and repair.lighting.can_replace and repair.lighting.fixture):
+            facts = repair.lighting
+            token = issue_review_state(body.conversation_id, user_id, user_turns, guide_id=procedure.guide.id,
+                                       fixture=facts.fixture, scope=facts.scope, flicker=facts.flicker, previous=review_state)
         yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products, search,
-                             execution, procedure, nearby_text, tools=execution.results, supplement=supplement)
+                             execution, procedure, nearby_text, followup.action if followup and followup.target else None,
+                             tools=execution.results, supplement=supplement, repair_context_token=token)
+        return
+    if followup and followup.product and followup.action == "photos":
+        answer = (f"{followup.product.kind.name} 참고 이미지입니다." if images.images
+                  else f"{followup.product.kind.name}의 관련 이미지를 확인하지 못했습니다.")
+        yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model,
+                           answer, ProductSearchMetadata(), "product_images", tools=execution.results)
         return
     if news and news.articles:
         visible = "\n\n".join(part for part in (news_notice(news), weather_advice) if part)
@@ -659,7 +772,7 @@ async def repair_events(session: PreparedRepair) -> AsyncIterator[str]:
         if content:
             yield ndjson_line({"type": "delta", "content": content})
         products = await session.find_products(completion.result)
-        yield done_event(session, completion.model, completion.done_reason, answer, products, completion.result,
+        yield done_event(session, completion.model, completion.done_reason, answer, products, session.output_result(completion.result),
                          display_answer=session.display(completion))
     except ApiError as exc:
         yield ndjson_line({"type": "error", "error": exc.detail.model_dump()})
@@ -709,7 +822,7 @@ async def chat(
     completion_status: CompletionStatus = "complete"
     if isinstance(session, PreparedRepair):
         completion = await session.complete()
-        answer, repair_result = session.complete_answer(completion), completion.result
+        answer, repair_result = session.complete_answer(completion), session.output_result(completion.result)
         listings = await session.find_products(completion.result)
         model, reason = completion.model, completion.done_reason
         display = session.display(completion)

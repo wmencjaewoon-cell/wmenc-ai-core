@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from app.config import Settings
 from app.errors import ApiError
-from app.model_usage import current_model_usage
+from app.model_usage import ModelUsage, current_model_usage
 from app.prompts import WEB_SEARCH_DECISION_PROMPT, WM_AI_SYSTEM_PROMPT
 from app.schemas import ChatCompletion, ChatRequest, InstalledModel
 from app.system_context import SystemContext
@@ -78,12 +78,15 @@ def _parse_chunk(raw: bytes | str) -> _ChatChunk:
 
 
 class OllamaChat:
-    def __init__(self, response: httpx.Response, deadline: float, stream: bool, release: Callable[[], None]) -> None:
+    def __init__(
+        self, response: httpx.Response, deadline: float, stream: bool, release: Callable[[], None], usage: ModelUsage | None,
+    ) -> None:
         self._response = response
         self._deadline = deadline
         self.stream = stream
         self._release = release
         self._closed = False
+        self._usage = usage
 
     async def aclose(self) -> None:
         if self._closed:
@@ -102,6 +105,8 @@ class OllamaChat:
             result = _parse_chunk(raw)
         if not result.done:
             raise _invalid_response()
+        if self._usage is not None:
+            self._usage.record_completion(result.prompt_eval_count, result.eval_count, result.done_reason)
         return OllamaCompletion(
             model=result.model, message=result.message, done_reason=result.done_reason,
             prompt_eval_count=result.prompt_eval_count, eval_count=result.eval_count,
@@ -118,6 +123,8 @@ class OllamaChat:
                 if not line.strip():
                     continue
                 chunk = _parse_chunk(line)
+                if chunk.done and self._usage is not None:
+                    self._usage.record_completion(chunk.prompt_eval_count, chunk.eval_count, chunk.done_reason)
                 yield chunk
                 if chunk.done:
                     return
@@ -269,13 +276,15 @@ class OllamaClient:
             deadline = asyncio.get_running_loop().time() + timeout
             if usage is not None:
                 usage.calls += 1
+                usage.num_ctx = num_ctx or self.settings.ollama_num_ctx
+                usage.num_predict = num_predict
                 started = monotonic()
             with _handle_ollama_errors(chat=True):
                 async with asyncio.timeout_at(deadline):
                     response = await self._http.send(request, stream=True)
                 response.raise_for_status()
 
-            generation = OllamaChat(response, deadline, stream, release)
+            generation = OllamaChat(response, deadline, stream, release, usage)
             yield generation
         finally:
             if generation is not None:

@@ -53,6 +53,8 @@ class ToolExecution:
         return ChatDiagnostics(
             elapsed_ms=round((monotonic() - self.started) * 1000),
             model_calls=self.usage.calls, model_elapsed_ms=self.usage.elapsed_ms,
+            input_tokens=self.usage.input_tokens, output_tokens=self.usage.output_tokens,
+            num_ctx=self.usage.num_ctx, num_predict=self.usage.num_predict, model_done_reason=self.usage.done_reason,
             tools=self.results.runs, search_status=search_status, news_articles=len(news.articles) if news else 0,
             engine_failures=news._engine_failures if news else [],
             weather_issues=weather.issues if weather else [], weather_cache=weather._cache if weather else {},

@@ -114,6 +114,7 @@ class RepairContext:
     hazards: tuple[RepairHazard, ...]
     system_context: SystemContext
     lighting: LightingFacts | None = None
+    choice_scope: str | None = None
 
     @property
     def safety_notice(self) -> str:
@@ -152,7 +153,7 @@ def is_repair_question(question: Question, selection: SelectedOption | None, lig
 
 def repair_context(
     body: ChatRequest, question: Question, selection: SelectedOption | None, system_context: SystemContext,
-    lighting: LightingFacts | None = None,
+    lighting: LightingFacts | None = None, *, choice_scope: str | None = None,
 ) -> RepairContext:
     user_turns = [message.content for message in body.messages if message.role == "user"]
     latest = _OBSERVATION_CLEANUP.sub("", question.text).strip()
@@ -173,10 +174,10 @@ def repair_context(
         hazards = [hazard for hazard in hazards if hazard != "electrical"]
     elif electrical_danger and "electrical" not in hazards:
         hazards.append("electrical")
-    if observed_lighting_water(hazard_text):
+    if observed_lighting_water(hazard_text) or (lighting and any(observed_lighting_water(turn) for turn in lighting.turns)):
         hazards.append("electrical_leak")
     return RepairContext(body, question, selection, user_turns, observations, latest,
-                         tuple(dict.fromkeys(hazards)), system_context, lighting)
+                         tuple(dict.fromkeys(hazards)), system_context, lighting, choice_scope)
 
 
 async def complete_repair(
@@ -192,7 +193,8 @@ async def complete_repair(
         result.service_search = diagnosis_service_terms(context.latest_report, None, result.hazards)
         return RepairCompletion(model, "observed_safety", result, _render_answer(result, context.safety_notice, {}))
     if context.lighting is not None and not context.hazards:
-        result = lighting_assessment(context.lighting, _summary(context, "조명"), context.user_turns)
+        result = lighting_assessment(context.lighting, _summary(context, "조명"), context.user_turns,
+                                     choice_scope=context.choice_scope)
         if result.professional_checks:
             result.service_search = diagnosis_service_terms(context.latest_report, None, []) or ["조명 수리"]
         return RepairCompletion(model, "observed_symptom", result, _render_answer(result, "", {}))
@@ -430,7 +432,7 @@ def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> 
     if len(accepted) < 2:
         return None
     options = [*accepted[:4], ChoiceDraft(value="unknown", label="정확히 모르겠어요")]
-    return issue_clarification(draft.model_copy(update={"options": options}), context.user_turns)
+    return issue_clarification(draft.model_copy(update={"options": options}), context.user_turns, scope=context.choice_scope)
 
 
 def _relevant(reference: str, content: str) -> bool:

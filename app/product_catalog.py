@@ -1,7 +1,9 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from decimal import Decimal
 
 from app.errors import ApiError
+from app.product_merchants import MERCHANTS, requested_merchant
 from app.search_query import validate_public_query
 
 
@@ -41,10 +43,15 @@ KINDS = (
     _kind("전구", r"(?:LED\s*)?전구|light bulb", "등기구 제조사가 허용한 소켓, 정격, 광원 종류와 전력 범위를 제품 설명서로 확인하세요."),
 )
 _SPEC = re.compile(
-    r"(?<![\d.])\d{1,3}(?:\.\d{1,2}|/[1-9]\d?)?\s*(?:mm|cm|m|인치|밀리미터|센티미터|미터|[″\"]|도|w|v)(?![a-z가-힣])"
-    r"|(?<![a-z0-9])(?:e\d{2}|gu\d{1,2}(?:\.\d)?|gx\d{2})(?![a-z0-9])", re.IGNORECASE,
+    r"(?<![\d.])\d{1,4}(?:\.\d{1,2}|/[1-9]\d?)?\s*(?:mm|cm|m|인치|밀리미터|센티미터|미터|[″\"]|도|w|v)"
+    r"(?=$|[^a-z가-힣]|짜리|용|급|형|로|만|인|의|을|를|까지|예요)"
+    r"|(?<![a-z0-9])(?:e\d{2}|gu\d{1,2}(?:\.\d)?|gx\d{2}|g\s*\d/\d)(?![a-z0-9])", re.IGNORECASE,
 )
 _BRANDS = re.compile(r"\b(?:blum|hettich|bahco|stanley|knipex|wera|bosch|makita|dewalt)\b|블룸|헤티히|바코|스탠리|크니펙스|세신버팔로|로얄앤코|대림바스|다이소|닥터피엘", re.IGNORECASE)
+_CHEAP = re.compile(r"저렴|싼\s*(?:것|제품|상품)|최저가|가격\s*(?:낮은|순|오름차순)")
+_PRICE_FOLLOWUP = re.compile(r"^(?:(?:그럼|그러면|그중|이 중|좀)\s*)?(?:더\s*)?(?:저렴한|가격이\s*낮은|싼|최저가)\s*(?:제품|상품|거|건|게|것|후보)?\s*(?:은|는|도|있어|있나요|찾아\s*줘|알려\s*줘)?[.?!\s]*$")
+_SPEC_TAIL = re.compile(r"^(?:짜리|급|형|규격|길이)?\s*(?:인\s*(?:것|제품)|제품|것|거)?\s*(?:로|으로|도|만)?\s*(?:찾아|보여|검색해|알려|추천해)?\s*(?:줘|주세요|볼래)?[.?!\s]*$")
+_STORE_TAIL = re.compile(r"^\s*(?:몰)?(?:에서도|에서|으로도?|도|쪽에서도)?\s*(?:상품|제품|구매처)?\s*(?:만)?\s*(?:찾아|검색해|보여|알려|부탁)?\s*(?:줘|주세요|볼래)?[.?!\s]*$")
 _PURCHASE = re.compile(r"구매|구입|구매처|판매처|살\s*수|어디(?:에서|서)?\s*사|파는\s*(?:곳|데|가게|매장)|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
 _LOCAL = re.compile(r"주변|근처|인근|가까운|근방|동네|오프라인|방문\s*(?:구매|구입)")
 _ONLINE = re.compile(r"온라인|온\s*[·ㆍ/–]?\s*오프라인|인터넷\s*(?:구매|구입|주문|판매)|쇼핑몰|택배|배송\s*(?:구매|주문)|\bonline\b", re.I)
@@ -190,21 +197,81 @@ def verified_item_store_types(item: str) -> tuple[str, ...]:
     return _STORE_TYPES.get(kind.name, ()) if kind else ()
 
 
+def specification_role(spec: str, kind: ProductKind) -> str:
+    value = spec.casefold().replace(" ", "")
+    if value.startswith(("e", "gu", "gx")):
+        return "socket"
+    if value.startswith("g"):
+        return "thread"
+    if value.endswith(("w", "v", "도")):
+        return value[-1]
+    if kind.name == "샤워기 호스":
+        length = re.fullmatch(r"(\d+(?:\.\d+)?)(mm|cm|m|밀리미터|센티미터|미터)", value)
+        if length:
+            unit = length[2]
+            return "hose_length" if unit in {"m", "미터", "cm", "센티미터"} or Decimal(length[1]) >= 500 else "connection"
+        return "connection"
+    return "dimension"
+
+
+def specifications_in(text: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(match.group().strip() for match in _SPEC.finditer(text)))
+
+
+@dataclass(frozen=True, slots=True)
+class ProductCriteria:
+    kind: ProductKind
+    brand: str = ""
+    specs: tuple[str, ...] = ()
+    merchant: str | None = None
+    price_order: bool = False
+
+    @property
+    def terms(self) -> str:
+        return validate_public_query(" ".join(filter(None, (self.kind.name, self.brand, *self.specs))))
+
+    @property
+    def query(self) -> str:
+        return f"{self.terms} 구매"
+
+    @classmethod
+    def from_text(cls, kind: ProductKind, text: str) -> "ProductCriteria":
+        merchant = requested_merchant(text)
+        brand = next((match.group() for match in _BRANDS.finditer(text)
+                      if not (merchant and MERCHANTS[merchant].aliases.fullmatch(match.group()))), "")
+        return cls(kind, brand, specifications_in(text)[:3], merchant, bool(_CHEAP.search(text)))
+
+    def refine(self, text: str) -> "ProductCriteria":
+        new_specs = specifications_in(text)
+        changed = {specification_role(spec, self.kind) for spec in new_specs}
+        retained = tuple(spec for spec in self.specs if specification_role(spec, self.kind) not in changed)
+        return replace(self, specs=(*retained, *new_specs)[:3],
+                       merchant=requested_merchant(text) or self.merchant, price_order=self.price_order or bool(_CHEAP.search(text)))
+
+
+def is_product_refinement(text: str) -> bool:
+    if _PRICE_FOLLOWUP.fullmatch(text):
+        return True
+    if spec := _SPEC.match(text):
+        return bool(_SPEC_TAIL.fullmatch(text[spec.end():]))
+    merchant = requested_merchant(text)
+    if merchant and (match := MERCHANTS[merchant].aliases.match(text)):
+        return bool(_STORE_TAIL.fullmatch(text[match.end():]))
+    return False
+
+
 def product_query(kind: ProductKind, text: str = "") -> str:
-    brand = _BRANDS.search(text)
-    specs = list(dict.fromkeys(match.group().strip() for match in _SPEC.finditer(text)))[:2]
-    context = [brand.group() if brand else "", *specs]
-    return validate_public_query(" ".join(filter(None, [kind.name, *context, "구매"])))
+    return ProductCriteria.from_text(kind, text).query
 
 
-def direct_queries(text: str) -> tuple[str, list[tuple[ProductKind, str]]]:
+def direct_criteria(text: str) -> tuple[str, list[ProductCriteria]]:
     text = validate_public_query(text)
     if purchase_is_local(text):
         raise ApiError(400, "invalid_product_query", "온라인에서 찾을 공구나 부품의 이름을 입력해 주세요.")
     kinds = kinds_in(text)
     if not kinds and (name := unlisted_product(text)):
         kinds = [_kind(name, r"\s*".join(map(re.escape, name.split())), "판매 페이지의 제품 용도와 규격을 확인하세요.")]
-    return text, [(kind, product_query(kind, text if len(kinds) == 1 else "")) for kind in kinds]
+    return text, [ProductCriteria.from_text(kind, text if len(kinds) == 1 else "") for kind in kinds]
 
 
 def part_purchase_condition(item: str, parts: list[str]) -> str | None:

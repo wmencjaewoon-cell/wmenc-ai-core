@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.tool_schema import SearchEngineFailure
+
 ProductStatus = Literal["skipped", "disabled", "blocked", "no_query", "success", "partial", "no_results", "unavailable", "timeout", "error"]
 
 
@@ -11,6 +13,7 @@ class ProductResult(BaseModel):
     title: str
     brand: str | None = None
     merchant: str
+    merchant_id: str | None = None
     product_url: str | None = None
     image_url: str | None = None
     price: int | float | None = None
@@ -37,12 +40,34 @@ class ProductGroup(BaseModel):
     compatibility_note: str
 
 
+class ProductSearchAttempt(BaseModel):
+    query: str
+    merchant_id: str | None = None
+    scope: str | None = None
+    status: ProductStatus
+    provider_candidates: int = 0
+    results: int = 0
+    detail_pages: int = 0
+    failed_engines: list[str] = Field(default_factory=list)
+    engine_failures: list[SearchEngineFailure] = Field(default_factory=list)
+    error_code: str | None = None
+
+
+class MerchantSearchLink(BaseModel):
+    merchant_id: str
+    merchant: str
+    url: str
+    link_type: Literal["search_page"] = "search_page"
+
+
 class ProductSearchResponse(BaseModel):
     query: str
     status: ProductStatus
     results: list[ProductResult] = Field(default_factory=list)
     failed_engines: list[str] = Field(default_factory=list)
     cached: bool = False
+    attempts: list[ProductSearchAttempt] = Field(default_factory=list)
+    merchant_search_links: list[MerchantSearchLink] = Field(default_factory=list)
 
 
 class ProductSearchMetadata(BaseModel):
@@ -51,3 +76,6 @@ class ProductSearchMetadata(BaseModel):
     product_queries: list[str] = Field(default_factory=list)
     products: list[ProductResult] = Field(default_factory=list)
     product_groups: list[ProductGroup] = Field(default_factory=list)
+    product_attempts: list[ProductSearchAttempt] = Field(default_factory=list)
+    merchant_search_links: list[MerchantSearchLink] = Field(default_factory=list)
+    product_price_order: bool = False

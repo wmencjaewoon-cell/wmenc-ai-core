@@ -12,6 +12,7 @@ from app.errors import ApiError
 from app.fresh_search import TimeRange
 from app.image_results import rank_images
 from app.news_http import PublicNewsClient
+from app.product_merchants import MERCHANTS
 from app.schemas import ImageSearchResponse, SearchSource, WebSearchResponse
 from app.search_query import validate_public_query
 from app.search_results import authoritative_domain, clean_text, public_url, result_score, url_key
@@ -178,11 +179,19 @@ class SearXNGClient:
     def product_enabled(self) -> bool:
         return self.settings.product_search_enabled and self._http is not None
 
-    async def product_hits(self, query: str, timeout: float) -> tuple[list[object], list[str], bool]:
+    async def product_hits(
+        self, query: str, timeout: float, *, scope: str | None = None,
+    ) -> tuple[list[object], list[str], list[SearchEngineFailure]]:
         if not self.product_enabled:
             raise ApiError(503, "product_search_disabled", "상품 검색이 비활성화되어 있습니다.")
-        data = await self._request(validate_public_query(query), "general", timeout)
-        return _search_results(data)
+        query = validate_public_query(query)
+        if scope is not None:
+            if not any(scope in merchant.domains for merchant in MERCHANTS.values()):
+                raise ValueError("Unknown product search domain")
+            query = f"{query} site:{scope}"
+        data = await self._request(query, "general", timeout)
+        hits, failed, _ = _search_results(data)
+        return hits, failed, _engine_details(data)
 
     async def search_images(self, query: str, limit: int | None = None) -> ImageSearchResponse:
         if not self.image_enabled:

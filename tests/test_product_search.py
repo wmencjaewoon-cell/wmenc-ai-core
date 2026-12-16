@@ -65,6 +65,8 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
                     thumbnail="http://192.168.0.10/sample.jpg"),
                 hit("https://www.gmarket.co.kr/n/search?keyword=item", f"{name} 검색결과"),
             ]
+        elif callable(self.custom):
+            hits = self.custom(query)
         else:
             hits = self.custom
         return httpx.Response(200, json={"results": hits, "unresponsive_engines": self.failures})
@@ -110,7 +112,8 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         cached = (await self.direct("몽키스패너", limit=1)).raise_for_status().json()
         self.assertEqual(len(cached["results"]), 1)
         self.assertTrue(cached["cached"])
-        self.assertEqual(len(self.searches), 1)
+        self.assertEqual(self.searches, ["몽키스패너 구매", "몽키스패너 구매 site:smartstore.naver.com",
+                                         "몽키스패너 구매 site:gmarket.co.kr"])
 
     async def test_spec_filter_and_the_only_external_input(self):
         self.custom = [
@@ -120,11 +123,12 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
             hit("https://store.hanssem.com/goods/12348", "싱크대 경첩 타공지그 35mm"),
         ]
         products = (await self.direct("김철수 고객 싱크대 경첩 35mm")).raise_for_status().json()["results"]
-        self.assertEqual(self.searches, ["싱크대 경첩 35mm 구매"])
+        self.assertEqual(self.searches, ["싱크대 경첩 35mm 구매", "싱크대 경첩 35mm 구매 site:coupang.com",
+                                         "싱크대 경첩 35mm 구매 site:smartstore.naver.com"])
         self.assertEqual([p["specification_match"] for p in products], ["matched_in_search_metadata", "unconfirmed"])
         blocked = await self.direct("서울 테헤란로 152 싱크대 경첩")
         self.assertEqual(blocked.status_code, 400)
-        self.assertEqual(len(self.searches), 1)
+        self.assertEqual(len(self.searches), 3)
 
     async def test_online_hose_excludes_other_uses_and_both_channels_keep_online_results(self):
         bath = "https://www.coupang.com/vp/products/5134567"
@@ -162,8 +166,65 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["answer"], "".join(event["content"] for event in events[:-1]))
         self.assertEqual(events[-1]["product_search_status"], "success")
         self.assertEqual(events[-1]["image_search_status"], "disabled")
-        self.assertEqual(len(self.searches), 2)
+        self.assertEqual(len(self.searches), 4)
         self.assertEqual(len(self.models), 2)
+
+    async def test_merchant_and_specifications_follow_the_product_without_mixing_venues(self):
+        def listings(query):
+            if "site:search.shopping.naver.com" in query or "site:smartstore.naver.com" in query:
+                return [
+                    hit("https://smartstore.naver.com/bath/products/11232", "샤워기 호스 150cm", "판매가 7,000원"),
+                    hit("https://smartstore.naver.com/bath/products/11233", "샤워기 호스 1.5m", "판매가 5,000원"),
+                    hit("https://smartstore.naver.com/bath/products/11234", "샤워기 호스 2m", "판매가 3,000원"),
+                    hit("https://www.coupang.com/vp/products/4321", "샤워기 호스 1.5m", "판매가 1,000원"),
+                ]
+            return [
+                hit("https://www.coupang.com/vp/products/4321", "샤워기 호스 1.5m", "판매가 1,000원"),
+                hit("https://dr-piel.com/drpiel_total/?idx=895", "닥터피엘 샤워기 호스"),
+            ]
+
+        self.custom = listings
+        history = []
+        results = []
+        for text in ("샤워기 호스 온라인 구매처 알려줘", "쿠팡에서 찾아줘", "네이버 쇼핑에서도 찾아줘",
+                     "1.5m짜리로 찾아줘", "더 저렴한 제품은?"):
+            history.append({"role": "user", "content": text})
+            reply = (await self.client.post("/api/v1/chat", json={"messages": history})).raise_for_status().json()
+            history.append({"role": "assistant", "content": reply["answer"]})
+            results.append(reply)
+        self.assertEqual({item["merchant_id"] for item in results[1]["products"]}, {"coupang"})
+        self.assertEqual({item["merchant_id"] for item in results[2]["products"]}, {"naver"})
+        self.assertEqual({item["specification_match"] for item in results[3]["products"]}, {"matched_in_search_metadata"})
+        self.assertEqual(results[3]["product_queries"], ["샤워기 호스 1.5m 구매 site:smartstore.naver.com"])
+        self.assertEqual([item["price"] for item in results[4]["products"]], [5000, 7000])
+        self.assertIn("배송비와 옵션", results[4]["answer"])
+        self.assertFalse(self.models)
+
+    async def test_requested_merchant_search_page_is_separate_when_no_details_were_found(self):
+        self.custom = []
+        data = (await self.chat("쿠팡에서 샤워기 호스 1.5m 온라인 구매처 알려줘")).json()
+        self.assertEqual(data["product_search_status"], "no_results")
+        self.assertFalse(data["products"] or data["product_search_used"])
+        self.assertEqual(data["product_queries"], ["샤워기 호스 1.5m 구매 site:coupang.com", "샤워기 호스 구매 site:coupang.com"])
+        link, = data["merchant_search_links"]
+        self.assertEqual(link["link_type"], "search_page")
+        self.assertTrue(link["url"].startswith("https://www.coupang.com/np/search?"))
+        self.assertIn("공식 상품 검색 페이지", data["display_answer"])
+        count = len(self.searches)
+        data = (await self.chat("쿠팡에서 찾아줘")).json()
+        self.assertEqual(data["done_reason"], "context_required")
+        self.assertEqual(len(self.searches), count)
+
+    async def test_suspended_search_engines_return_official_links_without_more_store_probes(self):
+        self.custom = []
+        self.failures = [["duckduckgo", "Suspended: CAPTCHA"], ["google cse", "Suspended: too many requests"]]
+        data = (await self.chat("샤워기 호스 온라인 구매처 알려줘")).json()
+        self.assertEqual(self.searches, ["샤워기 호스 구매"])
+        self.assertEqual(data["product_search_status"], "error")
+        self.assertTrue(data["merchant_search_links"])
+        attempt, = data["product_attempts"]
+        self.assertEqual(attempt["provider_candidates"], 0)
+        self.assertEqual({engine["reason"] for engine in attempt["engine_failures"]}, {"captcha", "rate_limited"})
 
     async def test_verified_repair_links_items_and_reuses_a_single_model_call(self):
         self.draft = shower_guide()

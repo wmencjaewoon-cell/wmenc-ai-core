@@ -343,6 +343,8 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
 
 추가 질문의 선택지를 보내려면 이전 사용자 메시지를 그대로 유지하고 새 사용자 메시지를 추가합니다. `clarification_answer.question_id`에는 현재 `clarification.id`를, `clarification_answer.option_id`에는 선택한 `clarification.options[].id`를 넣습니다. 서버가 후속 질문을 반환하면 새 카드의 ID로 같은 요청 방식을 반복합니다. Core가 재시작됐거나 다른 대화의 ID를 보낸 경우 `422 invalid_clarification_answer`가 반환되므로 질문을 다시 받아야 합니다. `photo_requested`는 전문 A/S 사진 입력으로 확인할 수 있는 항목을 표시합니다.
 
+같은 방에서 사진·공구·구매처를 이어 묻는 경우 최근 상품과 검토 가이드의 대상을 사용합니다. 조명 안전 확인이 있는 가이드는 이전 사용자 메시지, 같은 `conversation_id`와 응답의 `repair_context_token`을 보내 이어갈 수 있습니다. 새 위험 징후가 보고되면 안전 대응이 우선합니다. 공개 지역의 다음 날 날씨나 자재 여유분 재계산도 기존 지역과 입력을 이어서 사용합니다. [웹 API 계약](docs/web-ai-api.md#현재-대화의-후속-요청)
+
 ```json
 {
   "messages": [
@@ -411,7 +413,7 @@ curl -sS -N http://127.0.0.1:8100/api/v1/chat \
 
 JSON 응답과 NDJSON의 `done`에 `product_search_used`, `product_search_status`, `product_queries`, `products`, `product_groups`가 들어갑니다. 각 `product_group.item_id`는 해당 응답의 `repair_result.tools[]` 또는 `parts[]`의 `id`와 연결됩니다. 복수 상품은 `product_ids`로 연결하고, 확인해야 할 치수와 연결 구조는 `compatibility_note`를 사용합니다. 순수 구매 요청은 검색 결과로 서버가 본문을 구성하며 `done_reason`은 `product_search`입니다. A/S는 검증된 답변을 먼저 보낼 수 있고, 상품 메타데이터는 `done`에 담깁니다.
 
-현재 SearXNG 일반 카테고리를 쓰는 `SearXNGProductProvider`를 사용합니다. 상품 공급자를 교체해도 검색 서비스의 한도·캐시·응답 형식을 재사용할 수 있습니다. 상품 검색은 응답당 기본 최대 3개 검색어와 총 10개 후보를 사용하고, 두 검색을 병행하며 단일 요청 예산은 기본 15초입니다. `partial`은 검색·비교 페이지만 얻었거나 일부 검색이 실패한 경우입니다. 실패 상태에서도 모델 답변과 A/S 분석을 전달합니다. 환경변수는 `.env.example`의 `PRODUCT_SEARCH_*` 항목을 참고하세요. [SearXNG 검색 API](https://docs.searxng.org/dev/search_api.html)
+국내 상품은 SearXNG 일반 카테고리의 인덱스를 씁니다. 한 응답에서 기본 최대 상품 3개와 후보 10개를 처리합니다. 주 상품에서 상세 링크나 확인된 판매처가 부족하면 정해진 국내 판매처 중 최대 두 곳을 추가 검색합니다. 판매처를 지정한 후속 질문에는 해당 판매처를 적용하고, 길이 등 새 조건만 바꿉니다. 검색에 사용한 경로와 결과는 `product_attempts`, 상세 링크를 찾지 못했을 때의 공식 검색 페이지는 `merchant_search_links`에서 확인합니다. 표시된 가격은 배송비와 선택 옵션에 따라 달라질 수 있습니다. 요청 예산은 기본 15초입니다. [SearXNG 검색 API](https://docs.searxng.org/dev/search_api.html) · [실제 연속 대화 검증](reports/product-followup-validation-2026-12-16.md)
 
 ### 실시간 스트리밍
 

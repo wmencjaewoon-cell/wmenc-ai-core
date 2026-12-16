@@ -1,7 +1,7 @@
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator
 
 from app.product_schema import ProductSearchMetadata
 from app.repair_schema import ClarificationSelection, RepairResult
@@ -69,6 +69,10 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     clarification_answer: ClarificationSelection | None = Field(
         default=None, description="앞선 A/S 추가 질문에서 발급한 question_id와 option_id를 전달합니다.",
+    )
+    conversation_id: UUID | None = None
+    repair_context_token: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$", max_length=1200)] | None = Field(
+        default=None, repr=False, description="현재 대화에서 Core가 발급한 검토 수리 상태입니다.",
     )
     stream: bool = False
     web_search: WebSearchMode = Field(
@@ -178,6 +182,7 @@ class ImageSearchMetadata(BaseModel):
     image_search_used: bool = False
     image_search_status: SearchStatus = "skipped"
     image_queries: list[str] = Field(default_factory=list)
+    image_search_checks: list[dict[str, str | int]] = Field(default_factory=list)
     images: list[ImageResult] = Field(default_factory=list)
     image_groups: list[ImageGroup] = Field(default_factory=list)
 
@@ -189,3 +194,4 @@ class ChatResponse(ChatCompletion, SearchMetadata, ImageSearchMetadata, ProductS
     completion_status: Literal["complete", "incomplete"] = "complete"
     repair_result: RepairResult | None = None
     tools: ToolResults | None = None
+    repair_context_token: str | None = Field(default=None, repr=False)

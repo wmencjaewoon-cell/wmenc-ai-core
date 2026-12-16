@@ -174,6 +174,11 @@ class ChatDiagnostics(BaseModel):
     elapsed_ms: int
     model_calls: int
     model_elapsed_ms: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    num_ctx: int | None = None
+    num_predict: int | None = None
+    model_done_reason: str | None = None
     tools: list[ToolRun] = Field(default_factory=list)
     search_status: str
     news_articles: int
@@ -192,6 +197,12 @@ class CalculationResult(BaseModel):
     error_code: str | None = None
 
 
+class FollowupResolution(BaseModel):
+    action: str
+    subject: str | None = None
+    status: Literal["resolved", "clarification_required"]
+
+
 class ToolResults(BaseModel):
     news: NewsResult | None = None
     weather: WeatherResult | None = None
@@ -199,3 +210,4 @@ class ToolResults(BaseModel):
     calculations: list[CalculationResult] = Field(default_factory=list)
     runs: list[ToolRun] = Field(default_factory=list)
     section_order: list[Literal["repair", "nearby"]] = Field(default_factory=list)
+    followup: FollowupResolution | None = None
