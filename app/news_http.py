@@ -1,14 +1,14 @@
 import asyncio
 import re
-import socket
 from collections import OrderedDict
 from dataclasses import dataclass
-from ipaddress import ip_address
 from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
+
+from app.public_http import public_ipv4 as _public_address
 
 from app.search_results import public_url
 
@@ -87,16 +87,6 @@ def permitted_news_url(value: str, purpose: str) -> str | None:
     } and not params:
         return None
     return urlunsplit(("https", host, path, urlencode(params), ""))
-
-
-async def _public_address(host: str) -> str | None:
-    # Resolve only approved news hosts. The HTTPS connection uses the validated IPv4
-    # address and the original hostname for both SNI and certificate verification.
-    records = await asyncio.get_running_loop().getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
-    addresses = [ip_address(record[4][0]) for record in records]
-    if not addresses or any(not address.is_global or address.is_multicast or address.is_reserved for address in addresses):
-        return None
-    return str(addresses[0])
 
 
 @dataclass(frozen=True, slots=True)

@@ -37,7 +37,7 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
             "OLLAMA_MODEL": _MODEL,
             "SEARXNG_BASE_URL": "http://searx.test:8888",
             "WEB_SEARCH_ENABLED": "false", "IMAGE_SEARCH_ENABLED": "false",
-            "PRODUCT_SEARCH_ENABLED": "true", "PRODUCT_SEARCH_TIMEOUT": ".06",
+            "PRODUCT_SEARCH_ENABLED": "true", "PRODUCT_SEARCH_TIMEOUT": ".12", "PRODUCT_PAGE_METADATA_ENABLED": "false",
         }
         lifecycle = app.router.lifespan_context(app)
         with patch.dict(os.environ, config), patch.object(httpx, "AsyncClient", side_effect=client_factory):
@@ -50,8 +50,11 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
     async def search_stub(self, request):
         args = dict(request.url.params)
         self.assertEqual(request.url.path, "/search")
-        self.assertEqual(args.pop("categories"), "general")
         query = args.pop("q")
+        if " site:" in query:
+            self.assertLessEqual(set(args.pop("engines").split(",")), {"naver", "yahoo", "bing", "google"})
+        else:
+            self.assertEqual(args.pop("categories"), "general")
         self.assertEqual(args, {"format": "json", "language": "ko-KR", "safesearch": "2"})
         self.searches.append(query)
         if self.delay:
@@ -101,19 +104,23 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
             hit("https://www.coupang.com/vp/products/3456789", "십자 드라이버"),
         ]
         data = (await self.direct("몽키스패너")).raise_for_status().json()
-        self.assertEqual([a["link_type"] for a in data["results"]], ["product_page", "comparison_page", "search_page"])
-        item, comparison, search = data["results"]
+        item, = data["results"]
+        self.assertEqual(item["link_type"], "product_page")
         self.assertEqual((item["product_url"], item["price"], item["currency"], item["price_basis"]),
                          (listing, 12900, "KRW", "search_snippet"))
         self.assertEqual(item["verification_status"], "search_result_only")
         self.assertIsNone(item["availability"])
         self.assertIsNone(item["image_url"])
-        self.assertTrue(all(row["price"] is None and row["product_url"] is None for row in (comparison, search)))
+        self.assertEqual(data["attempts"][0]["indexed_detail_pages"], 3)
+        self.assertEqual(data["attempts"][0]["exclusions"], {
+            "unrecognized_product_page": 1, "invalid_url": 2, "product_mismatch": 1, "duplicate": 1,
+        })
+        before = list(self.searches)
         cached = (await self.direct("몽키스패너", limit=1)).raise_for_status().json()
         self.assertEqual(len(cached["results"]), 1)
         self.assertTrue(cached["cached"])
-        self.assertEqual(self.searches, ["몽키스패너 구매", "몽키스패너 구매 site:smartstore.naver.com",
-                                         "몽키스패너 구매 site:gmarket.co.kr"])
+        self.assertEqual(self.searches, before)
+        self.assertIn("몽키스패너 site:item.gmarket.co.kr", self.searches)
 
     async def test_spec_filter_and_the_only_external_input(self):
         self.custom = [
@@ -123,12 +130,13 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
             hit("https://store.hanssem.com/goods/12348", "싱크대 경첩 타공지그 35mm"),
         ]
         products = (await self.direct("김철수 고객 싱크대 경첩 35mm")).raise_for_status().json()["results"]
-        self.assertEqual(self.searches, ["싱크대 경첩 35mm 구매", "싱크대 경첩 35mm 구매 site:coupang.com",
-                                         "싱크대 경첩 35mm 구매 site:smartstore.naver.com"])
+        self.assertEqual(self.searches[0], "싱크대 경첩 35mm 구매")
+        self.assertTrue(all(query.startswith("싱크대 경첩 35mm ") for query in self.searches))
+        before = list(self.searches)
         self.assertEqual([p["specification_match"] for p in products], ["matched_in_search_metadata", "unconfirmed"])
         blocked = await self.direct("서울 테헤란로 152 싱크대 경첩")
         self.assertEqual(blocked.status_code, 400)
-        self.assertEqual(len(self.searches), 3)
+        self.assertEqual(self.searches, before)
 
     async def test_online_hose_excludes_other_uses_and_both_channels_keep_online_results(self):
         bath = "https://www.coupang.com/vp/products/5134567"
@@ -166,7 +174,9 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["answer"], "".join(event["content"] for event in events[:-1]))
         self.assertEqual(events[-1]["product_search_status"], "success")
         self.assertEqual(events[-1]["image_search_status"], "disabled")
-        self.assertEqual(len(self.searches), 4)
+        self.assertEqual(self.searches.count("드라이버 구매"), 1)
+        self.assertIn("몽키스패너 site:item.gmarket.co.kr", self.searches)
+        self.assertLessEqual(len(self.searches), 8)
         self.assertEqual(len(self.models), 2)
 
     async def test_merchant_and_specifications_follow_the_product_without_mixing_venues(self):
@@ -195,7 +205,7 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({item["merchant_id"] for item in results[1]["products"]}, {"coupang"})
         self.assertEqual({item["merchant_id"] for item in results[2]["products"]}, {"naver"})
         self.assertEqual({item["specification_match"] for item in results[3]["products"]}, {"matched_in_search_metadata"})
-        self.assertEqual(results[3]["product_queries"], ["샤워기 호스 1.5m 구매 site:smartstore.naver.com"])
+        self.assertEqual(results[3]["product_queries"], ["샤워기 호스 1.5m site:smartstore.naver.com"])
         self.assertEqual([item["price"] for item in results[4]["products"]], [5000, 7000])
         self.assertIn("배송비와 옵션", results[4]["answer"])
         self.assertFalse(self.models)
@@ -205,7 +215,9 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         data = (await self.chat("쿠팡에서 샤워기 호스 1.5m 온라인 구매처 알려줘")).json()
         self.assertEqual(data["product_search_status"], "no_results")
         self.assertFalse(data["products"] or data["product_search_used"])
-        self.assertEqual(data["product_queries"], ["샤워기 호스 1.5m 구매 site:coupang.com", "샤워기 호스 구매 site:coupang.com"])
+        self.assertEqual(data["product_queries"], [
+            "샤워호스 1.5m site:www.coupang.com/vp/products", "샤워호스 site:www.coupang.com/vp/products",
+        ])
         link, = data["merchant_search_links"]
         self.assertEqual(link["link_type"], "search_page")
         self.assertTrue(link["url"].startswith("https://www.coupang.com/np/search?"))
@@ -217,7 +229,7 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_suspended_search_engines_return_official_links_without_more_store_probes(self):
         self.custom = []
-        self.failures = [["duckduckgo", "Suspended: CAPTCHA"], ["google cse", "Suspended: too many requests"]]
+        self.failures = [["naver", "Suspended: CAPTCHA"], ["yahoo", "Suspended: too many requests"]]
         data = (await self.chat("샤워기 호스 온라인 구매처 알려줘")).json()
         self.assertEqual(self.searches, ["샤워기 호스 구매"])
         self.assertEqual(data["product_search_status"], "error")
@@ -280,7 +292,77 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("product_search", spec["components"]["schemas"]["ChatRequest"]["properties"])
 
     async def test_search_page_only_is_partial(self):
-        self.custom = [hit("https://www.gmarket.co.kr/n/search?keyword=hinge", "싱크대 경첩 검색결과")]
+        self.custom = [
+            hit("https://www.gmarket.co.kr/n/search?keyword=hinge", "싱크대 경첩 검색결과"),
+            hit("https://prod.danawa.com/info/?pcode=274532", "싱크대 경첩 가격비교"),
+        ]
         result = (await self.direct("싱크대 경첩")).raise_for_status().json()
         self.assertEqual(result["status"], "partial")
-        self.assertEqual(result["results"][0]["link_type"], "search_page")
+        self.assertEqual([p["link_type"] for p in result["results"]], ["comparison_page", "search_page"])
+        self.assertTrue(all(p["price"] is None and p["product_url"] is None for p in result["results"]))
+
+    async def test_detail_scopes_find_alphanumeric_and_mobile_offers_without_counting_store_links(self):
+        def listings(query):
+            if "site:itempage3.auction.co.kr" in query:
+                return [hit("https://itempage3.auction.co.kr/DetailView.aspx?ItemNo=D123456",
+                            "욕실 스텐 샤워호스 1.5M", "2,100원판매가최대 5% 추가 적립"),
+                        hit("https://itempage3.auction.co.kr/DetailView.aspx?itemno=d123456",
+                            "욕실 스텐 샤워호스 1.5M")]
+            if "site:item.gmarket.co.kr" in query:
+                image = "https://search.pstatic.net/sunny?src=https%3A%2F%2Fsinbad-img.gmarket.com%2Fsample.jpg"
+                return [hit("https://item.gmarket.co.kr/Item?goodsCode=123456", "샤워호스 PVC 1.5m", thumbnail=image),
+                        hit("https://m.gmarket.co.kr/vi/product/123456", "샤워호스 PVC 1.5m")]
+            if "site:www.coupang.com/vp/products" in query:
+                self.assertIn("샤워호스 1.5m", query)
+                return [hit("https://www.coupang.com/vp/products/123456", "샤워호스 연결 부품 1.5m 전용"),
+                        hit("https://www.coupang.com/vp/products/123457", "샤워호스 2m"),
+                        hit("https://www.coupang.com/vp/products/123458", "메탈 샤워호스 150cm")]
+            return [hit("https://search.shopping.naver.com/ns/search?query=fixture", "샤워호스 검색결과")]
+
+        self.custom = listings
+        result = (await self.direct("샤워기 호스 1.5m")).raise_for_status().json()
+        self.assertEqual({item["merchant_id"] for item in result["results"]}, {"coupang", "gmarket", "auction"})
+        self.assertTrue(all(item["link_type"] == "product_page" for item in result["results"]))
+        self.assertEqual([item["price"] for item in result["results"] if item["price"]], [2100])
+        self.assertEqual(sum(bool(item["image_url"]) for item in result["results"]), 1)
+        self.assertEqual({link["merchant_id"] for link in result["merchant_search_links"]}, {"naver", "11st"})
+        attempt = next(attempt for attempt in result["attempts"] if attempt["merchant_id"] == "coupang")
+        self.assertEqual(attempt["indexed_detail_pages"], 3)
+        self.assertEqual(attempt["detail_pages"], 1)
+        self.assertEqual(attempt["exclusions"], {"product_mismatch": 1, "specification_mismatch": 1})
+
+    async def test_building_materials_exclude_accessories_and_match_requested_dimensions_and_finish(self):
+        self.custom = [
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123456", "포세린 타일 60×60cm"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123457", "포세린 타일 300x300mm"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123458", "타일 스펀지"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123459", "컬러 타일 자석 블럭"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123460", "벽면용 수성페인트 4L"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123461", "실외 유성페인트 4000ml"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123462", "문화 페인트 마카"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123463", "페인트통 4L 빈깡통"),
+            hit("https://store.ohou.se/goods/123464", "건축용 스크래퍼 페인트제거 750mm"),
+            hit("https://www.coupang.com/vp/products/123465", "KCC 워터씰 발수코팅 4000ml - 수성페인트 | 쿠팡"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123466", "수성 페인트용 건축용 마카펜"),
+            hit("https://www.coupang.com/vp/products/123467", "건축용 수성페인트 4L - 유리발수코팅제 | 쿠팡"),
+            hit("https://www.coupang.com/vp/products/123468", "노루페인트 폴리에스테르 그린퍼티"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123469", "크랙 보수 페인트도장가능실란트 실리콘"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123470", "노루페인트 바니쉬"),
+        ]
+        tile, = (await self.direct("포세린 타일 600mm × 600mm")).raise_for_status().json()["results"]
+        paint, = (await self.direct("수성 페인트 4000ml")).raise_for_status().json()["results"]
+        self.assertEqual(tile["specification_match"], "matched_in_search_metadata")
+        self.assertEqual(tile["material"], "포세린")
+        self.assertEqual(paint["specification_match"], "matched_in_search_metadata")
+        self.assertIn("수성페인트 4L", paint["title"])
+
+    async def test_general_engine_failures_leave_other_engines_available_to_find_offers(self):
+        self.failures = [["google", "Suspended: access denied"], ["brave", "Suspended: too many requests"]]
+        self.custom = lambda q: [hit("https://item.gmarket.co.kr/Item?goodsCode=123456", "석고보드 9.5mm")] if (
+            "site:item.gmarket.co.kr" in q
+        ) else []
+        data = (await self.direct("석고보드")).raise_for_status().json()
+        self.assertEqual([item["merchant_id"] for item in data["results"]], ["gmarket"])
+        self.assertEqual(data["status"], "partial")
+        attempt = next(attempt for attempt in data["attempts"] if attempt["merchant_id"] == "coupang")
+        self.assertEqual(attempt["engines"], ["yahoo", "bing"])

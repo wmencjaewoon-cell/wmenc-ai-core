@@ -130,7 +130,11 @@ const request = {
 
 `쿠팡에서 찾아줘`, `1.5m짜리로 찾아줘`, `더 저렴한 제품은?` 같은 요청은 같은 대화의 상품과 기존 검색 조건을 사용합니다. `products[].merchant_id`는 판매처 식별자입니다. `product_queries`와 `product_attempts[]`는 실제 요청한 검색어와 단계별 결과를 제공합니다. `product_price_order: true`일 때는 검색에서 확인한 가격만 비교에 사용하며 배송비와 옵션별 가격은 판매 페이지에서 확인해야 합니다.
 
-`product_page`에는 상품 상세 주소 `product_url`이 있습니다. 검색 페이지와 가격 비교 페이지는 각각 `search_page`, `comparison_page`이며 `source_url`을 사용합니다. 개별 상세 링크를 찾지 못한 판매처의 공식 검색 페이지는 `merchant_search_links`에 별도로 담습니다. 이 배열은 상품 수, 가격, 재고 집계에서 제외합니다. 이전 웹 화면에서도 `display_answer`로 공식 검색 링크 안내를 볼 수 있습니다.
+`product_page`는 실제 상품 상세 주소 `product_url`로 엽니다. 한 상품군에 상세 결과가 있으면 해당 그룹에는 상품 카드만 담깁니다. 상세 결과가 없는 경우 `search_page`와 `comparison_page`를 `source_url`로 열 수 있습니다. 상세 링크를 찾지 못한 판매처의 공식 검색 페이지는 `merchant_search_links`에 따로 오며 상품·가격·재고 집계에서 제외합니다.
+
+상품의 `retrieved_at`은 검색에서 본 시각입니다. `verification_status: "search_result_only"`는 검색에서 확인한 제목, URL과 선택적 메타데이터를 뜻합니다. `"sale_page_verified"`에는 판매 페이지에서 확인한 `metadata_source_url`과 `metadata_checked_at`이 함께 옵니다. `price_basis`의 `search_snippet`과 `provider_metadata`로 조회 시점의 가격 출처를 표시합니다. `image_url`, `price`, `brand` 또는 `material`이 `null`이면 미확인입니다. 재질과 규격은 원본 제품명이나 공개 상품 메타데이터의 표기입니다.
+
+`product_attempts[]`에는 검색에 사용한 `engines`와 엔진별 원본 건수 `engine_hits`, 상품 필터 적용 전 `indexed_detail_pages`와 적용 후 `detail_pages`, 사유별 `exclusions` 및 `elapsed_ms`가 제공됩니다. 여러 엔진이 같은 URL을 반환하면 해당 결과는 각 엔진의 건수에 포함됩니다. 공개 상세 페이지를 추가로 확인한 경우에는 `product_metadata_checks`에 상태별 건수가 옵니다. 직접 상품 검색에서는 같은 값이 `attempts`, `metadata_checks`, `cached`와 함께 제공됩니다.
 
 ### 단기·중기 날씨 표시
 

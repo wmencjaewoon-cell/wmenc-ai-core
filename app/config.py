@@ -74,6 +74,7 @@ class Settings(BaseModel):
     product_search_max_queries: int = Field(default=3, ge=1, le=3, validation_alias="PRODUCT_SEARCH_MAX_QUERIES")
     product_search_max_total: int = Field(default=10, ge=1, le=10, validation_alias="PRODUCT_SEARCH_MAX_TOTAL")
     product_search_timeout: float = Field(default=15, gt=0, allow_inf_nan=False, validation_alias="PRODUCT_SEARCH_TIMEOUT")
+    product_page_metadata_enabled: bool = Field(default=True, validation_alias="PRODUCT_PAGE_METADATA_ENABLED")
     supabase_enabled: bool = Field(default=False, validation_alias="SUPABASE_ENABLED")
     supabase_url: HttpUrl | None = Field(default=None, validation_alias="SUPABASE_URL")
     supabase_publishable_key: SecretStr | None = Field(default=None, validation_alias="SUPABASE_PUBLISHABLE_KEY")

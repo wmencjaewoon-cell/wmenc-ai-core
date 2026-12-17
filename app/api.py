@@ -320,12 +320,12 @@ async def search_images(
 
 
 @router.get(
-    "/api/v1/search/products", summary="공구 및 부품의 온라인 구매 후보 검색",
-    description="검색 결과에서 상품 상세, 판매처 검색 및 가격 비교 링크를 분류합니다. 검색 시점의 메타데이터입니다.",
+    "/api/v1/search/products", summary="온라인 상품 상세 및 판매처 검색",
+    description="관련 상품의 상세 주소와 확인된 가격·이미지를 제공합니다. 상세 결과가 없으면 판매처 검색이나 가격 비교 링크를 반환합니다.",
     responses=SEARCH_ERROR_RESPONSES,
 )
 async def search_products(
-    query: Annotated[str, Query(min_length=1, max_length=MAX_QUERY_LENGTH, description="공개 공구 또는 부품 이름")],
+    query: Annotated[str, Query(min_length=1, max_length=MAX_QUERY_LENGTH, description="공개 상품명 및 선택 조건")],
     products: Products,
     limit: Annotated[int | None, Query(ge=1, le=10, description="최대 반환 건수. 기본 설정은 5입니다.")] = None,
 ) -> ProductSearchResponse:

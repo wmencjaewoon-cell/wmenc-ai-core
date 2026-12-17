@@ -12,7 +12,7 @@ from app.errors import ApiError
 from app.fresh_search import TimeRange
 from app.image_results import rank_images
 from app.news_http import PublicNewsClient
-from app.product_merchants import MERCHANTS
+from app.product_merchants import MERCHANTS, PRODUCT_SCOPES
 from app.schemas import ImageSearchResponse, SearchSource, WebSearchResponse
 from app.search_query import validate_public_query
 from app.search_results import authoritative_domain, clean_text, public_url, result_score, url_key
@@ -180,16 +180,16 @@ class SearXNGClient:
         return self.settings.product_search_enabled and self._http is not None
 
     async def product_hits(
-        self, query: str, timeout: float, *, scope: str | None = None,
+        self, query: str, timeout: float, *, scope: str | None = None, engines: tuple[str, ...] = (),
     ) -> tuple[list[object], list[str], list[SearchEngineFailure]]:
         if not self.product_enabled:
             raise ApiError(503, "product_search_disabled", "상품 검색이 비활성화되어 있습니다.")
         query = validate_public_query(query)
         if scope is not None:
-            if not any(scope in merchant.domains for merchant in MERCHANTS.values()):
+            if scope not in PRODUCT_SCOPES and not any(scope in merchant.domains for merchant in MERCHANTS.values()):
                 raise ValueError("Unknown product search domain")
             query = f"{query} site:{scope}"
-        data = await self._request(query, "general", timeout)
+        data = await self._request(query, "general", timeout, engines=engines)
         hits, failed, _ = _search_results(data)
         return hits, failed, _engine_details(data)
 
@@ -240,6 +240,7 @@ class SearXNGClient:
 
     async def _request(
         self, query: str, category: str, timeout: float, *, time_range: TimeRange | None = None,
+        engines: tuple[str, ...] = (),
     ) -> object:
         assert self._http is not None
         label = "이미지 검색" if category == "images" else "웹 검색"
@@ -247,9 +248,14 @@ class SearXNGClient:
             "q": query,
             "format": "json",
             "language": self.settings.searxng_language,
-            "categories": category,
             "safesearch": 2,
         }
+        # SearXNG adds engines from categories to an explicit list if both
+        # parameters are present. Product scope probes need the list alone.
+        if engines:
+            params["engines"] = ",".join(engines)
+        else:
+            params["categories"] = category
         if time_range is not None:
             params["time_range"] = time_range
         try:

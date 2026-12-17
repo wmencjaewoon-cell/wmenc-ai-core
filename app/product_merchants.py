@@ -33,6 +33,35 @@ MERCHANTS = {
 
 MAIN_MARKETPLACES = ("coupang", "naver", "gmarket", "auction", "11st", "daiso")
 
+# These are index search scopes. A path points the index at detail pages.
+DETAIL_SCOPES = {
+    "coupang": ("www.coupang.com/vp/products",),
+    "naver": ("smartstore.naver.com", "brand.naver.com"),
+    "gmarket": ("item.gmarket.co.kr",),
+    "auction": ("itempage3.auction.co.kr",),
+    "11st": ("www.11st.co.kr/products",),
+    "daiso": ("prdm.daisomall.co.kr",),
+    "danawa": ("prod.danawa.com",),
+}
+
+SPECIALIST_SCOPES = {
+    "욕실 환풍기": ("himpelshop.com/product",),
+    "실리콘": ("gluemall.co.kr/product",),
+    "전동드릴": ("navimro.com",),
+    "bath": ("mall.iroyalbath.com/goods", "bathday.com/product", "jojomall.co.kr"),
+    "plumbing": ("mall.iroyalbath.com/goods", "bathday.com/product"),
+    "lighting": ("dkled.kr", "ezlight.co.kr"),
+    "electrical": ("dkled.kr",),
+    "door": ("chulmin.co.kr", "iveranda.com"),
+    "furniture": ("iveranda.com", "chulmin.co.kr"),
+    "tools": ("navimro.com", "toolnshop.kr"),
+    "tile": ("tile.or.kr", "kcjmall.com"),
+    "finish": ("gluemall.co.kr", "cmstore.kr"),
+    "paint": ("store.ohou.se/goods",),
+}
+PRODUCT_SCOPES = frozenset(scope for domains in (*DETAIL_SCOPES.values(), *SPECIALIST_SCOPES.values())
+                           for scope in domains)
+
 
 def requested_merchant(text: str) -> str | None:
     for key, merchant in MERCHANTS.items():

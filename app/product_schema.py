@@ -12,6 +12,7 @@ class ProductResult(BaseModel):
     id: int = Field(ge=1)
     title: str
     brand: str | None = None
+    material: str | None = None
     merchant: str
     merchant_id: str | None = None
     product_url: str | None = None
@@ -27,6 +28,8 @@ class ProductResult(BaseModel):
     engine: str | None = None
     retrieved_at: datetime
     verification_status: Literal["search_result_only", "sale_page_verified"] = "search_result_only"
+    metadata_source_url: str | None = None
+    metadata_checked_at: datetime | None = None
     link_type: Literal["product_page", "search_page", "comparison_page"]
 
 
@@ -46,8 +49,13 @@ class ProductSearchAttempt(BaseModel):
     scope: str | None = None
     status: ProductStatus
     provider_candidates: int = 0
+    indexed_detail_pages: int = 0
     results: int = 0
     detail_pages: int = 0
+    engines: list[str] = Field(default_factory=list)
+    engine_hits: dict[str, int] = Field(default_factory=dict)
+    exclusions: dict[str, int] = Field(default_factory=dict)
+    elapsed_ms: int | None = None
     failed_engines: list[str] = Field(default_factory=list)
     engine_failures: list[SearchEngineFailure] = Field(default_factory=list)
     error_code: str | None = None
@@ -68,6 +76,7 @@ class ProductSearchResponse(BaseModel):
     cached: bool = False
     attempts: list[ProductSearchAttempt] = Field(default_factory=list)
     merchant_search_links: list[MerchantSearchLink] = Field(default_factory=list)
+    metadata_checks: dict[str, int] = Field(default_factory=dict)
 
 
 class ProductSearchMetadata(BaseModel):
@@ -79,3 +88,4 @@ class ProductSearchMetadata(BaseModel):
     product_attempts: list[ProductSearchAttempt] = Field(default_factory=list)
     merchant_search_links: list[MerchantSearchLink] = Field(default_factory=list)
     product_price_order: bool = False
+    product_metadata_checks: dict[str, int] = Field(default_factory=dict)

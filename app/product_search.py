@@ -1,7 +1,7 @@
 import asyncio
 import json
-from collections import OrderedDict
-from dataclasses import dataclass
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Literal, Protocol
 
@@ -9,9 +9,11 @@ from app.config import Settings
 from app.errors import ApiError
 from app.ollama import OllamaClient
 from app.product_catalog import (
-    RETAIL_TRADES, ProductCriteria, direct_criteria, online_purchase_requested, product_kind, purchase_is_local, wants_purchase,
+    RETAIL_TRADES, ProductCriteria, direct_criteria, online_purchase_requested, product_kind, purchase_is_local, retail_trades,
+    wants_purchase,
 )
-from app.product_merchants import MAIN_MARKETPLACES, MERCHANTS, merchant_search_url
+from app.product_merchants import DETAIL_SCOPES, MAIN_MARKETPLACES, MERCHANTS, SPECIALIST_SCOPES, merchant_search_url
+from app.product_pages import PublicProductPages
 from app.product_results import order_products, product_key, rank_products
 from app.product_schema import (
     MerchantSearchLink, ProductGroup, ProductResult, ProductSearchAttempt, ProductSearchMetadata, ProductSearchResponse,
@@ -21,19 +23,46 @@ from app.repair_safety import detect_hazards
 from app.repair_schema import RepairItem, RepairResult
 from app.schemas import ChatRequest
 from app.search_query import check_search_privacy, local_only
+from app.search_results import clean_text
 from app.searxng import SearXNGClient
 
 _ERROR_STATUS: dict[int, ProductStatus] = {400: "blocked", 503: "unavailable", 504: "timeout"}
-_ADDITIONAL_STORES = 2
-_MARKET_DETAIL_MINIMUM = 2
+_INDEX_ENGINES = ("naver", "yahoo")
+_PATH_ENGINES = ("yahoo", "bing", "google")
 
 
 def _index_unavailable(attempt: ProductSearchAttempt) -> bool:
     if attempt.error_code:
         return True
     severe = {"captcha", "rate_limited", "access_denied", "timeout", "unavailable", "http_error"}
-    return attempt.provider_candidates == 0 and len({issue.engine for issue in attempt.engine_failures
-                                                      if issue.suspended or issue.reason in severe}) >= 2
+    blocked = {issue.engine for issue in attempt.engine_failures if issue.suspended or issue.reason in severe}
+    selected = set(attempt.engines or _INDEX_ENGINES)
+    return attempt.provider_candidates == 0 and selected <= blocked
+
+
+@dataclass(frozen=True, slots=True)
+class ProductIndexQuery:
+    terms: str
+    merchant: str | None = None
+    scope: str | None = None
+    engines: tuple[str, ...] = ()
+
+
+def _store_queries(request: ProductCriteria, merchant: str) -> list[ProductIndexQuery]:
+    scopes = DETAIL_SCOPES.get(merchant, MERCHANTS[merchant].domains[:1])
+    terms = request.index_terms
+    if merchant == "coupang" and request.kind.index_alias:
+        terms = request.kind.index_alias + terms[len(request.kind.name):]
+    return [ProductIndexQuery(terms, merchant, scope, _PATH_ENGINES if merchant == "coupang" else _INDEX_ENGINES)
+            for scope in scopes]
+
+
+def _detail_merchants(results: list[ProductResult]) -> set[str]:
+    return {item.merchant_id or item.merchant for item in results if item.product_url}
+
+
+def _enough_details(merchants: set[str]) -> bool:
+    return len(merchants) >= 3 and len(merchants & set(MAIN_MARKETPLACES)) >= 2
 
 
 class ProductProvider(Protocol):
@@ -46,6 +75,8 @@ class ProductProvider(Protocol):
 class SearXNGProductProvider:
     def __init__(self, client: SearXNGClient) -> None:
         self._client = client
+        self._pages = PublicProductPages() if client.settings.product_page_metadata_enabled else None
+        self._index_slots = asyncio.Semaphore(4)
 
     @property
     def enabled(self) -> bool:
@@ -53,71 +84,121 @@ class SearXNGProductProvider:
 
     async def find(self, request: ProductCriteria, timeout: float, *, expand: bool) -> ProductSearchResponse:
         query = request.query
-        attempts = []
-        results = []
-        attempted_stores = []
+        attempts: list[ProductSearchAttempt] = []
+        results: list[ProductResult] = []
         deadline = monotonic() + timeout
+        index_deadline = deadline - min(.06, timeout / 4)
 
-        async def lookup(merchant: str | None = None, scope: str | None = None, *, terms: str | None = None) -> None:
-            lookup_query = terms or query
-            effective_query = f"{lookup_query} site:{scope}" if scope else lookup_query
-            remaining = deadline - monotonic() - min(.08, timeout / 5)
-            budget = max(.01, min(remaining, timeout * .25 if attempts else timeout))
-            try:
-                hits, failed, failures = await self._client.product_hits(lookup_query, budget, scope=scope)
-            except ApiError as exc:
-                attempts.append(ProductSearchAttempt(query=effective_query, merchant_id=merchant, scope=scope,
-                                                     status=_ERROR_STATUS.get(exc.status_code, "error"), error_code=exc.detail.code))
+        async def lookup(*probes: ProductIndexQuery) -> None:
+            if monotonic() >= index_deadline:
                 return
-            candidates = rank_products(hits, request)
-            if merchant:
-                candidates = [item for item in candidates if item.merchant_id == merchant]
-            details = sum(item.product_url is not None for item in candidates)
-            status = ("partial" if candidates else "error") if failed else ("success" if candidates else "no_results")
-            attempts.append(ProductSearchAttempt(query=effective_query, merchant_id=merchant, scope=scope, status=status,
-                                                 provider_candidates=len(hits), results=len(candidates), detail_pages=details,
-                                                 failed_engines=failed, engine_failures=failures))
-            results.extend(candidates)
+            suspended = {issue.engine for attempt in attempts for issue in attempt.engine_failures if issue.suspended}
+            active = []
+            for probe in probes:
+                engines = tuple(engine for engine in probe.engines if engine not in suspended)
+                if engines or not probe.engines:
+                    active.append(replace(probe, engines=engines))
+            for attempt, candidates in await asyncio.gather(
+                *(self._lookup(request, probe, index_deadline) for probe in active),
+            ):
+                attempts.append(attempt)
+                results.extend(candidates)
 
         if request.merchant:
-            attempted_stores.append(request.merchant)
-            merchant = MERCHANTS[request.merchant]
-            scopes = ("smartstore.naver.com", "search.shopping.naver.com") if request.merchant == "naver" else merchant.domains[:1]
-            for scope in scopes:
-                await lookup(request.merchant, scope)
-                if attempts[-1].detail_pages or _index_unavailable(attempts[-1]):
+            probes = _store_queries(request, request.merchant)
+            for probe in probes:
+                await lookup(probe)
+                if not attempts or attempts[-1].detail_pages or _index_unavailable(attempts[-1]):
                     break
-            if (len(scopes) == 1 and request.specs and attempts[0].detail_pages == 0 and not _index_unavailable(attempts[0])
-                    and monotonic() < deadline - min(.16, timeout / 3)):
-                broader = ProductCriteria(request.kind, request.brand).query
-                await lookup(request.merchant, scopes[0], terms=broader)
+            if attempts and not _detail_merchants(results) and not _index_unavailable(attempts[-1]):
+                if request.specs:
+                    await lookup(_store_queries(replace(request, specs=()), request.merchant)[0])
+                elif request.merchant == "coupang":
+                    await lookup(replace(probes[0], scope="coupang.com", terms=f"{request.terms} 상품"))
         else:
-            await lookup()
-            venues = {item.merchant_id or item.merchant for item in results if item.product_url}
-            market_venues = set(MAIN_MARKETPLACES) & venues
-            if expand and (
-                len(venues) < 3 or len(market_venues) < _MARKET_DETAIL_MINIMUM
-            ):
-                fallbacks = [key for key in MAIN_MARKETPLACES if key not in market_venues][:_ADDITIONAL_STORES]
-                attempted_stores.extend(fallbacks)
-                for key in fallbacks:
-                    if _index_unavailable(attempts[-1]) or monotonic() >= deadline - min(.16, timeout / 3):
-                        break
-                    await lookup(key, MERCHANTS[key].domains[0])
+            await lookup(ProductIndexQuery(f"{request.index_terms} 구매"))
+            merchants = _detail_merchants(results)
+            if expand and attempts and not _index_unavailable(attempts[0]) and not _enough_details(merchants):
+                await lookup(*(_store_queries(request, key)[0] for key in ("coupang", "gmarket") if key not in merchants))
+                merchants = _detail_merchants(results)
+                if not _enough_details(merchants):
+                    supplements = [_store_queries(request, key)[0] for key in ("naver", "auction", "11st", "daiso")
+                                   if key not in merchants]
+                    specialist = next((domain for trade in (request.kind.name, *retail_trades(request.terms))
+                                       for domain in SPECIALIST_SCOPES.get(trade, ())), None)
+                    if specialist:
+                        supplements.insert(1, ProductIndexQuery(request.index_terms, scope=specialist, engines=_INDEX_ENGINES))
+                    await lookup(*supplements[:4])
 
         ordered = order_products(results, request.price_order)
-        stores_with_details = {item.merchant_id for item in ordered if item.product_url is not None}
+        stores_with_details = _detail_merchants(ordered)
+        checked: dict[str, int] = {}
+        if stores_with_details:
+            details = [item for item in ordered if item.product_url is not None]
+            if self._pages and (page_budget := min(3.5, deadline - monotonic() - min(.03, timeout / 5))) >= .25:
+                details, checked = await self._pages.enrich(
+                    details, request, page_budget, self._client.settings.product_search_max_results,
+                )
+            stores_with_details = _detail_merchants(details)
+            ordered = order_products(details, request.price_order) if details else [
+                item for item in ordered if item.product_url is None
+            ]
+        attempted_stores = list(dict.fromkeys(attempt.merchant_id for attempt in attempts if attempt.merchant_id))
+        if request.merchant and request.merchant not in attempted_stores:
+            attempted_stores.append(request.merchant)
+        if expand and not ordered and not attempted_stores:
+            attempted_stores.extend(("coupang", "naver"))
         links = [MerchantSearchLink(merchant_id=key, merchant=MERCHANTS[key].name, url=url)
                  for key in attempted_stores if key not in stores_with_details
                  if (url := merchant_search_url(key, request.terms)) is not None]
         failed_engines = list(dict.fromkeys(engine for attempt in attempts for engine in attempt.failed_engines))
         errors = {attempt.status for attempt in attempts} - {"success", "no_results"}
         if ordered:
-            status = "partial" if errors else "success"
+            status = "partial" if errors or not stores_with_details else "success"
         else:
-            status = next((value for value in ("timeout", "unavailable", "error", "blocked") if value in errors), "no_results")
+            status = next((value for value in ("timeout", "unavailable", "error", "blocked") if value in errors),
+                          "timeout" if not attempts else "no_results")
         return ProductSearchResponse(query=query, status=status, results=ordered, failed_engines=failed_engines,
-                                     attempts=attempts, merchant_search_links=links)
+                                     attempts=attempts, merchant_search_links=links, metadata_checks=checked)
+
+    async def _lookup(
+        self, request: ProductCriteria, probe: ProductIndexQuery, deadline: float,
+    ) -> tuple[ProductSearchAttempt, list[ProductResult]]:
+        start = monotonic()
+        query = f"{probe.terms} site:{probe.scope}" if probe.scope else probe.terms
+        fields = dict(query=query, merchant_id=probe.merchant, scope=probe.scope, engines=list(probe.engines))
+        try:
+            async with asyncio.timeout(max(.001, deadline - monotonic())):
+                async with self._index_slots:
+                    budget = min(5.0 if probe.scope is None else 3.8, max(.001, deadline - monotonic()))
+                    hits, failed, failures = await self._client.product_hits(probe.terms, budget, scope=probe.scope, engines=probe.engines)
+        except TimeoutError:
+            return ProductSearchAttempt(**fields, status="timeout", error_code="searxng_timeout",
+                                        elapsed_ms=round((monotonic() - start) * 1000)), []
+        except ApiError as exc:
+            return ProductSearchAttempt(**fields, status=_ERROR_STATUS.get(exc.status_code, "error"),
+                                        error_code=exc.detail.code, elapsed_ms=round((monotonic() - start) * 1000)), []
+
+        excluded: Counter[str] = Counter()
+        indexed: Counter[str] = Counter()
+        engine_hits: Counter[str] = Counter()
+        for hit in hits:
+            if isinstance(hit, dict):
+                engines = hit.get("engines")
+                names = engines if isinstance(engines, list) else [hit.get("engine")]
+                engine_hits.update({name for raw in names if (name := clean_text(raw, 80))})
+        candidates = rank_products(hits, request, merchant=probe.merchant,
+                                   scoped_host=probe.scope.split("/", 1)[0] if probe.scope and not probe.merchant else None,
+                                   exclusions=excluded, indexed=indexed)
+        status = ("partial" if candidates else "error" if not hits else "no_results") if failed else (
+            "success" if candidates else "no_results"
+        )
+        return ProductSearchAttempt(
+            **fields, status=status, provider_candidates=len(hits), results=len(candidates),
+            indexed_detail_pages=indexed["product_page"], detail_pages=sum(item.product_url is not None for item in candidates),
+            elapsed_ms=round((monotonic() - start) * 1000), engine_hits=dict(engine_hits),
+            exclusions=dict(excluded), failed_engines=failed, engine_failures=failures,
+        ), candidates
 
 
 @dataclass(slots=True)
@@ -175,10 +256,11 @@ class ProductSearchService:
 
     async def _find(self, target: ProductTarget) -> ProductSearchResponse:
         timeout = self.settings.product_search_timeout
+        deadline = monotonic() + timeout
         try:
             async with asyncio.timeout(timeout):
                 async with self._slots:
-                    return await self._provider.find(target.request, timeout, expand=target.expand)
+                    return await self._provider.find(target.request, deadline - monotonic(), expand=target.expand)
         except TimeoutError:
             return ProductSearchResponse(query=target.query, status="timeout")
         except ApiError as exc:
@@ -193,7 +275,7 @@ class ProductSearchService:
         result = task.result()
         if result.status not in {"success", "no_results", "partial"}:
             return
-        ttl = 300 if result.status == "success" else 90 if result.results else 45
+        ttl = (300 if result.status == "success" else 120) if any(item.product_url for item in result.results) else 35
         self._cache[key] = monotonic() + ttl, result
         if len(self._cache) > 128:
             self._cache.popitem(last=False)
@@ -231,7 +313,7 @@ class ProductSearchService:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     async def search_direct(self, text: str, limit: int | None) -> ProductSearchResponse:
-        query, terms = direct_criteria(text)
+        query, terms = direct_criteria(text, plain_item=True)
         if detect_hazards(query):
             raise ApiError(400, "product_search_restricted", "위험한 작업은 점검 범위를 확인하는 것이 우선입니다.")
         if not self.enabled:
@@ -247,6 +329,7 @@ class ProductSearchService:
             failed_engines=list(dict.fromkeys(engine for result in results.values() for engine in result.failed_engines)),
             cached=bool(results) and all(result.cached for result in results.values()),
             attempts=metadata.product_attempts, merchant_search_links=metadata.merchant_search_links,
+            metadata_checks=metadata.product_metadata_checks,
         )
 
     async def for_chat(
@@ -336,11 +419,15 @@ class ProductSearchService:
             status = next((value for value in ("error", "timeout", "unavailable", "disabled") if value in statuses), "no_results")
         attempts = [attempt for result in results.values() for attempt in result.attempts]
         links = {link.url: link for result in results.values() for link in result.merchant_search_links}
+        checked: Counter[str] = Counter()
+        for result in results.values():
+            checked.update(result.metadata_checks)
         return ProductSearchMetadata(
             product_search_used=bool(products), product_search_status=status,
             product_queries=list(dict.fromkeys(attempt.query for attempt in attempts)) or list(results),
             products=products, product_groups=groups, product_attempts=attempts, merchant_search_links=list(links.values()),
             product_price_order=any(target.request.price_order for target in targets),
+            product_metadata_checks=dict(checked),
         )
 
 

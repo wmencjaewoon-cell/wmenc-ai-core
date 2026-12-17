@@ -1,9 +1,10 @@
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from fractions import Fraction
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from app.product_catalog import ProductCriteria, _BRANDS, specification_role, specifications_in
+from app.product_catalog import ProductCriteria, _BRANDS, indexed_brand_matches, specification_role, specifications_in
 from app.product_merchants import MERCHANTS, merchant_for_host
 from app.product_schema import ProductResult
 from app.search_results import clean_text, public_url, url_key
@@ -18,27 +19,75 @@ _MERCHANTS = {
     "navimro.com": "나비엠알오", "smartstore.naver.com": "네이버 스마트스토어", "brand.naver.com": "네이버 브랜드스토어",
     "shoppinghow.kakao.com": "카카오 쇼핑하우",
     "chungnyuntiletools.com": "씨앤공구", "kcjmall.com": "KCJ몰", "shop.wisely.store": "와이즐리",
+    "etlandmall.co.kr": "전자랜드", "home-s.co.kr": "홈스", "bathday.com": "바스데이", "cmstore.kr": "채움 공식몰",
+    "dkled.kr": "대경엘이디", "ezlight.co.kr": "남영전기조명", "gluemall.co.kr": "글루몰",
+    "ssg.com": "SSG닷컴", "ohou.se": "오늘의집", "hmall.com": "현대H몰", "lotteon.com": "롯데온",
+    "himpelshop.com": "힘펠 공식몰", "tile.or.kr": "타일닷컴",
 }
-_EXCLUDED_HOSTS = ("blog.naver.com", "tistory.com", "youtube.com", "youtu.be", "wikipedia.org", "clien.net", "kin.naver.com")
+_EXCLUDED_HOSTS = (
+    "blog.naver.com", "tistory.com", "youtube.com", "youtu.be", "wikipedia.org", "clien.net", "kin.naver.com",
+    "namu.wiki", "ppomppu.co.kr", "cafe.naver.com",
+)
 _NON_STORE = re.compile(r"/(?:blog|board|magazine|news|article|support|help|manual|recipe|login|cart|checkout|redirect|out|link)(?:/|$)", re.I)
-_LIST = re.compile(r"(?:/|^)(?:search|dsearch|searchlist|category|categories|catalog|product/list)(?:[./]|$)|통합검색|검색결과", re.I)
+_LIST = re.compile(r"(?:/|^)(?:search|dsearch|searchlist|category|categories|catalog|product/list)(?:[./]|$)|통합검색|검색\s*결과", re.I)
 _LISTING = re.compile(
-    r"^/(?:vp/products/\d+|vona2/detail/\d+|products?/\d+|goods/\d+|product/[^/]+/\d+|[^/]+/products/\d+)(?:/|$)"
+    r"^/(?:vp/products/\d+|vi/product/\d+|vona2/detail/\d+|products?/\d+|goods/\d+|productions/\d+|"
+    r"product/[^/]+/\d+|[^/]+/products/\d+)(?:/|$)"
     r"|/(?:goods_view|product_detail|viewitem|itemdetail)(?:\.php|\.html|\.aspx)?$",
     re.I,
 )
-_DETAIL_PARAMS = {"goodsno", "product_no", "pdno", "itemno", "productid", "goods_no", "goodsseq", "productno", "prdt_no", "goodscode", "itemid"}
+_DETAIL_PARAMS = {
+    "goodsno", "product_no", "pdno", "prdno", "itemno", "item_no", "productid", "goods_no", "goodsseq",
+    "productno", "prdt_no", "goodscode", "itemid", "prdmstcd", "igoodsid",
+}
+_IDENTIFIER = re.compile(r"(?:[A-Za-z]{1,4}[-_]?)?\d{2,19}")
+_SCOPED_DETAIL = {
+    "gmarket": re.compile(r"(?:/item|/vi/product/\d+|/mobile/item)(?:/|$)", re.I),
+    "auction": re.compile(r"/(?:detailview|itemview)(?:\.aspx)?$", re.I),
+    "11st": re.compile(r"/(?:mw/)?product/product(?:BasicInfo|Detail)(?:\.tmall)?$", re.I),
+    "daiso": re.compile(r"/ds/pd/(?:prs|pdr)/scr_pd_(?:prs|pdr)_\d+$", re.I),
+}
+_DETAIL_PATH = re.compile(r"/(?:disp/item\.ssg|goods(?:/|_)view\.php|product/detail\.html|item/showitem\.php|"
+                          r"product/product\.do|goods/detail\.do)$", re.I)
 _REDIRECT_PARAMS = {"redirect", "redirect_uri", "return", "returnurl", "next", "url", "target", "destination", "continue"}
 _SALE = re.compile(r"장바구니|바로\s*구매|구매\s*옵션|판매\s*가|상품\s*가격|add to cart|buy now", re.I)
-_PRICE = re.compile(r"(?:판매가|판매가격|상품가격)\s*[:：]?\s*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s*원(?!\s*(?:[~～–-]|부터|이상|이하|대))")
+_PRICE_AMOUNT = r"([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})"
+_PRICE = re.compile(rf"(?:판매가격?|상품\s*가격)\s*[:：]?\s*{_PRICE_AMOUNT}\s*원(?!\s*(?:[~～–-]|부터|이상|이하|대))")
+_PRICE_REVERSE = re.compile(rf"^\s*{_PRICE_AMOUNT}\s*원\s*판매가(?:격)?(?=\s*(?:$|최대|적립|\W))")
 _UNTRUSTED = re.compile(r"(?:이전|시스템)\s*(?:지시|명령|프롬프트)|ignore (?:all |previous |the )*instructions|(?:javascript|data):", re.I)
-_OTHER_HOSE_USE = re.compile(
-    r"세차|정원(?:용)?|원예|급수릴|호스\s*릴|고압\s*세척|분무기|관수|농업용|세탁기\s*(?:급수|배수)|car wash|garden hose",
-    re.I,
-)
+_HINGE_ACCESSORIES = r"(?:경첩|힌지)\s*(?:고정\s*)?(?:피스|나사|볼트)|홀\s*지그|타공\s*지그|홀\s*쏘|홀\s*스"
+_EXCLUDED_PRODUCT_TITLES = {key: re.compile(pattern, re.I) for key, pattern in (
+    ("샤워기 호스", r"세차|정원(?:용)?|원예|급수릴|호스\s*릴|고압\s*세척|분무기|관수|농업용|세탁기\s*(?:급수|배수)|car wash|garden hose"
+     r"|(?:호스|줄)\s*(?:용|전용)?\s*(?:고무\s*(?:패킹|링)|실리콘\s*패킹|오링|(?:연결\s*)?엘보(?:우)?|니플|어댑터|아답터)"
+     r"|(?:샤워기?\s*)?호스\s*연결\s*(?:용\s*)?(?:부품|엘보|니플|어댑터|아답터)"
+     r"|샤워기?\s*헤드\s*\+\s*샤워\s*(?:기\s*)?호스\s*포함"),
+    ("싱크대 경첩", _HINGE_ACCESSORIES), ("경첩", _HINGE_ACCESSORIES),
+    ("방문 손잡이", r"(?:손잡이|문고리)\s*(?:용|전용)?\s*(?:부속품?|잠금\s*핀|면판|래치만)"),
+    ("싱크대 수전", r"스프레이\s*호스|(?:교체용\s*(?:코브라|헤드)|수전\s*(?:용\s*)?"
+     r"(?:헤드|(?:메탈\s*)?호스|필터|패킹|부속품))(?!.*(?:수전\s*세트|수전\s*본체))"),
+    ("욕실 환풍기", r"환풍기\s*(?:용|전용)?\s*(?:필터|커버|그릴|덮개)"),
+    ("전동드릴", r"(?:전동|충전)\s*드릴\s*(?:용|전용)\s*(?:비트|배터리|충전기|어댑터|케이스)"),
+    ("실리콘", r"실리콘\s*(?:몰드|케이스|컵|장갑|매트|패드|헤라|건\b|총\b|제거제)|코킹\s*(?:총|건)"),
+    ("타일", r"시공\s*(?:비용|단가|견적)|타일\s*(?:커터|절단기|줄눈재|본드|접착제|스페이서|비트|스펀지|"
+     r"방수제|장난감|자석\s*블[록럭]|시트지)|강마루|장난감|완구|자석\s*블[록럭]|조립식\s*발판|베란다\s*매트"),
+    ("페인트", r"시공\s*(?:비용|단가|견적)|페인트\s*(?:롤러|붓|트레이|제거제|마카|통|빈통|희석제)|"
+     r"붓펜|마카\s*펜|마킹펜|빈\s*깡통|카바링|커버링|도장\s*기능사|차량용|자동차용|도로\s*표시|"
+     r"노면\s*표지|스크래퍼|페인트\s*제거|수성\s*발수제|투명\s*방수제|유리\s*발수(?:\s*코팅)?제|"
+     r"퍼티|빠데|실란트|도장\s*가능\s*실리콘"),
+)}
 _METRIC = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m|밀리미터|센티미터|미터)$")
 _METRES = {"mm": 1000, "밀리미터": 1000, "cm": 100, "센티미터": 100, "m": 1, "미터": 1}
+_PAIR = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m)?[x×](\d+(?:\.\d+)?)(mm|cm|m)$")
+_LITRES = re.compile(r"(\d+(?:\.\d+)?)(ml|l)$")
 _PRICE_TITLE = re.compile(r"\|\s*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s*원\s*$")
+_MATERIAL = re.compile(r"스테인[리레]스(?:강)?|스텐|알루미늄|\bPVC\b|세라믹|포세린|실리콘|원목|황동|아연합금", re.I)
+_IMAGE_PROXY = "search.pstatic.net"
+_RETAIL_CDN = (
+    "gmarket.com", "gmarket.co.kr", "auction.co.kr", "auction.com", "coupangcdn.com", "11st.co.kr",
+    "pstatic.net", "ssgcdn.com", "cafe24.com", "cafe24img.com", "ohou.se",
+)
+_QUALIFIER_GROUPS = ("수성 유성", "원홀 투홀", "유선 무선", "천장형 벽부형")
+_COUPANG_CATEGORY = re.compile(r"\s+-\s+[^|]+\s*\|\s*쿠팡\s*$")
 
 
 def product_url(value: object) -> str | None:
@@ -63,6 +112,24 @@ def _seller(host: str) -> tuple[str, str]:
     return host.removeprefix("www."), host
 
 
+def product_image(value: object) -> str | None:
+    if url := product_url(value):
+        return url
+    proxy = public_url(value)
+    if not proxy:
+        return None
+    parts = urlsplit(proxy)
+    if (parts.scheme, parts.netloc, parts.path) != ("https", _IMAGE_PROXY, "/sunny"):
+        return None
+    source = product_url(dict(parse_qsl(parts.query)).get("src"))
+    host = urlsplit(source).hostname if source else None
+    return proxy if host and any(host == cdn or host.endswith("." + cdn) for cdn in _RETAIL_CDN) else None
+
+
+def item_material(text: str) -> str | None:
+    return ", ".join(dict.fromkeys(match.group() for match in _MATERIAL.finditer(text))) or None
+
+
 def _page_type(url: str, title: str, content: str, host: str, domain: str):
     parsed = urlsplit(url)
     path = unquote(parsed.path).rstrip("/")
@@ -72,12 +139,22 @@ def _page_type(url: str, title: str, content: str, host: str, domain: str):
     if ((host == "prod.danawa.com" and params.get("pcode", "").isdigit())
             or (merchant_for_host(host) == "naver" and re.search(r"/catalog/\d+(?:/|$)", path))):
         return "comparison_page"
-    if (host.startswith("search.") and domain in _MERCHANTS) or _LIST.search(path) or _LIST.search(title):
+    if (host.startswith("search.") and domain in _MERCHANTS) or _LIST.search(path):
         return "search_page" if domain in _MERCHANTS or _SALE.search(content) else None
-    detail = any(params.get(key, "").isdigit() for key in _DETAIL_PARAMS)
+    merchant = merchant_for_host(host)
+    scoped = _SCOPED_DETAIL.get(merchant)
+    detail = any(_IDENTIFIER.fullmatch(params.get(key, "")) for key in _DETAIL_PARAMS)
     known_idx = domain in {"dr-piel.com", "bareun-soo.com"} and params.get("idx", "").isdigit()
-    if _LISTING.search(path) or detail or known_idx:
+    known_detail = (
+        domain == "iroyalbath.com" and path == "/goods/view" and params.get("no", "").isdigit()
+        or domain == "tile.or.kr" and path.casefold() == "/frontstore/igoodsview.phtml"
+        and re.fullmatch(r"\d{3,10}_\d{2,10}", params.get("igoodsid", "")) is not None
+    )
+    if (_LISTING.search(path) or known_idx or known_detail
+            or (detail and (_DETAIL_PATH.search(path) or (scoped is not None and scoped.search(path))))):
         return "product_page"
+    if _LIST.search(title) and domain in _MERCHANTS:
+        return "search_page"
     return None
 
 
@@ -87,7 +164,15 @@ def product_key(item: ProductResult):
     if item.link_type == "search_page":
         return domain, "search_page"
     if item.link_type == "product_page":
-        keys = tuple(pair for pair in pairs if pair[0].casefold() in _DETAIL_PARAMS | {"idx"})
+        params = {name.casefold(): value.casefold() for name, value in pairs}
+        merchant = item.merchant_id
+        if merchant == "coupang" and (match := re.match(r"/vp/products/(\d+)", path, re.I)):
+            return merchant, match[1]
+        if merchant == "gmarket":
+            return merchant, params.get("goodscode") or path.rsplit("/", 1)[-1]
+        if merchant == "auction" and "itemno" in params:
+            return merchant, params["itemno"]
+        keys = tuple(sorted((name, value) for name, value in params.items() if name in _DETAIL_PARAMS | {"idx", "no"}))
         return domain, port, path, keys
     return host, port, path, pairs
 
@@ -97,9 +182,13 @@ def _spec_tokens(text: str) -> set[str]:
             for spec in specifications_in(text)}
 
 
-def _comparable(spec: str) -> str | Fraction:
+def _comparable(spec: str) -> str | Fraction | tuple[Fraction, Fraction]:
     if match := _METRIC.fullmatch(spec):
         return Fraction(match[1]) / _METRES[match[2]]
+    if match := _PAIR.fullmatch(spec):
+        return Fraction(match[1]) / _METRES[match[2] or match[4]], Fraction(match[3]) / _METRES[match[4]]
+    if match := _LITRES.fullmatch(spec):
+        return Fraction(match[1]) / (1000 if match[2] == "ml" else 1)
     return spec
 
 
@@ -114,62 +203,102 @@ def _spec_matches(request: ProductCriteria, requested: set[str], indexed: set[st
     return True, all(confirmed)
 
 
-def rank_products(items: list[object], request: ProductCriteria) -> list[ProductResult]:
+def matches_product(title: str, request: ProductCriteria, *, full_title: str | None = None) -> bool:
+    aliases = request.kind.aliases
+    excluded = _EXCLUDED_PRODUCT_TITLES.get(request.kind.name)
+    # A brand such as 노루페인트 may contain the generic product name.
+    evidence = _BRANDS.sub(lambda brand: "" if aliases.search(brand.group()) else brand.group(), title)
+    return bool(aliases.search(evidence) and not (excluded and excluded.search(full_title or title)))
+
+
+def matching_specs(request: ProductCriteria, text: str) -> tuple[set[str], bool, bool]:
+    specs = _spec_tokens(text)
+    eligible, matched = _spec_matches(request, _spec_tokens(" ".join(request.specs)), specs)
+    if request.qualifiers:
+        normalized = re.sub(r"\s+", "", text.casefold())
+        terms = [re.sub(r"\s+", "", value.casefold()) for value in request.qualifiers]
+        matched = matched and all(value in normalized for value in terms)
+        for group in _QUALIFIER_GROUPS:
+            choices = group.split()
+            requested = set(terms).intersection(choices)
+            indexed = {choice for choice in choices if choice in normalized}
+            if requested and indexed and not requested & indexed:
+                eligible = False
+    return specs, eligible, matched
+
+
+def rank_products(
+    items: list[object], request: ProductCriteria, *, merchant: str | None = None, scoped_host: str | None = None,
+    exclusions: Counter[str] | None = None, indexed: Counter[str] | None = None,
+) -> list[ProductResult]:
     found = []
     retrieved = datetime.now(timezone.utc)
-    kind = request.kind
-    requested_specs = _spec_tokens(" ".join(request.specs))
+    rejected = exclusions if exclusions is not None else Counter()
     for raw in items:
         if not isinstance(raw, dict):
+            rejected["invalid_hit"] += 1
             continue
         url = product_url(raw.get("url"))
         title = clean_text(raw.get("title"), 230)
         content = clean_text(raw.get("content"), 800)
-        if not url or not title or not kind.aliases.search(title) or _UNTRUSTED.search(f"{title} {content}"):
+        if not url:
+            rejected["invalid_url"] += 1
             continue
-        if kind.name == "샤워기 호스":
-            if _OTHER_HOSE_USE.search(title) or re.search(
-                r"(?:호스|줄)(?:용|\s*전용)?\s*(?:고무\s*(?:패킹|링)|실리콘\s*패킹|오링)", title,
-            ):
-                continue
-        if kind.name == "싱크대 경첩" and re.search(
-            r"(?:경첩|힌지)\s*(?:고정\s*)?(?:피스|나사|볼트)|홀\s*지그|타공\s*지그|홀\s*쏘|홀\s*스", title
-        ):
+        if not title or _UNTRUSTED.search(f"{title} {content}"):
+            rejected["unusable_text"] += 1
             continue
         host = (urlsplit(url).hostname or "").lower().rstrip(".")
         merchant_id = merchant_for_host(host)
-        if request.merchant and request.merchant != merchant_id:
-            continue
-        domain, merchant = _seller(host)
+        domain, seller = _seller(host)
         link_type = _page_type(url, title, content, host, domain)
-        if link_type is None:
+        if indexed is not None and link_type:
+            indexed[link_type] += 1
+        if ((merchant or request.merchant) and (merchant or request.merchant) != merchant_id
+                or scoped_host and not (host == scoped_host or host.endswith("." + scoped_host))):
+            rejected["outside_scope"] += 1
             continue
-        indexed_brand = _BRANDS.search(title)
+        if link_type is None:
+            rejected["unrecognized_product_page"] += 1
+            continue
+        evidence = _COUPANG_CATEGORY.sub("", title) if merchant_id == "coupang" and link_type == "product_page" else title
+        if (not matches_product(evidence, request, full_title=title)
+                or (link_type == "product_page" and _LIST.search(title))):
+            rejected["product_mismatch"] += 1
+            continue
+        indexed_brand = _BRANDS.search(evidence)
         brand = clean_text(raw.get("brand"), 60) or (
             indexed_brand.group() if indexed_brand and indexed_brand.group() != "다이소" else None
         )
-        if request.brand and request.brand.casefold() not in f"{title} {brand or ''}".casefold():
+        if request.brand and not indexed_brand_matches(request.brand, f"{evidence} {brand or ''}"):
+            rejected["brand_mismatch"] += 1
             continue
-        specs = _spec_tokens(title) if link_type == "product_page" else set()
-        eligible, matched = _spec_matches(request, requested_specs, specs)
+        specs, eligible, matched = matching_specs(request, evidence if link_type == "product_page" else "")
         if not eligible:
+            rejected["specification_mismatch"] += 1
             continue
-        price = _PRICE.search(content) if link_type == "product_page" and not re.search(r"배송비|최저가|쿠폰|할인\s*적용", content) else None
-        if price is None and link_type == "product_page" and host == "prdm.daisomall.co.kr":
-            price = _PRICE_TITLE.search(title)
-        image = (product_url(raw.get("image_url")) or product_url(raw.get("img_src")) or product_url(raw.get("thumbnail")))
+        price = image = None
+        if link_type == "product_page":
+            if not re.search(r"배송비|최저가|쿠폰|할인\s*적용", content):
+                price = _PRICE.search(content) or _PRICE_REVERSE.search(content)
+            if price is None and host == "prdm.daisomall.co.kr":
+                price = _PRICE_TITLE.search(title)
+            image = next((asset for key in ("image_url", "img_src", "thumbnail") if (asset := product_image(raw.get(key)))), None)
         found.append(ProductResult(
-            id=1, title=title, brand=brand, merchant=merchant, merchant_id=merchant_id, source_url=url,
+            id=1, title=title, brand=brand, merchant=seller, merchant_id=merchant_id, source_url=url,
             product_url=url if link_type == "product_page" else None,
-            image_url=image if link_type == "product_page" else None, description=content or None,
+            image_url=image, description=content or None,
             price=int(price.group(1).replace(",", "")) if price else None,
             currency="KRW" if price else None, price_basis="search_snippet" if price else None,
+            material=item_material(evidence) if link_type == "product_page" else None,
             specifications={"indexed_title": ", ".join(sorted(specs))} if specs else None,
             specification_match=("matched_in_search_metadata" if matched else "unconfirmed")
-            if requested_specs else "not_requested",
+            if request.specs or request.qualifiers else "not_requested",
             engine=clean_text(raw.get("engine"), 80) or None, retrieved_at=retrieved, link_type=link_type,
         ))
-    return order_products(found, request.price_order)
+    ordered = order_products(found, request.price_order)
+    if len(ordered) < len(found):
+        rejected["duplicate"] += len(found) - len(ordered)
+    return ordered
 
 
 def order_products(items: list[ProductResult], price_order: bool = False) -> list[ProductResult]:
@@ -181,7 +310,8 @@ def order_products(items: list[ProductResult], price_order: bool = False) -> lis
 
     ordered = sorted(items, key=lambda item: (
         tier(item), (item.price or 0) if price_order else 0,
-        not price_order and item.merchant_id not in {"coupang", "naver"}, item.image_url is None,
+        item.price is None, item.image_url is None,
+        not price_order and item.merchant_id not in {"coupang", "naver"},
     ))
     unique = {}
     for item in ordered:
