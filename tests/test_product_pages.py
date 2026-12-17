@@ -40,6 +40,8 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "verified")
         self.assertEqual((item.price, item.currency, item.price_basis), (25000, "KRW", "provider_metadata"))
         self.assertEqual((item.brand, item.material, item.image_url), ("힘펠", "ABS", _IMAGE))
+        self.assertEqual(item.image_status, "manufacturer_official")
+        self.assertEqual(item.image_evidence.match_basis, "product_page_metadata")
         self.assertEqual(item.specifications, {"product_metadata": "90cmh"})
         self.assertIsNone(item.availability)
         self.assertEqual(item.metadata_source_url, _URL)
@@ -53,6 +55,19 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(item.price_basis)
         restricted = '<meta name="robots" content="nosnippet">' + document(price=25000, priceCurrency="KRW")
         self.assertEqual(_metadata(restricted, _URL, candidate(), self.criteria), ("preview_denied", None))
+
+    def test_website_preview_uses_its_canonical_product_and_does_not_upgrade_price_evidence(self):
+        html = ('<meta property="og:type" content="website">'
+                '<meta property="og:title" content="힘펠 욕실 환풍기 C2">'
+                '<meta property="og:url" content="https://himpelshop.com/product/fan/88/">'
+                '<meta property="og:image:secure_url" content="/assets/fan.jpg">')
+        status, item = _metadata(html, _URL, candidate(), self.criteria)
+        self.assertEqual(status, "image_preview_verified")
+        self.assertEqual(item.image_url, _IMAGE)
+        self.assertEqual(item.verification_status, "search_result_only")
+        self.assertIsNone(item.price)
+        mismatch = html.replace("/fan/88/", "/fan/89/")
+        self.assertEqual(_metadata(mismatch, _URL, candidate(), self.criteria), ("no_structured_product", None))
 
     async def test_robots_and_access_denied_prevent_followup_http_requests(self):
         with patch.object(self.pages, "_get", new=AsyncMock(return_value=(200, "User-agent: *\nDisallow: /product/"))):

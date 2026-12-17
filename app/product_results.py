@@ -6,7 +6,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from app.product_catalog import ProductCriteria, _BRANDS, indexed_brand_matches, specification_role, specifications_in
 from app.product_merchants import MERCHANTS, merchant_for_host
-from app.product_schema import ProductResult
+from app.product_schema import ProductImageEvidence, ProductResult
 from app.search_results import clean_text, public_url, url_key
 
 _MERCHANTS = {
@@ -41,6 +41,9 @@ _DETAIL_PARAMS = {
     "productno", "prdt_no", "goodscode", "itemid", "prdmstcd", "igoodsid",
 }
 _IDENTIFIER = re.compile(r"(?:[A-Za-z]{1,4}[-_]?)?\d{2,19}")
+_LISTING_NUMBER = re.compile(r"(?:[a-z]{1,4}[-_]?)?\d{2,19}(?:_\d{2,10})?", re.I)
+_VARIANT_KEYS = frozenset({"itemid", "vendoritemid", "optionid", "optno", "selectedoptionno", "sku"})
+_PRODUCT_DISPLAY_SUFFIX = re.compile(r"/category/\d+(?:/display/\d+)?$", re.I)
 _SCOPED_DETAIL = {
     "gmarket": re.compile(r"(?:/item|/vi/product/\d+|/mobile/item)(?:/|$)", re.I),
     "auction": re.compile(r"/(?:detailview|itemview)(?:\.aspx)?$", re.I),
@@ -86,6 +89,11 @@ _RETAIL_CDN = (
     "gmarket.com", "gmarket.co.kr", "auction.co.kr", "auction.com", "coupangcdn.com", "11st.co.kr",
     "pstatic.net", "ssgcdn.com", "cafe24.com", "cafe24img.com", "ohou.se",
 )
+_NON_PRODUCT_IMAGE = re.compile(r"(?:^|[/_.-])(?:logo|favicon|icon|placeholder|no[-_]?image|blank|spacer|banner)(?:[./_-]|$)", re.I)
+_RASTER_PATH = re.compile(r"\.(?:jpe?g|png|webp|avif|gif)$", re.I)
+_ASSET_PARAMETERS = _REDIRECT_PARAMS | {
+    "uri", "src", "file", "filepath", "path", "location", "token", "signature", "x-amz-signature", "authorization",
+}
 _QUALIFIER_GROUPS = ("수성 유성", "원홀 투홀", "유선 무선", "천장형 벽부형")
 _COUPANG_CATEGORY = re.compile(r"\s+-\s+[^|]+\s*\|\s*쿠팡\s*$")
 
@@ -114,6 +122,19 @@ def _seller(host: str) -> tuple[str, str]:
 
 def product_image(value: object) -> str | None:
     if url := product_url(value):
+        parts = urlsplit(url)
+        path = unquote(unquote(parts.path))
+        if (parts.scheme != "https" or len(url) > 1800 or not _RASTER_PATH.search(path)
+                or _NON_PRODUCT_IMAGE.search(path) or re.search(r"[\x00-\x1f\x7f-\x9f\\]", path)
+                or any(segment in {".", ".."} for segment in path.split("/"))):
+            return None
+        try:
+            params = parse_qsl(parts.query, max_num_fields=24)
+        except ValueError:
+            return None
+        if any(key.casefold() in _ASSET_PARAMETERS or re.search(r"(?i)(?:https?://|^//|[\\\x00-\x1f])", unquote(val))
+               for key, val in params):
+            return None
         return url
     proxy = public_url(value)
     if not proxy:
@@ -121,9 +142,20 @@ def product_image(value: object) -> str | None:
     parts = urlsplit(proxy)
     if (parts.scheme, parts.netloc, parts.path) != ("https", _IMAGE_PROXY, "/sunny"):
         return None
-    source = product_url(dict(parse_qsl(parts.query)).get("src"))
+    try:
+        params = parse_qsl(parts.query, max_num_fields=2)
+    except ValueError:
+        return None
+    if len({key for key, _ in params}) != len(params) or any(
+        key not in {"src", "type"} or (key == "type" and not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", value))
+        for key, value in params
+    ):
+        return None
+    source = product_url(dict(params).get("src"))
     host = urlsplit(source).hostname if source else None
-    return proxy if host and any(host == cdn or host.endswith("." + cdn) for cdn in _RETAIL_CDN) else None
+    return proxy if host and product_image(source) and any(
+        host == cdn or host.endswith("." + cdn) for cdn in _RETAIL_CDN
+    ) else None
 
 
 def item_material(text: str) -> str | None:
@@ -139,7 +171,8 @@ def _page_type(url: str, title: str, content: str, host: str, domain: str):
     if ((host == "prod.danawa.com" and params.get("pcode", "").isdigit())
             or (merchant_for_host(host) == "naver" and re.search(r"/catalog/\d+(?:/|$)", path))):
         return "comparison_page"
-    if (host.startswith("search.") and domain in _MERCHANTS) or _LIST.search(path):
+    listing_path = _PRODUCT_DISPLAY_SUFFIX.sub("", path)
+    if (host.startswith("search.") and domain in _MERCHANTS) or _LIST.search(listing_path):
         return "search_page" if domain in _MERCHANTS or _SALE.search(content) else None
     merchant = merchant_for_host(host)
     scoped = _SCOPED_DETAIL.get(merchant)
@@ -158,22 +191,45 @@ def _page_type(url: str, title: str, content: str, host: str, domain: str):
     return None
 
 
+def product_detail_key(url: str) -> tuple:
+    host, port, path, pairs = url_key(url)
+    domain, _ = _seller(host)
+    params = {name.casefold(): value.casefold() for name, value in pairs}
+    merchant = merchant_for_host(host)
+    if merchant == "coupang" and (match := re.match(r"/vp/products/(\d+)", path, re.I)):
+        return merchant, match[1]
+    if merchant == "gmarket":
+        return merchant, params.get("goodscode") or path.rsplit("/", 1)[-1]
+    if merchant == "auction" and "itemno" in params:
+        return merchant, params["itemno"]
+    keys = tuple(sorted((name, value) for name, value in params.items() if name in _DETAIL_PARAMS | {"idx", "no"}))
+    return domain, port, path, keys
+
+
+def product_listing_number(url: str) -> str:
+    parts = urlsplit(url)
+    for name, value in parse_qsl(parts.query):
+        if name.casefold() in (_DETAIL_PARAMS - {"itemid"}) | {"idx", "no"} and _LISTING_NUMBER.fullmatch(value):
+            return value
+    path = parts.path.rstrip("/")
+    # Storefronts can append category and display selectors to a detail route.
+    path = _PRODUCT_DISPLAY_SUFFIX.sub("", path)
+    tail = path.rsplit("/", 1)[-1]
+    return tail if _LISTING_NUMBER.fullmatch(tail) else ""
+
+
+def product_variants(url: str) -> dict[str, str]:
+    return {key.casefold(): value.casefold() for key, value in parse_qsl(urlsplit(url).query)
+            if key.casefold() in _VARIANT_KEYS and value}
+
+
 def product_key(item: ProductResult):
     host, port, path, pairs = url_key(item.source_url)
-    domain, _ = _seller(host)
     if item.link_type == "search_page":
+        domain, _ = _seller(host)
         return domain, "search_page"
     if item.link_type == "product_page":
-        params = {name.casefold(): value.casefold() for name, value in pairs}
-        merchant = item.merchant_id
-        if merchant == "coupang" and (match := re.match(r"/vp/products/(\d+)", path, re.I)):
-            return merchant, match[1]
-        if merchant == "gmarket":
-            return merchant, params.get("goodscode") or path.rsplit("/", 1)[-1]
-        if merchant == "auction" and "itemno" in params:
-            return merchant, params["itemno"]
-        keys = tuple(sorted((name, value) for name, value in params.items() if name in _DETAIL_PARAMS | {"idx", "no"}))
-        return domain, port, path, keys
+        return product_detail_key(item.source_url)
     return host, port, path, pairs
 
 
@@ -282,18 +338,22 @@ def rank_products(
                 price = _PRICE.search(content) or _PRICE_REVERSE.search(content)
             if price is None and host == "prdm.daisomall.co.kr":
                 price = _PRICE_TITLE.search(title)
-            image = next((asset for key in ("image_url", "img_src", "thumbnail") if (asset := product_image(raw.get(key)))), None)
+            image = next((asset for key in ("image_url", "img_src", "image_src", "thumbnail", "thumbnail_src", "thumbnail_url")
+                          if (asset := product_image(raw.get(key)))), None)
+        engine = clean_text(raw.get("engine"), 80) or None
         found.append(ProductResult(
             id=1, title=title, brand=brand, merchant=seller, merchant_id=merchant_id, source_url=url,
             product_url=url if link_type == "product_page" else None,
             image_url=image, description=content or None,
+            image_status="matched_search" if image else "unverified",
+            image_evidence=ProductImageEvidence(source_url=url, match_basis="indexed_listing", engine=engine) if image else None,
             price=int(price.group(1).replace(",", "")) if price else None,
             currency="KRW" if price else None, price_basis="search_snippet" if price else None,
             material=item_material(evidence) if link_type == "product_page" else None,
             specifications={"indexed_title": ", ".join(sorted(specs))} if specs else None,
             specification_match=("matched_in_search_metadata" if matched else "unconfirmed")
             if request.specs or request.qualifiers else "not_requested",
-            engine=clean_text(raw.get("engine"), 80) or None, retrieved_at=retrieved, link_type=link_type,
+            engine=engine, retrieved_at=retrieved, link_type=link_type,
         ))
     ordered = order_products(found, request.price_order)
     if len(ordered) < len(found):

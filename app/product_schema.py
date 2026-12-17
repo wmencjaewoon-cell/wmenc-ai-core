@@ -1,14 +1,24 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from app.tool_schema import SearchEngineFailure
 
 ProductStatus = Literal["skipped", "disabled", "blocked", "no_query", "success", "partial", "no_results", "unavailable", "timeout", "error"]
+ProductImageStatus = Literal["merchant_official", "manufacturer_official", "matched_search", "reference", "unverified"]
+
+
+class ProductImageEvidence(BaseModel):
+    source_url: str
+    match_basis: Literal["product_page_metadata", "indexed_listing", "same_product_url", "same_listing_id", "official_brand_model"]
+    engine: str | None = None
+    checked_at: datetime | None = None
 
 
 class ProductResult(BaseModel):
+    _image_digest: str | None = PrivateAttr(default=None)
+
     id: int = Field(ge=1)
     title: str
     brand: str | None = None
@@ -17,6 +27,8 @@ class ProductResult(BaseModel):
     merchant_id: str | None = None
     product_url: str | None = None
     image_url: str | None = None
+    image_status: ProductImageStatus = "unverified"
+    image_evidence: ProductImageEvidence | None = None
     price: int | float | None = None
     currency: str | None = None
     price_basis: Literal["search_snippet", "provider_metadata"] | None = None
@@ -77,6 +89,7 @@ class ProductSearchResponse(BaseModel):
     attempts: list[ProductSearchAttempt] = Field(default_factory=list)
     merchant_search_links: list[MerchantSearchLink] = Field(default_factory=list)
     metadata_checks: dict[str, int] = Field(default_factory=dict)
+    image_checks: dict[str, int] = Field(default_factory=dict)
 
 
 class ProductSearchMetadata(BaseModel):
@@ -89,3 +102,4 @@ class ProductSearchMetadata(BaseModel):
     merchant_search_links: list[MerchantSearchLink] = Field(default_factory=list)
     product_price_order: bool = False
     product_metadata_checks: dict[str, int] = Field(default_factory=dict)
+    product_image_checks: dict[str, int] = Field(default_factory=dict)

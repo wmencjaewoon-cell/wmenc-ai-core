@@ -61,6 +61,19 @@ SPECIALIST_SCOPES = {
 }
 PRODUCT_SCOPES = frozenset(scope for domains in (*DETAIL_SCOPES.values(), *SPECIALIST_SCOPES.values())
                            for scope in domains)
+_MANUFACTURER_SITES = {
+    "himpelshop.com": "힘펠",
+    "iroyalbath.com": "로얄앤코",
+    "dr-piel.com": "닥터피엘",
+    "daelimbath.com": "대림바스",
+    "bosch-professional.com": "보쉬",
+    "noroopaint.com": "노루페인트",
+}
+
+
+def manufacturer_for_host(host: str) -> str | None:
+    return next((brand for domain, brand in _MANUFACTURER_SITES.items()
+                 if host == domain or host.endswith("." + domain)), None)
 
 
 def requested_merchant(text: str) -> str | None:

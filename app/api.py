@@ -221,7 +221,7 @@ class PreparedRepair(PreparedResponse):
         if self.followup_action == "purchase" and self.procedure:
             return await self.execution.run("product_search", lambda: self.products.for_chat(
                 self.context.body.product_search, f"{report.issue_area} 온라인 구매처",
-                history=self.context.user_turns, report=report,
+                history=self.context.user_turns, report=report, search_images=self.context.body.image_search != "off",
             ), lambda result: result.product_search_status)
         if self.procedure and self.procedure.guide.required_confirmation and (
             self.context.body.product_search == "auto" and not wants_purchase(self.context.question.text)
@@ -229,7 +229,7 @@ class PreparedRepair(PreparedResponse):
             return ProductSearchMetadata()
         return await self.execution.run("product_search", lambda: self.products.for_chat(
             self.context.body.product_search, self.context.question.text, history=self.context.user_turns, report=report,
-            nearby=bool(self.tools and self.tools.nearby),
+            nearby=bool(self.tools and self.tools.nearby), search_images=self.context.body.image_search != "off",
         ), lambda result: result.product_search_status)
 
     def _focus(self, completion: RepairCompletion) -> None:
@@ -387,6 +387,7 @@ async def _prepare_chat(
             if followup.product and followup.action != "photos":
                 listings = await execution.run("product_search", lambda: products.for_chat(
                     body.product_search, original_question, history=user_turns, criteria=followup.product,
+                    search_images=body.image_search != "off",
                 ), lambda result: result.product_search_status)
                 yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
                                    purchase_answer(listings), listings, "product_search", tools=execution.results)
@@ -511,7 +512,9 @@ async def _prepare_chat(
         if not repair and freshness is None:
             if online:
                 listings = await execution.run(
-                    "product_search", lambda: products.for_chat(body.product_search, question.text, history=user_turns, nearby=True),
+                    "product_search", lambda: products.for_chat(
+                        body.product_search, question.text, history=user_turns, nearby=True, search_images=body.image_search != "off",
+                    ),
                     lambda result: result.product_search_status,
                 )
                 yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
@@ -612,8 +615,9 @@ async def _prepare_chat(
         return
 
     if purchasing:
-        listings = await execution.run("product_search", lambda: products.for_chat(body.product_search, question.text, history=user_turns),
-                                       lambda result: result.product_search_status)
+        listings = await execution.run("product_search", lambda: products.for_chat(
+            body.product_search, question.text, history=user_turns, search_images=body.image_search != "off",
+        ), lambda result: result.product_search_status)
         answer = purchase_answer(listings)
         yield PreparedText(body.stream, metadata, images, ollama.settings.ollama_model, answer, listings, "product_search",
                            tools=execution.results, supplement=supplement)
@@ -658,6 +662,7 @@ async def _prepare_chat(
         num_predict = settings.chat_long_max_tokens
     product_task = asyncio.create_task(execution.run("product_search", lambda: products.for_chat(
         "off" if question.company else body.product_search, question.text, history=user_turns,
+        search_images=body.image_search != "off",
     ), lambda result: result.product_search_status))
     try:
         model_start = monotonic()

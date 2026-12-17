@@ -136,6 +136,22 @@ const request = {
 
 `product_attempts[]`에는 검색에 사용한 `engines`와 엔진별 원본 건수 `engine_hits`, 상품 필터 적용 전 `indexed_detail_pages`와 적용 후 `detail_pages`, 사유별 `exclusions` 및 `elapsed_ms`가 제공됩니다. 여러 엔진이 같은 URL을 반환하면 해당 결과는 각 엔진의 건수에 포함됩니다. 공개 상세 페이지를 추가로 확인한 경우에는 `product_metadata_checks`에 상태별 건수가 옵니다. 직접 상품 검색에서는 같은 값이 `attempts`, `metadata_checks`, `cached`와 함께 제공됩니다.
 
+#### 상품 이미지
+
+상품 카드에는 기존 `image_url`을 사용합니다. 이미지가 있는 경우 `image_evidence.source_url`은 근거 페이지이며, `match_basis`는 판매 페이지 메타데이터(`product_page_metadata`), 상품 검색 색인(`indexed_listing`), 동일 상품 상세 URL(`same_product_url`), 동일 판매처 상품 번호(`same_listing_id`), 제조사와 모델 일치(`official_brand_model`)를 구분합니다. Core가 HTTPS 응답을 받아 이미지 파일까지 확인한 경우 `image_evidence.checked_at`을 채웁니다. `null`이면 판매 페이지 또는 검색 색인에서 주소만 확인한 상태입니다.
+
+| `image_status` | 이미지 근거 |
+| --- | --- |
+| `merchant_official` | 판매처 상품 페이지의 공개 이미지 |
+| `manufacturer_official` | 제조사 상품 페이지의 공개 이미지 또는 제조사·모델·규격을 대조한 이미지 |
+| `matched_search` | 검색 결과에서 동일 상품으로 확인한 이미지 |
+| `reference` | 참고 전용 예약 값. 참고 이미지는 상품 카드의 `image_url`과 분리합니다. |
+| `unverified` | 이미지 미확인. `image_url`은 `null`입니다. |
+
+상품 이미지 보완은 기존 SearXNG 이미지 검색이 활성화된 환경에서 동작합니다. `PRODUCT_IMAGE_SEARCH_ENABLED`로 제어하고 `PRODUCT_IMAGE_MAX_QUERIES`로 상품 검색어당 최대 횟수를 설정합니다. 기본값은 5회이며 상품 하나에는 최대 한 번 요청합니다. 기존 이미지가 있거나 채팅에서 `image_search: "off"`를 지정하면 보완을 건너뜁니다. 검색과 이미지 파일 확인은 기존 상품 검색 시간 예산 안에서 진행합니다.
+
+직접 상품 API의 `image_checks`와 채팅의 `product_image_checks`에는 요청을 시작한 횟수(`queries`), 채운 상품 수(`filled`), 캐시 사용(`cached`), 동일 상품 근거 부족(`no_product_match`), 제한과 조회 오류, 보완 소요 시간(`elapsed_ms`)이 포함될 수 있습니다. 여러 상품 검색어를 동시에 실행하면 `elapsed_ms`는 각 보완의 합계입니다. 전체 상품 응답이 캐시된 경우 집계는 최초 조회를 나타냅니다.
+
 ### 단기·중기 날씨 표시
 
 `tools.weather.daily_forecasts[]`를 `date` 순으로 표시합니다. `requested_start_date`와 `requested_end_date`는 한국 표준시로 해석한 요청 범위입니다. `requested_forecast_at`은 구체적인 시각을 물었을 때만 전달됩니다. `missing_dates`는 요청 범위 중 예보를 확보하지 못한 날짜입니다. 공개 API의 최대 조회 범위 바깥까지 요청하면 `issues`의 `kma_date_out_of_range`도 확인합니다.

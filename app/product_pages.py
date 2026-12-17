@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from time import monotonic
@@ -10,9 +11,13 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from app.product_catalog import ProductCriteria, indexed_brand_matches
-from app.product_results import _DETAIL_PARAMS, matches_product, matching_specs, product_image, product_url
-from app.product_schema import ProductResult
+from app.product_catalog import ProductCriteria, indexed_brand_matches, specifications_in
+from app.product_merchants import manufacturer_for_host
+from app.product_results import (
+    _DETAIL_PARAMS, _page_type, _seller, matches_product, matching_specs, product_image, product_listing_number,
+    product_url, product_variants,
+)
+from app.product_schema import ProductImageEvidence, ProductResult
 from app.public_http import public_ipv4
 from app.search_results import clean_text, url_key
 
@@ -95,6 +100,43 @@ def _sale_price(offer: object) -> int | None:
     return None
 
 
+def _page_image(product: dict, og: dict[str, str], url: str) -> str | None:
+    images = product.get("image")
+    candidates = [*(images[:8] if isinstance(images, list) else [images]), og.get("og:image:secure_url"), og.get("og:image")]
+    for value in candidates:
+        if isinstance(value, dict):
+            value = value.get("contentUrl") or value.get("url") or value.get("@id")
+        if isinstance(value, str) and (image := product_image(urljoin(url, value))):
+            return image
+    return None
+
+
+def _og_identifies_product(og: dict[str, str], url: str) -> bool:
+    canonical = og.get("og:url")
+    pointed = product_url(urljoin(url, canonical)) if canonical else None
+    if not pointed or any(product_variants(pointed).get(key) != value for key, value in product_variants(url).items()):
+        return False
+    if _page_identity(pointed) == _page_identity(url):
+        return True
+    host = urlsplit(pointed).hostname or ""
+    owner = urlsplit(url).hostname or ""
+    domain, _ = _seller(host)
+    number = product_listing_number(url)
+    return (host in _PAGE_HOSTS and owner in _PAGE_HOSTS
+            and host.removeprefix("www.").removeprefix("m.") == owner.removeprefix("www.").removeprefix("m.")
+            and bool(number) and number == product_listing_number(pointed)
+            and _page_type(pointed, "", "", host, domain) == "product_page")
+
+
+def _image_metadata(image: str, url: str) -> dict:
+    manufacturer = manufacturer_for_host(urlsplit(url).hostname or "")
+    return {
+        "image_url": image,
+        "image_status": "manufacturer_official" if manufacturer else "merchant_official",
+        "image_evidence": ProductImageEvidence(source_url=url, match_basis="product_page_metadata"),
+    }
+
+
 def _metadata(
     html: str, url: str, result: ProductResult, request: ProductCriteria,
 ) -> tuple[str, ProductResult | None]:
@@ -117,7 +159,14 @@ def _metadata(
                if not identified and len(products) == len(anonymous) == 1 else {})
     og = parser.meta
     og_product = og.get("og:type", "").casefold() in {"product", "og:product"} and not products
+    og_matches = _og_identifies_product(og, url)
     if not product and not og_product:
+        title = clean_text(og.get("og:title"), 230)
+        compared = replace(request, specs=tuple(dict.fromkeys((*request.specs, *specifications_in(result.title)))))
+        if (og_matches and matches_product(title, request) and matching_specs(compared, title)[1]
+                and (not compared.brand or indexed_brand_matches(compared.brand, title))
+                and (image := _page_image({}, og, url))):
+            return "image_preview_verified", result.model_copy(update=_image_metadata(image, url))
         return "no_structured_product", None
     title = clean_text(product.get("name") or og.get("og:title"), 230)
     if not title:
@@ -134,12 +183,7 @@ def _metadata(
     specs, compatible, _ = matching_specs(request, f"{title} {material or ''}")
     if not compatible:
         return "different_product", None
-    image = product.get("image") or og.get("og:image")
-    if isinstance(image, list):
-        image = next(iter(image), None)
-    if isinstance(image, dict):
-        image = image.get("url") or image.get("contentUrl")
-    image_url = product_image(urljoin(url, image)) if isinstance(image, str) else None
+    image_url = _page_image(product, og if og_matches or not og.get("og:url") else {}, url)
     offer = product.get("offers")
     if isinstance(offer, list) and len(offer) == 1:
         offer = offer[0]
@@ -150,7 +194,8 @@ def _metadata(
     if specs:
         specifications["product_metadata"] = ", ".join(sorted(specs))
     return "verified", result.model_copy(update={
-        "title": title, "brand": brand, "material": material, "image_url": image_url or result.image_url,
+        "title": title, "brand": brand, "material": material,
+        **(_image_metadata(image_url, url) if image_url else {}),
         "specifications": specifications or None,
         "price": price if price is not None else result.price,
         "currency": "KRW" if price is not None else result.currency,

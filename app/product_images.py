@@ -1,0 +1,266 @@
+import asyncio
+import re
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from time import monotonic
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from app.errors import ApiError
+from app.product_catalog import ProductCriteria, _BRANDS, indexed_brand_matches, specifications_in
+from app.product_image_assets import PublicProductImageAssets, approved_image_asset, image_key
+from app.product_merchants import manufacturer_for_host
+from app.product_results import (
+    _DETAIL_PARAMS, _VARIANT_KEYS, _page_type, _seller, item_material, matching_specs, matches_product,
+    product_detail_key, product_listing_number, product_url, product_variants,
+)
+from app.product_schema import ProductImageEvidence, ProductImageStatus, ProductResult
+from app.search_query import MAX_QUERY_LENGTH, validate_public_query
+from app.search_results import clean_text, url_key
+from app.searxng import SearXNGClient
+
+_IMAGE_ENGINES = ("bing images", "naver images")
+_MODEL = re.compile(r"(?<![\w-])(?:[a-z]{2,}(?:[-_][a-z]+)?[-_]?\d[a-z0-9]*|[a-z]\d[-_]\d[a-z0-9]*)"
+                    r"(?:[-_][a-z0-9]+)*(?![\w-])", re.I | re.ASCII)
+_SPEC_CODE = re.compile(r"(?:e|gu|gx|led|ip)\d{1,4}(?:[wv])?", re.I)
+_PACK_SIZE = re.compile(r"(?<![\d.])(\d{1,4})\s*(개(?:입)?|장|본|박스|세트|ea\b|p\b)", re.I)
+_COLOR = re.compile(r"오프화이트|화이트|흰색|백색|아이보리|검정색?|블랙|그레이|회색|실버|은색|골드|금색|"
+                    r"무광|유광|주광색|주백색|전구색", re.I)
+_COLORS = {"흰색": "화이트", "백색": "화이트", "검정": "블랙", "검정색": "블랙",
+           "회색": "그레이", "은색": "실버", "금색": "골드"}
+_FINISH = {"무광", "유광"}
+_BULB_COLOR = {"주광색", "주백색", "전구색"}
+_SHOP_TITLE_SUFFIX = re.compile(r"\s+(?:[-|–]\s*[^|]+\s*\|\s*쿠팡|[-|–]\s*(?:쿠팡|옥션|G마켓|11번가))\s*$", re.I)
+_STEEL = re.compile(r"스테인[리레]스(?:강)?|스텐")
+
+
+def _query(item: ProductResult, request: ProductCriteria) -> str:
+    title = _SHOP_TITLE_SUFFIX.sub("", item.title).strip(" -…./")
+    title = re.sub(r"^(?:G마켓\s*[-–]\s*|\[11번가\]\s*)", "", title)
+    listing = product_listing_number(item.source_url)
+    parts = (item.brand or request.brand, item.material, *request.specs, *request.qualifiers, item.merchant)
+    conditions = [part for part in dict.fromkeys(parts) if part and part.casefold() not in title.casefold()]
+    suffix = " ".join([*conditions, listing]).strip()
+    limit = MAX_QUERY_LENGTH - len(suffix) - 1
+    terms = " ".join(part for part in (title[:max(1, limit)].rstrip(), suffix) if part)
+    return validate_public_query(terms)
+
+
+def _models(text: str) -> set[str]:
+    return {re.sub(r"[-_]", "", code.casefold()) for code in _MODEL.findall(text) if not _SPEC_CODE.fullmatch(code)}
+
+
+def _pack_sizes(text: str) -> set[tuple[int, str]]:
+    return {(int(count), "개" if unit.casefold() in {"개", "개입", "ea", "p"} else unit)
+            for count, unit in _PACK_SIZE.findall(text)}
+
+
+def _item_specs(item: ProductResult, request: ProductCriteria) -> ProductCriteria:
+    return replace(request, specs=tuple(dict.fromkeys((*request.specs, *specifications_in(item.title)))))
+
+
+def _materials(text: str) -> set[str]:
+    return set(_STEEL.sub("스텐", item_material(text) or "").casefold().split(", ")) - {""}
+
+
+def _colors(text: str) -> set[str]:
+    return {_COLORS.get(color, color) for color in _COLOR.findall(text)}
+
+
+def _conflicting_options(item: ProductResult, candidate: str, request: ProductCriteria) -> bool:
+    left_models, right_models = _models(item.title), _models(candidate)
+    if left_models and right_models and not left_models & right_models:
+        return True
+    indexed_brand = _BRANDS.search(candidate)
+    if item.brand and indexed_brand and not indexed_brand_matches(item.brand, candidate):
+        return True
+    _, eligible, _ = matching_specs(_item_specs(item, request), candidate)
+    if not eligible:
+        return True
+    left_packs, right_packs = _pack_sizes(item.title), _pack_sizes(candidate)
+    if left_packs and right_packs and left_packs != right_packs:
+        return True
+    ours, theirs = _colors(item.title), _colors(candidate)
+    for group in (_FINISH, _BULB_COLOR, (ours | theirs) - _FINISH - _BULB_COLOR):
+        known, indexed = ours & group, theirs & group
+        if known and indexed and known != indexed:
+            return True
+    known_materials = _materials(f"{item.material or ''} {item.title}")
+    indexed_materials = _materials(candidate)
+    return bool(known_materials and indexed_materials and known_materials.isdisjoint(indexed_materials))
+
+
+def _source_reference(source: str) -> str:
+    parts = urlsplit(source)
+    params = [(key, value) for key, value in parse_qsl(parts.query)
+              if key.casefold() in _DETAIL_PARAMS | _VARIANT_KEYS | {"idx", "no"}
+              and re.fullmatch(r"[\w.-]{1,40}", value, re.ASCII)]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), ""))
+
+
+@dataclass(frozen=True, slots=True)
+class ImageMatch:
+    url: str
+    status: ProductImageStatus
+    evidence: ProductImageEvidence
+
+
+def _image_match(item: ProductResult, request: ProductCriteria, raw: object) -> ImageMatch | None:
+    if not isinstance(raw, dict):
+        return None
+    source = next((url for field in ("source_url", "page_url", "context_url", "url")
+                   if (url := product_url(raw.get(field)))), None)
+    if not source:
+        return None
+    host = urlsplit(source).hostname or ""
+    title = clean_text(raw.get("title"), 230)
+    domain, _ = _seller(host)
+    if (not matches_product(title, request) or _conflicting_options(item, title, request)
+            or _page_type(source, "", "", host, domain) != "product_page"):
+        return None
+    candidate = next((image for field in ("img_src", "image_url", "image_src", "rawImageUrl", "image",
+                                           "thumbnail_src", "thumbnail_url", "thumbnail")
+                      if (image := approved_image_asset(raw.get(field), source))), None)
+    if not candidate or image_key(candidate) == url_key(source):
+        return None
+
+    status: ProductImageStatus = "matched_search"
+    if product_detail_key(source) == product_detail_key(item.source_url):
+        expected, returned = product_variants(item.source_url), product_variants(source)
+        if any(returned.get(key) != value for key, value in expected.items()):
+            return None
+        if returned and not expected and (_pack_sizes(item.title) != _pack_sizes(title) or _colors(item.title) != _colors(title)):
+            return None
+        basis = "same_product_url" if url_key(source) == url_key(item.source_url) else "same_listing_id"
+    else:
+        brand = manufacturer_for_host(host)
+        _, eligible, confirmed = matching_specs(_item_specs(item, request), title)
+        if (not brand or not indexed_brand_matches(brand, f"{item.brand or ''} {item.title}")
+                or not (_models(item.title) & _models(title)) or not eligible or not confirmed
+                or _pack_sizes(item.title) != _pack_sizes(title)
+                or _colors(item.title) != _colors(title)):
+            return None
+        basis = "official_brand_model"
+        status = "manufacturer_official"
+    return ImageMatch(candidate, status, ProductImageEvidence(
+        source_url=_source_reference(source), match_basis=basis, engine=clean_text(raw.get("engine"), 80) or None,
+    ))
+
+
+def distinct_product_images(items: list[ProductResult]) -> list[ProductResult]:
+    seen = set()
+    output = list(items)
+    # Preserve the publisher's image if a later lookup reuses it for another card.
+    ordered = sorted(enumerate(items), key=lambda pair: (
+        pair[1].image_status not in {"merchant_official", "manufacturer_official"},
+        bool(pair[1].image_evidence and pair[1].image_evidence.checked_at),
+    ))
+    for index, item in ordered:
+        if item.image_url:
+            keys = {image_key(item.image_url)}
+            if item._image_digest:
+                keys.add(("digest", item._image_digest))
+            if seen & keys:
+                output[index] = item.model_copy(update={"image_url": None, "image_status": "unverified", "image_evidence": None})
+                output[index]._image_digest = None
+            else:
+                seen.update(keys)
+    return output
+
+
+class ProductImages:
+    def __init__(self, client: SearXNGClient) -> None:
+        self._client = client
+        self._assets = PublicProductImageAssets()
+        self._cache: OrderedDict[tuple, tuple[float, ImageMatch | None, str | None]] = OrderedDict()
+
+    async def enrich(
+        self, items: list[ProductResult], request: ProductCriteria, budget: float, visible: int,
+    ) -> tuple[list[ProductResult], dict[str, int]]:
+        items = distinct_product_images(items)
+        checks: Counter[str] = Counter()
+        limit = self._client.settings.product_image_max_queries
+        selected = [i for i, item in enumerate(items[:visible]) if item.product_url and not item.image_url][:limit]
+        if not selected:
+            return items, {}
+        started = monotonic()
+        deadline = started + budget
+        tasks = {asyncio.create_task(self._find(items[index], request, deadline, checks)): index for index in selected}
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=budget)
+            if pending:
+                checks["budget_exhausted"] += len(pending)
+            for task in done:
+                match, digest = task.result()
+                if match:
+                    index = tasks[task]
+                    items[index] = items[index].model_copy(update={
+                        "image_url": match.url, "image_status": match.status, "image_evidence": match.evidence,
+                    })
+                    items[index]._image_digest = digest
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        output = distinct_product_images(items)
+        checks["filled"] = sum(bool(output[index].image_url) for index in selected)
+        checks["elapsed_ms"] = round((monotonic() - started) * 1000)
+        return output, dict(checks)
+
+    async def _find(
+        self, item: ProductResult, request: ProductCriteria, deadline: float, checks: Counter[str],
+    ) -> tuple[ImageMatch | None, str | None]:
+        try:
+            query = _query(item, request)
+        except ApiError:
+            checks["invalid_public_query"] += 1
+            return None, None
+        key = (product_detail_key(item.source_url), tuple(sorted(product_variants(item.source_url).items())), query)
+        if (cached := self._cache.get(key)) and cached[0] > monotonic():
+            self._cache.move_to_end(key)
+            checks["cached"] += 1
+            return cached[1:]
+
+        def remember(match: ImageMatch | None, digest: str | None, seconds: int) -> tuple[ImageMatch | None, str | None]:
+            self._cache[key] = (monotonic() + seconds, match, digest)
+            self._cache.move_to_end(key)
+            if len(self._cache) > 256:
+                self._cache.popitem(last=False)
+            return match, digest
+
+        remaining = deadline - monotonic()
+        if remaining < .15:
+            checks["budget_exhausted"] += 1
+            return None, None
+        try:
+            checks["queries"] += 1
+            hits, _, failed = await self._client.image_hits(query, min(3.5, remaining), engines=_IMAGE_ENGINES)
+        except ApiError as error:
+            checks[error.detail.code] += 1
+            return remember(None, None, 25)
+        if failed:
+            checks["engine_failure"] += 1
+        matches = {}
+        for hit in hits:
+            if match := _image_match(item, request, hit):
+                matches.setdefault(image_key(match.url), match)
+        if not matches:
+            checks["no_product_match"] += 1
+            return remember(None, None, 40 if failed else 90)
+        ordered = sorted(matches.values(), key=lambda match: (
+            {"same_product_url": 0, "same_listing_id": 1, "official_brand_model": 2}[match.evidence.match_basis],
+        ))
+        restricted_hosts = set()
+        for match in ordered[:3]:
+            host = urlsplit(match.url).hostname
+            if host in restricted_hosts:
+                continue
+            code, url, digest = await self._assets.verify(match.url, match.evidence.source_url)
+            if url and digest:
+                evidence = match.evidence.model_copy(update={"checked_at": datetime.now(timezone.utc)})
+                return remember(replace(match, url=url, evidence=evidence), digest, 600)
+            checks[code] += 1
+            if code in {"robots_access_denied", "robots_disallowed", "robots_unavailable", "asset_access_denied"}:
+                restricted_hosts.add(host)
+        return remember(None, None, 60)

@@ -222,14 +222,7 @@ class SearXNGClient:
                 self._image_cache.popitem(last=False)
 
     async def _fetch_images(self, query: str) -> ImageSearchResponse:
-        timeout = self.settings.image_search_timeout
-        try:
-            async with asyncio.timeout(timeout):
-                async with self._image_slots:
-                    data = await self._request(query, "images", timeout)
-        except TimeoutError as exc:
-            raise ApiError(504, "searxng_timeout", "이미지 검색 응답 대기 시간이 초과됐습니다.") from exc
-        results, failed_engines, has_failures = _search_results(data)
+        results, failed_engines, has_failures = await self.image_hits(query, self.settings.image_search_timeout)
         images = rank_images(results, query, self.settings.image_search_max_total)
         if not images and has_failures and not results:
             raise ApiError(502, "searxng_engines_failed", "검색 엔진 오류로 사용할 이미지가 없습니다.")
@@ -237,6 +230,20 @@ class SearXNGClient:
             query=query, status="partial" if has_failures else "success" if images else "no_results",
             results=images, failed_engines=failed_engines,
         )
+
+    async def image_hits(
+        self, query: str, timeout: float, *, engines: tuple[str, ...] = (),
+    ) -> tuple[list[object], list[str], bool]:
+        if not self.image_enabled:
+            raise ApiError(503, "image_search_disabled", "이미지 검색이 비활성화되어 있습니다.")
+        query = validate_public_query(query)
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._image_slots:
+                    data = await self._request(query, "images", timeout, engines=engines)
+        except TimeoutError as exc:
+            raise ApiError(504, "searxng_timeout", "이미지 검색 응답 대기 시간이 초과됐습니다.") from exc
+        return _search_results(data)
 
     async def _request(
         self, query: str, category: str, timeout: float, *, time_range: TimeRange | None = None,

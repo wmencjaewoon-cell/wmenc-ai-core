@@ -12,6 +12,7 @@ from app.product_catalog import (
     RETAIL_TRADES, ProductCriteria, direct_criteria, online_purchase_requested, product_kind, purchase_is_local, retail_trades,
     wants_purchase,
 )
+from app.product_images import ProductImages, distinct_product_images
 from app.product_merchants import DETAIL_SCOPES, MAIN_MARKETPLACES, MERCHANTS, SPECIALIST_SCOPES, merchant_search_url
 from app.product_pages import PublicProductPages
 from app.product_results import order_products, product_key, rank_products
@@ -69,20 +70,25 @@ class ProductProvider(Protocol):
     @property
     def enabled(self) -> bool: ...
 
-    async def find(self, request: ProductCriteria, timeout: float, *, expand: bool) -> ProductSearchResponse: ...
+    async def find(
+        self, request: ProductCriteria, timeout: float, *, expand: bool, search_images: bool,
+    ) -> ProductSearchResponse: ...
 
 
 class SearXNGProductProvider:
     def __init__(self, client: SearXNGClient) -> None:
         self._client = client
         self._pages = PublicProductPages() if client.settings.product_page_metadata_enabled else None
+        self._images = ProductImages(client) if client.settings.product_image_search_enabled and client.image_enabled else None
         self._index_slots = asyncio.Semaphore(4)
 
     @property
     def enabled(self) -> bool:
         return self._client.product_enabled
 
-    async def find(self, request: ProductCriteria, timeout: float, *, expand: bool) -> ProductSearchResponse:
+    async def find(
+        self, request: ProductCriteria, timeout: float, *, expand: bool, search_images: bool,
+    ) -> ProductSearchResponse:
         query = request.query
         attempts: list[ProductSearchAttempt] = []
         results: list[ProductResult] = []
@@ -133,6 +139,7 @@ class SearXNGProductProvider:
         ordered = order_products(results, request.price_order)
         stores_with_details = _detail_merchants(ordered)
         checked: dict[str, int] = {}
+        image_checks: dict[str, int] = {}
         if stores_with_details:
             details = [item for item in ordered if item.product_url is not None]
             if self._pages and (page_budget := min(3.5, deadline - monotonic() - min(.03, timeout / 5))) >= .25:
@@ -143,6 +150,12 @@ class SearXNGProductProvider:
             ordered = order_products(details, request.price_order) if details else [
                 item for item in ordered if item.product_url is None
             ]
+            if details and search_images and self._images:
+                budget = min(5.0, deadline - monotonic() - min(.1, timeout / 4))
+                if budget >= .2:
+                    ordered, image_checks = await self._images.enrich(
+                        ordered, request, budget, self._client.settings.product_search_max_results,
+                    )
         attempted_stores = list(dict.fromkeys(attempt.merchant_id for attempt in attempts if attempt.merchant_id))
         if request.merchant and request.merchant not in attempted_stores:
             attempted_stores.append(request.merchant)
@@ -159,7 +172,8 @@ class SearXNGProductProvider:
             status = next((value for value in ("timeout", "unavailable", "error", "blocked") if value in errors),
                           "timeout" if not attempts else "no_results")
         return ProductSearchResponse(query=query, status=status, results=ordered, failed_engines=failed_engines,
-                                     attempts=attempts, merchant_search_links=links, metadata_checks=checked)
+                                     attempts=attempts, merchant_search_links=links, metadata_checks=checked,
+                                     image_checks=image_checks)
 
     async def _lookup(
         self, request: ProductCriteria, probe: ProductIndexQuery, deadline: float,
@@ -207,14 +221,15 @@ class ProductTarget:
     item: RepairItem | None = None
     category: Literal["query", "tool", "part"] = "query"
     expand: bool = False
+    search_images: bool = True
 
     @property
     def query(self) -> str:
         return self.request.query
 
     @property
-    def cache_key(self) -> tuple[str, str | None, bool, bool]:
-        return self.query, self.request.merchant, self.request.price_order, self.expand
+    def cache_key(self) -> tuple[str, str | None, bool, bool, bool]:
+        return self.query, self.request.merchant, self.request.price_order, self.expand, self.search_images
 
 
 async def classify_retail_trades(ollama: OllamaClient, item: str) -> tuple[str, ...]:
@@ -241,8 +256,8 @@ class ProductSearchService:
         self.settings = settings
         self._provider = provider
         self._slots = asyncio.Semaphore(2)
-        self._cache: OrderedDict[tuple[str, str | None, bool, bool], tuple[float, ProductSearchResponse]] = OrderedDict()
-        self._pending: dict[tuple[str, str | None, bool, bool], asyncio.Task[ProductSearchResponse]] = {}
+        self._cache: OrderedDict[tuple[str, str | None, bool, bool, bool], tuple[float, ProductSearchResponse]] = OrderedDict()
+        self._pending: dict[tuple[str, str | None, bool, bool, bool], asyncio.Task[ProductSearchResponse]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -260,7 +275,9 @@ class ProductSearchService:
         try:
             async with asyncio.timeout(timeout):
                 async with self._slots:
-                    return await self._provider.find(target.request, deadline - monotonic(), expand=target.expand)
+                    return await self._provider.find(
+                        target.request, deadline - monotonic(), expand=target.expand, search_images=target.search_images,
+                    )
         except TimeoutError:
             return ProductSearchResponse(query=target.query, status="timeout")
         except ApiError as exc:
@@ -268,7 +285,7 @@ class ProductSearchService:
             status = "disabled" if code == "product_search_disabled" else _ERROR_STATUS.get(exc.status_code, "error")
             return ProductSearchResponse(query=target.query, status=status)
 
-    def _record(self, key: tuple[str, str | None, bool, bool], task: asyncio.Task[ProductSearchResponse]) -> None:
+    def _record(self, key: tuple[str, str | None, bool, bool, bool], task: asyncio.Task[ProductSearchResponse]) -> None:
         self._pending.pop(key, None)
         if task.cancelled() or task.exception() is not None:
             return
@@ -330,11 +347,12 @@ class ProductSearchService:
             cached=bool(results) and all(result.cached for result in results.values()),
             attempts=metadata.product_attempts, merchant_search_links=metadata.merchant_search_links,
             metadata_checks=metadata.product_metadata_checks,
+            image_checks=metadata.product_image_checks,
         )
 
     async def for_chat(
         self, mode: str, text: str, *, history: list[str], report: RepairResult | None = None, nearby: bool = False,
-        criteria: ProductCriteria | None = None,
+        criteria: ProductCriteria | None = None, search_images: bool = True,
     ) -> ProductSearchMetadata:
         online = online_purchase_requested(text)
         if mode == "off" or local_only(text) or purchase_is_local(text) or (nearby and not online):
@@ -362,6 +380,8 @@ class ProductSearchService:
             return ProductSearchMetadata(product_search_status="blocked" if exc.detail.code == "web_search_blocked" else "no_query")
         if not targets:
             return ProductSearchMetadata(product_search_status="no_query")
+        for target in targets:
+            target.search_images = search_images
         results = await self._batch(targets)
         return self._collect(targets, results, self.settings.product_search_max_total)
 
@@ -420,14 +440,18 @@ class ProductSearchService:
         attempts = [attempt for result in results.values() for attempt in result.attempts]
         links = {link.url: link for result in results.values() for link in result.merchant_search_links}
         checked: Counter[str] = Counter()
+        image_checks: Counter[str] = Counter()
         for result in results.values():
             checked.update(result.metadata_checks)
+            image_checks.update(result.image_checks)
         return ProductSearchMetadata(
             product_search_used=bool(products), product_search_status=status,
             product_queries=list(dict.fromkeys(attempt.query for attempt in attempts)) or list(results),
-            products=products, product_groups=groups, product_attempts=attempts, merchant_search_links=list(links.values()),
+            products=distinct_product_images(products), product_groups=groups, product_attempts=attempts,
+            merchant_search_links=list(links.values()),
             product_price_order=any(target.request.price_order for target in targets),
             product_metadata_checks=dict(checked),
+            product_image_checks=dict(image_checks),
         )
 
 
