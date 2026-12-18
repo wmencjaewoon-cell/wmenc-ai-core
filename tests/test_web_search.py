@@ -170,6 +170,22 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum("docs.python.org" in item["url"] for item in data["results"]), 1)
         self.assertEqual(self.ollama_requests, [])
 
+    async def test_general_search_drops_unrelated_high_scores_and_store_front_pages(self):
+        unrelated = result("https://steamcommunity.com/workshop/", title="Wallpaper Engine 创意工坊", content="壁纸", score=500)
+        root = result("https://www.coupang.com/", title="샤워기 호스 검색 결과", content="쿠팡 쇼핑", score=100)
+        landing = result("https://retailer.example.com/p/display/main/shop", title="샤워기 호스", content="홈 화면", score=90)
+        relevant = result("https://publisher.example.com/fittings/guide", title="욕실 샤워호스 나사 규격", content="샤워호스 연결 나사")
+        self.search_payload["results"] = [unrelated, root, landing, relevant]
+        sources = (await self.search("샤워기 호스 규격")).raise_for_status().json()["results"]
+        self.assertEqual([source["url"] for source in sources], [relevant["url"]])
+        body = (await self.chat("샤워기 호스 규격 찾아줘", product_search="off")).raise_for_status().json()
+        self.assertEqual([source["url"] for source in body["sources"]], [relevant["url"]])
+        self.assertEqual(body["product_search_status"], "skipped")
+        portal = result("https://www.naver.com/", title="네이버", content="네이버 통합 서비스")
+        self.search_payload["results"] = [portal]
+        sources = (await self.search("네이버 공식 사이트")).raise_for_status().json()["results"]
+        self.assertEqual([source["url"] for source in sources], [portal["url"]])
+
     async def test_empty_results_and_engine_failure_have_different_statuses(self):
         self.search_payload["results"] = []
         empty = (await self.search("Python pathlib")).raise_for_status().json()

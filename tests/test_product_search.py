@@ -231,6 +231,75 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["done_reason"], "context_required")
         self.assertEqual(len(self.searches), count)
 
+    async def test_implicit_product_lookup_resolves_merchant_price_and_dimension_across_turns(self):
+        self.custom = [
+            hit("https://www.coupang.com/vp/products/12001?itemId=44", "PVC 샤워호스 200cm", "판매가 14,000원"),
+            hit("https://www.coupang.com/vp/products/12002", "메탈 샤워기 호스 2m", "판매가 8,000원",
+                thumbnail="https://thumbnail.coupangcdn.com/fixture.jpg"),
+            hit("https://www.coupang.com/vp/products/12003", "샤워기 호스 3m", "판매가 9,000원"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=12004", "샤워기 호스 2m", "판매가 4,000원"),
+        ]
+        history = []
+        rows = []
+        prompts = ("샤워기 호스 2m 찾아줘", "쿠팡에서 찾아줘", "더 싼 거 찾아줘", "3m짜리로 찾아줘",
+                   "1만원 이하로 찾아줘", "2m짜리로 찾아줘")
+        with patch.object(app.state.settings, "web_search_enabled", True):
+            for text in prompts:
+                history.append({"role": "user", "content": text})
+                reply = await self.chat(text, messages=history, stream=True)
+                *deltas, done = [json.loads(line) for line in reply.text.splitlines()]
+                self.assertEqual((done["type"], done["done_reason"], done["search_status"]), ("done", "product_search", "skipped"))
+                self.assertEqual(done["answer"], "".join(delta["content"] for delta in deltas))
+                rows.append(done)
+                history.append({"role": "assistant", "content": done["answer"]})
+        self.assertIn("샤워기 호스 2m 구매", rows[0]["product_queries"])
+        self.assertEqual(rows[1]["product_queries"], ["샤워호스 2m site:www.coupang.com/vp/products"])
+        self.assertEqual([item["price"] for item in rows[2]["products"]], [8000, 14000])
+        self.assertEqual(rows[3]["product_queries"], ["샤워호스 3m site:www.coupang.com/vp/products"])
+        self.assertEqual([item["price"] for item in rows[4]["products"]], [9000])
+        only, = rows[5]["products"]
+        self.assertEqual((only["merchant_id"], only["price"], only["link_status"]), ("coupang", 8000, "search_result_only"))
+        self.assertTrue(only["image_url"] and only["fallback_search_url"])
+        self.assertTrue(rows[5]["product_price_order"])
+        self.assertFalse(self.models)
+
+    async def test_product_recommendations_use_named_subject_and_square_size_without_a_purchase_keyword(self):
+        self.custom = [
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123450", "포세린 타일 60x60cm"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123451", "포세린 타일 30x30cm"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123452", "35mm 싱크대 경첩"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123453", "원목 상판 DIY 테이블 자재", "판매가 22,000원"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123454", "테이블 다리 받침대"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=123455", "상판접이식 테이블 완제품"),
+            hit("https://www.coupang.com/vp/products/123456", "접이식 박스 원목 상판 캠핑 테이블 - 캠핑 테이블 | 쿠팡"),
+        ]
+        for query, listing, terms in (
+            ("600각 포세린 타일 찾아줘", "123450", "타일 600x600mm 포세린 구매"),
+            ("싱크대 경첩 추천해줘", "123452", "싱크대 경첩 구매"),
+            ("저렴한 테이블 상판 자재 추천해줘", "123453", "테이블 상판 구매"),
+        ):
+            with self.subTest(query=query):
+                done = (await self.chat(query)).json()
+                self.assertEqual(done["done_reason"], "product_search")
+                self.assertEqual([item["listing_number"] for item in done["products"]], [listing])
+                self.assertEqual(done["product_queries"][0], terms)
+        self.assertFalse(self.models)
+
+    async def test_needed_parts_followup_uses_reviewed_repair_and_only_part_cards(self):
+        app.state.analysis.guides = ReviewedGuides.load(None)
+        initial = (await self.chat("샤워기 호스 교체 방법 알려줘")).json()
+        before = len(self.searches)
+        followup = (await self.chat("필요한 부품도 찾아줘", messages=[
+            {"role": "user", "content": "샤워기 호스 교체 방법 알려줘"},
+            {"role": "assistant", "content": initial["answer"]},
+            {"role": "user", "content": "필요한 부품도 찾아줘"},
+        ])).json()
+        self.assertEqual((initial["done_reason"], followup["done_reason"]), ("reviewed_guide", "reviewed_guide"))
+        self.assertEqual(followup["tools"]["followup"]["action"], "purchase")
+        self.assertEqual({group["type"] for group in followup["product_groups"]}, {"part"})
+        self.assertTrue(any("site:" in query for query in self.searches[before:]))
+        self.assertFalse(followup["repair_result"]["repair_steps"] or followup["repair_result"]["tools"] or self.models)
+
     async def test_suspended_search_engines_return_official_links_without_more_store_probes(self):
         self.custom = []
         self.failures = [["naver", "Suspended: CAPTCHA"], ["yahoo", "Suspended: too many requests"]]

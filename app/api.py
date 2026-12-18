@@ -220,8 +220,8 @@ class PreparedRepair(PreparedResponse):
             return ProductSearchMetadata()
         if self.followup_action == "purchase" and self.procedure:
             return await self.execution.run("product_search", lambda: self.products.for_chat(
-                self.context.body.product_search, f"{report.issue_area} 온라인 구매처",
-                history=self.context.user_turns, report=report, search_images=self.context.body.image_search != "off",
+                self.context.body.product_search, self.context.user_turns[-1], history=self.context.user_turns,
+                report=report.model_copy(update={"tools": []}), search_images=self.context.body.image_search != "off",
             ), lambda result: result.product_search_status)
         if self.procedure and self.procedure.guide.required_confirmation and (
             self.context.body.product_search == "auto" and not wants_purchase(self.context.question.text)
@@ -534,10 +534,7 @@ async def _prepare_chat(
     supplement = "\n\n".join(supplements)
     if freshness is not None:
         question = replace(question, web=True, needs_facts=True)
-    purchasing = bool(
-        not repair and not question.company and freshness is None and not local_only(question.text)
-        and wants_purchase(question.text)
-    )
+    purchasing = not repair and freshness is None and question.intent == "product"
     if purchasing and not explicit_web_search(question.text):
         question = replace(question, web=False)
     search_body = body

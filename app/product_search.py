@@ -146,6 +146,10 @@ class SearXNGProductProvider:
                 details, checked = await self._pages.enrich(
                     details, request, page_budget, self._client.settings.product_search_max_results,
                 )
+            eligible = [item for item in details if request.price_matches(item.price)]
+            if len(eligible) != len(details):
+                checked["price_condition_unmet"] = len(details) - len(eligible)
+            details = eligible
             stores_with_details = _detail_merchants(details)
             ordered = order_products(details, request.price_order) if details else [
                 item for item in ordered if item.product_url is None
@@ -215,6 +219,9 @@ class SearXNGProductProvider:
         ), candidates
 
 
+ProductCacheKey = tuple[str, str | None, bool, int | None, int | None, bool, bool]
+
+
 @dataclass(slots=True)
 class ProductTarget:
     request: ProductCriteria
@@ -228,8 +235,9 @@ class ProductTarget:
         return self.request.query
 
     @property
-    def cache_key(self) -> tuple[str, str | None, bool, bool, bool]:
-        return self.query, self.request.merchant, self.request.price_order, self.expand, self.search_images
+    def cache_key(self) -> ProductCacheKey:
+        return (self.query, self.request.merchant, self.request.price_order, self.request.minimum_price,
+                self.request.maximum_price, self.expand, self.search_images)
 
 
 async def classify_retail_trades(ollama: OllamaClient, item: str) -> tuple[str, ...]:
@@ -256,8 +264,8 @@ class ProductSearchService:
         self.settings = settings
         self._provider = provider
         self._slots = asyncio.Semaphore(2)
-        self._cache: OrderedDict[tuple[str, str | None, bool, bool, bool], tuple[float, ProductSearchResponse]] = OrderedDict()
-        self._pending: dict[tuple[str, str | None, bool, bool, bool], asyncio.Task[ProductSearchResponse]] = {}
+        self._cache: OrderedDict[ProductCacheKey, tuple[float, ProductSearchResponse]] = OrderedDict()
+        self._pending: dict[ProductCacheKey, asyncio.Task[ProductSearchResponse]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -285,7 +293,7 @@ class ProductSearchService:
             status = "disabled" if code == "product_search_disabled" else _ERROR_STATUS.get(exc.status_code, "error")
             return ProductSearchResponse(query=target.query, status=status)
 
-    def _record(self, key: tuple[str, str | None, bool, bool, bool], task: asyncio.Task[ProductSearchResponse]) -> None:
+    def _record(self, key: ProductCacheKey, task: asyncio.Task[ProductSearchResponse]) -> None:
         self._pending.pop(key, None)
         if task.cancelled() or task.exception() is not None:
             return
@@ -375,7 +383,7 @@ class ProductSearchService:
                 targets = [ProductTarget(choice, expand=index == 0 and (criteria is not None or wants_purchase(text)))
                            for index, choice in enumerate(terms)]
             else:
-                targets = self._repair_targets(report, text, explicit=online)
+                targets = self._repair_targets(report, text, online=online)
         except ApiError as exc:
             return ProductSearchMetadata(product_search_status="blocked" if exc.detail.code == "web_search_blocked" else "no_query")
         if not targets:
@@ -386,8 +394,9 @@ class ProductSearchService:
         return self._collect(targets, results, self.settings.product_search_max_total)
 
     @staticmethod
-    def _repair_targets(report: RepairResult, text: str, *, explicit: bool) -> list[ProductTarget]:
-        requested = {criteria.kind.name: criteria for criteria in direct_criteria(text)[1]} if explicit else {}
+    def _repair_targets(report: RepairResult, text: str, *, online: bool) -> list[ProductTarget]:
+        requested = {criteria.kind.name: criteria for criteria in direct_criteria(text)[1]} if online else {}
+        expand = online or wants_purchase(text)
         targets = []
         for category, items in (("part", report.parts), ("tool", report.tools)):
             for item in items:
@@ -397,7 +406,7 @@ class ProductSearchService:
                 if item.purchase_condition and not kind.aliases.search(text):
                     continue
                 targets.append(ProductTarget(requested.get(kind.name) or ProductCriteria(kind), item, category,
-                                             expand=explicit and not targets))
+                                             expand=expand and not targets))
         return targets
 
     def _collect(

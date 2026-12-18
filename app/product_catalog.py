@@ -14,6 +14,7 @@ class ProductKind:
     compatibility: str
     index_hint: str = ""
     index_alias: str = ""
+    subject_head: str = ""
 
 
 def _kind(name: str, aliases: str, compatibility: str, index_hint: str = "", *, index_alias: str = "") -> ProductKind:
@@ -88,11 +89,26 @@ def indexed_brand_matches(brand: str, evidence: str) -> bool:
     return any(choice in evidence.casefold() for choice in (
         brand, canonical, *(alias for alias, name in _BRAND_ALIASES.items() if name == canonical),
     ))
-_CHEAP = re.compile(r"저렴|싼\s*(?:것|제품|상품)|최저가|가격\s*(?:낮은|순|오름차순)")
+_CHEAP = re.compile(r"저렴|싼\s*(?:것|제품|상품|거|건|게)|최저가|가격\s*(?:낮은|순|오름차순)")
 _PRICE_FOLLOWUP = re.compile(r"^(?:(?:그럼|그러면|그중|이 중|좀)\s*)?(?:더\s*)?(?:저렴한|가격이\s*낮은|싼|최저가)\s*(?:제품|상품|거|건|게|것|후보)?\s*(?:은|는|도|있어|있나요|찾아\s*줘|알려\s*줘)?[.?!\s]*$")
-_SPEC_TAIL = re.compile(r"^(?:짜리|급|형|규격|길이)?\s*(?:인\s*(?:것|제품)|제품|것|거)?\s*(?:로|으로|도|만)?\s*(?:찾아|보여|검색해|알려|추천해)?\s*(?:줘|주세요|볼래)?[.?!\s]*$")
-_STORE_TAIL = re.compile(r"^\s*(?:몰)?(?:에서도|에서|으로도?|도|쪽에서도)?\s*(?:상품|제품|구매처)?\s*(?:만)?\s*(?:찾아|검색해|보여|알려|부탁)?\s*(?:줘|주세요|볼래)?[.?!\s]*$")
-_PURCHASE = re.compile(r"구매|구입|구매처|판매처|살\s*수|어디(?:에서|서)?\s*사|파는\s*(?:곳|데|가게|매장)|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
+_REFINEMENT_TAIL = re.compile(r"(?:(?:에서도|에서|쪽에서도|으로도?|짜리|급|형|규격|길이|인|로|도|만|몰|다시|더|상품|제품|구매처|것|거|은|는)\s*)*"
+                              r"(?:찾아|보여|검색해?|알려|추천해?|부탁)?\s*(?:줘|주세요|줘요|주실래요|볼래|있어(?:요)?)?[.?!\s]*")
+_PURCHASE = re.compile(r"구매|구입|판매처|살\s*수|어디(?:에서|서)?\s*사|(?:파는|판매\s*하는)\s*(?:곳|데|가게|매장)"
+                       r"|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
+_LOOKUP = re.compile(r"(?:찾아|검색\s*해?|추천\s*해?|골라|비교해)\s*(?:서|보고)?\s*(?:알려|보여)?\s*"
+                     r"(?:줘(?:요)?|주세요|봐(?:요)?|줄래(?:요)?|주실래요|주고|주면서|부탁해(?:요)?)?(?=[\s.!?,;]|$)")
+_INFO_OBJECT = re.compile(
+    r"(?:사진|이미지|동영상|영상|그림|모양|생김새|설명서|매뉴얼|보증서|도면|홈페이지|사이트|정보|정의|뜻|원인|"
+    r"수리법|방법|장\s*단점|차이|설치\s*조건|교체\s*주기|규격|스펙|사양|기준|법령|인증|후기|리뷰|뉴스|트렌드|시공\s*사례)"
+    r"\s*(?:(?:을|를|은|는|도|만|이랑|과|와)\s*)?(?:함께\s*|같이\s*)?$"
+)
+_PRODUCT_DESCRIPTOR = re.compile(r"(?:제품|상품|모델|공구|부품|자재|재료|용품|비품|소모품|장비|가전|가구|조명|공구류|"
+                                 r"키트|세트)(?:을|를|은|는|도|만)?\s*$")
+_GENERIC_ITEM = re.compile(r"\b(?:관련|필요한|적합한|저렴한|가성비\s*(?:좋은)?|싼)\s+|\s+(?:제품|상품|자재|재료|용품)(?:을|를)?$")
+_SIZE_SQUARE = re.compile(r"(?<![\w.,])([1-9][0-9]{1,3})\s*각(?=$|[^\w]|짜리|으로|로|급)")
+_PRICE_CONDITION = re.compile(r"(?<![\d.,])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9}(?:\.[0-9]{1,2})?)\s*([만천]?)\s*원\s*"
+                              r"(이하|미만|이내|이상|초과|까지)")
+_ONLINE_MARKETPLACES = {"coupang", "naver", "gmarket", "auction", "11st", "danawa"}
 _LOCAL = re.compile(r"주변|근처|인근|가까운|근방|동네|오프라인|방문\s*(?:구매|구입)")
 _ONLINE = re.compile(r"온라인|온\s*[·ㆍ/–]?\s*오프라인|인터넷\s*(?:구매|구입|주문|판매)|쇼핑몰|택배|배송\s*(?:구매|주문)|\bonline\b", re.I)
 _AFTER_CHANNEL = re.compile(r"^\s*(?:구매처|판매처|상품|구매)?\s*(?:은|는|을|를)?\s*(?:제외|빼고|없이|말고|아니)", re.I)
@@ -185,7 +201,13 @@ def explicit_retail(text: str) -> tuple[tuple[str, str], ...]:
 
 
 def wants_purchase(text: str) -> bool:
-    return bool(_PURCHASE.search(text))
+    if _PURCHASE.search(text):
+        return True
+    subject = _lookup_subject(text)
+    return bool(subject and not is_product_refinement(text) and (
+        kinds_in(subject) or retail_trades(subject) or _PRODUCT_DESCRIPTOR.search(subject)
+        or (specifications_in(subject) or online_purchase_requested(text) or requested_merchant(text)) and _item_phrase(subject)
+    ))
 
 
 def purchase_is_local(text: str) -> bool:
@@ -199,16 +221,37 @@ def local_purchase_requested(text: str) -> bool:
 
 
 def online_purchase_requested(text: str) -> bool:
-    return any(not _AFTER_CHANNEL.match(text[match.end():]) for match in _ONLINE.finditer(text))
+    if any(not _AFTER_CHANNEL.match(text[match.end():]) for match in _ONLINE.finditer(text)):
+        return True
+    merchant = requested_merchant(text)
+    if merchant in _ONLINE_MARKETPLACES:
+        return any(not _AFTER_CHANNEL.match(text[match.end():]) for match in MERCHANTS[merchant].aliases.finditer(text))
+    return False
+
+
+def _lookup_subject(text: str) -> str:
+    for match in _LOOKUP.finditer(text):
+        subject = text[:match.start()].strip(" ,.!?")
+        if subject and not _INFO_OBJECT.search(subject):
+            return subject
+    return ""
+
+
+def _item_phrase(subject: str, *, strip_descriptors: bool = True) -> str | None:
+    if merchant := requested_merchant(subject):
+        subject = re.sub(MERCHANTS[merchant].aliases.pattern + r"\s*(?:에서도|에서|으로도?|만)?", " ", subject, flags=re.I)
+    subject = _SPEC.sub(" ", _SIZE_SQUARE.sub(" ", _PRICE_CONDITION.sub(" ", subject)))
+    subject = re.sub(r"\s+", " ", _ITEM_CHANNEL.sub(" ", subject)).strip(" ,.!?")
+    if strip_descriptors:
+        subject = _GENERIC_ITEM.sub("", subject).strip()
+    return subject if re.fullmatch(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9 -]{1,47}", subject) else None
 
 
 def unlisted_product(text: str) -> str | None:
     if not (match := _PURCHASE.search(text)):
         return None
     phrase = _ITEM_PREFIX.sub("", text[:match.start()])
-    phrase = _ITEM_CHANNEL.sub(" ", phrase).strip(" ,.!?")
-    phrase = re.sub(r"\s+", " ", phrase)
-    return phrase if re.fullmatch(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9 -]{1,47}", phrase) else None
+    return _item_phrase(phrase, strip_descriptors=False)
 
 
 def kinds_in(text: str) -> list[ProductKind]:
@@ -261,12 +304,25 @@ def specification_role(spec: str, kind: ProductKind) -> str:
 
 
 def specifications_in(text: str) -> tuple[str, ...]:
+    text = _SIZE_SQUARE.sub(lambda match: f"{match[1]}x{match[1]}mm", text)
     return tuple(dict.fromkeys(match.group().strip() for match in _SPEC.finditer(text)))
 
 
 def product_model_codes(text: str) -> set[str]:
     return {code.casefold().replace("-", "").replace("_", "")
             for code in _MODEL.findall(text) if not _SPEC_CODE.fullmatch(code)}
+
+
+def price_bounds(text: str) -> tuple[int | None, int | None]:
+    lower, upper = [], []
+    for match in _PRICE_CONDITION.finditer(text):
+        amount = Decimal(match[1].replace(",", "")) * {"만": 10000, "천": 1000, "": 1}[match[2]]
+        whole = int(amount)
+        if match[3] in {"이상", "초과"}:
+            lower.append(whole + int(match[3] == "초과" or amount != whole))
+        else:
+            upper.append(whole - int(match[3] == "미만" and amount == whole))
+    return max(lower, default=None), min(upper, default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +333,8 @@ class ProductCriteria:
     merchant: str | None = None
     price_order: bool = False
     qualifiers: tuple[str, ...] = ()
+    minimum_price: int | None = None
+    maximum_price: int | None = None
 
     @property
     def terms(self) -> str:
@@ -290,31 +348,45 @@ class ProductCriteria:
     def index_terms(self) -> str:
         return " ".join(filter(None, (self.terms, self.kind.index_hint if not self.qualifiers else "")))
 
+    def price_matches(self, price: int | float | None) -> bool:
+        if self.minimum_price is None and self.maximum_price is None:
+            return True
+        return price is not None and (self.minimum_price is None or price >= self.minimum_price) and (
+            self.maximum_price is None or price <= self.maximum_price
+        )
+
     @classmethod
     def from_text(cls, kind: ProductKind, text: str) -> "ProductCriteria":
         merchant = requested_merchant(text)
         brand = next((match.group() for match in _BRANDS.finditer(text)
                       if not (merchant and MERCHANTS[merchant].aliases.fullmatch(match.group()))), "")
         qualifiers = tuple(dict.fromkeys(match.group() for match in _QUALIFIERS.finditer(text)))[:3]
-        return cls(kind, brand, specifications_in(text)[:3], merchant, bool(_CHEAP.search(text)), qualifiers)
+        minimum_price, maximum_price = price_bounds(text)
+        return cls(kind, brand, specifications_in(text)[:3], merchant, bool(_CHEAP.search(text)), qualifiers,
+                   minimum_price, maximum_price)
 
     def refine(self, text: str) -> "ProductCriteria":
-        new_specs = specifications_in(text)
+        updates = ProductCriteria.from_text(self.kind, text)
+        new_specs = updates.specs
         changed = {specification_role(spec, self.kind) for spec in new_specs}
         retained = tuple(spec for spec in self.specs if specification_role(spec, self.kind) not in changed)
-        return replace(self, specs=(*retained, *new_specs)[:3],
-                       merchant=requested_merchant(text) or self.merchant, price_order=self.price_order or bool(_CHEAP.search(text)))
+        return replace(self, specs=(*retained, *new_specs)[:3], merchant=updates.merchant or self.merchant,
+                       price_order=self.price_order or updates.price_order,
+                       minimum_price=self.minimum_price if updates.minimum_price is None else updates.minimum_price,
+                       maximum_price=self.maximum_price if updates.maximum_price is None else updates.maximum_price)
 
 
 def is_product_refinement(text: str) -> bool:
+    if len(text) > 128:
+        return False
     if _PRICE_FOLLOWUP.fullmatch(text):
         return True
-    if spec := _SPEC.match(text):
-        return bool(_SPEC_TAIL.fullmatch(text[spec.end():]))
-    merchant = requested_merchant(text)
-    if merchant and (match := MERCHANTS[merchant].aliases.match(text)):
-        return bool(_STORE_TAIL.fullmatch(text[match.end():]))
-    return False
+    remainder = text
+    if (merchant := requested_merchant(text)) and (match := MERCHANTS[merchant].aliases.match(text)):
+        remainder = text[match.end():]
+    for pattern in (_SIZE_SQUARE, _SPEC, _PRICE_CONDITION):
+        remainder = pattern.sub("", remainder)
+    return remainder != text and bool(_REFINEMENT_TAIL.fullmatch(remainder.strip()))
 
 
 def product_query(kind: ProductKind, text: str = "") -> str:
@@ -327,12 +399,22 @@ def direct_criteria(text: str, *, plain_item: bool = False) -> tuple[str, list[P
         raise ApiError(400, "invalid_product_query", "온라인에서 찾을 공구나 부품의 이름을 입력해 주세요.")
     kinds = kinds_in(text)
     if not kinds:
-        name = unlisted_product(text)
-        if plain_item and not name and re.fullmatch(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9 -]{1,39}", text):
-            name = text
-        if name:
-            kinds = [_kind(name, r"\s*".join(map(re.escape, name.split())), "판매 페이지의 제품 용도와 규격을 확인하세요.")]
-    return text, [ProductCriteria.from_text(kind, text if len(kinds) == 1 else "") for kind in kinds]
+        name = _item_phrase(phrase) if (phrase := unlisted_product(text)) else None
+        if not name and (subject := _lookup_subject(text)) and (plain_item or wants_purchase(text)):
+            name = _item_phrase(subject)
+        if plain_item and not name:
+            name = _item_phrase(text)
+        if name and not _PRODUCT_DESCRIPTOR.fullmatch(name):
+            # Require the subject words without assuming the retailer uses the query's word order.
+            *descriptors, head = name.split()
+            matches = "".join(rf"(?=.*{re.escape(word)})" for word in descriptors)
+            matches += rf"(?=.*{re.escape(head)}(?![A-Za-z가-힣]))"
+            kinds = [ProductKind(name, re.compile("^" + matches, re.I), "판매 페이지의 제품 용도와 규격을 확인하세요.",
+                                 subject_head=head)]
+    if len(kinds) == 1:
+        return text, [ProductCriteria.from_text(kinds[0], text)]
+    merchant, price_order = requested_merchant(text), bool(_CHEAP.search(text))
+    return text, [ProductCriteria(kind, merchant=merchant, price_order=price_order) for kind in kinds]
 
 
 def part_purchase_condition(item: str, parts: list[str]) -> str | None:

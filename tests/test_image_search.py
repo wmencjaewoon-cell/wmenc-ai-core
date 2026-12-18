@@ -80,7 +80,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         if category == "general":
             return httpx.Response(200, json={"results": [{
                 "url": "https://publisher.example.com/guide",
-                "title": "호스 교체 안내",
+                "title": f"{query} 안내",
                 "content": "기존 호스의 연결부를 풀고 새 패킹을 확인합니다.",
             }]})
         self.assertEqual(category, "images")

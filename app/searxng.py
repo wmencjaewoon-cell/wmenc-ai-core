@@ -4,6 +4,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from time import monotonic
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -12,6 +13,7 @@ from app.errors import ApiError
 from app.fresh_search import TimeRange
 from app.image_results import rank_images
 from app.news_http import PublicNewsClient
+from app.product_catalog import kinds_in
 from app.product_merchants import MERCHANTS, PRODUCT_SCOPES
 from app.schemas import ImageSearchResponse, SearchSource, WebSearchResponse
 from app.search_query import validate_public_query
@@ -20,6 +22,36 @@ from app.tool_schema import SearchEngineFailure
 
 _IMAGE_CACHE_SECONDS = 300
 _IMAGE_CACHE_SIZE = 128
+_PORTAL_HOSTS = {"naver.com", "daum.net", "google.com", "google.co.kr", "bing.com", "yahoo.com", "search.yahoo.com", "search.naver.com"}
+_LANDING_PATH = re.compile(r"(?:/(?:home|index|main)(?:\.(?:html?|aspx?|jsp|php))?|/display/main(?:/[^/]+)?)/?$", re.I)
+_QUERY_FILLER = {"검색", "찾기", "검색해", "찾아줘", "알려줘", "관련", "공식", "자료", "문서", "정보", "사용", "제품", "상품",
+                 "규격", "추천", "가격", "방법", "온라인", "인터넷", "사이트", "구매", "판매", "뉴스", "대해", "현재", "최신"}
+
+
+def _general_matchers(query: str) -> tuple[Callable[[SearchSource], bool], Callable[[SearchSource], bool]]:
+    topics = kinds_in(query)
+    words = {re.sub(r"(?<=\w{2})[을를은는이가의]$", "", word) for word in re.findall(r"[^\W_]{2,}", query.casefold())}
+    words -= _QUERY_FILLER
+    navigational = bool(re.search(r"홈페이지|공식\s*사이트", query))
+
+    def accept(source: SearchSource) -> bool:
+        parts = urlsplit(source.url)
+        host = (parts.hostname or "").removeprefix("www.")
+        if host in _PORTAL_HOSTS and parts.path in {"", "/"} and not parts.query:
+            identity = f"{host} {source.title} {source.content}".casefold()
+            return host in query.casefold() or (navigational and any(word in identity for word in words - {"홈페이지"}))
+        landing = parts.path in {"", "/"} or _LANDING_PATH.search(parts.path)
+        if topics and landing and not parts.query and not navigational:
+            return False
+        evidence = f"{source.title} {source.content} {unquote(parts.path)}"
+        return not topics or any(topic.aliases.search(evidence) for topic in topics)
+
+    def prefer(source: SearchSource) -> bool:
+        title = source.title.casefold()
+        return (any(topic.aliases.search(title) for topic in topics)
+                or bool(words) and sum(word in title for word in words) >= min(2, len(words)))
+
+    return accept, prefer
 
 
 def _rank_results(
@@ -172,6 +204,9 @@ class SearXNGClient:
             raise ApiError(503, "web_search_disabled", "웹 검색이 비활성화되어 있습니다.")
         query = validate_public_query(query)
         data = await self._request(query, category, self.settings.searxng_timeout, time_range=time_range)
+        if category == "general" and accept_source is None:
+            accept_source, prefer_topic = _general_matchers(query)
+            prefer_source = prefer_source or prefer_topic
         return _parse_results(query, data, min(40, result_limit or self.settings.searxng_max_results), accept_source,
                               keep_engine_failures=keep_engine_failures, prefer_source=prefer_source)
 

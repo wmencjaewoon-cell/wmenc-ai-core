@@ -17,14 +17,17 @@ FollowupAction = Literal[
     "photos", "details", "tools", "purchase", "alternative", "product_filter", "weather_day", "allowance", "reference", "safety_update",
 ]
 _REFERENCE_LEAD = re.compile(
-    r"^(?:(?:그럼|그러면|그런데|이것도?|이거(?:도|를)?|그거(?:도|를)?|아까\s*알려\s*준\s*(?:거|것|방법)|"
+    r"^(?:(?:그럼|그러면|그런데|이어서|계속|이것도?|이거(?:도|를)?|그거(?:도|를)?|아까\s*알려\s*준\s*(?:거|것|방법)|"
     r"방금\s*알려\s*준\s*(?:거|것|방법)|앞서\s*알려\s*준\s*(?:거|것|방법))\s*)+"
 )
+_NEEDED_ITEMS = re.compile(r"(?:필요한|쓸|교체할)\s*(?:부품|자재)(?:도|을|를|만)?\s*"
+                           r"(?:찾아|검색해|추천해)\s*(?:줘|줘요|주세요|줄래(?:요)?)?")
 _ACTIONS: tuple[tuple[FollowupAction, re.Pattern[str]], ...] = (
     ("photos", re.compile(r"(?:사진|이미지)(?:도|을|를|으로|이랑|와|과)?\s*(?:함께|같이)?\s*(?:보여|알려|설명해|찾아)\s*(?:줘|주세요|줘요|주실래요)?")),
     ("details", re.compile(r"(?:좀\s*)?더\s*(?:자세히|상세히)(?:\s*(?:알려|설명해)(?:\s*(?:줘|주세요|줘요))?)?")),
-    ("tools", re.compile(r"(?:필요한|쓰는|사용할)?\s*(?:공구|준비물)(?:는|이|도)?\s*(?:뭐(?:야|예요)|무엇|알려\s*줘|알려\s*주세요)?")),
+    ("tools", re.compile(r"(?:필요한|쓰는|사용할)?\s*(?:공구|준비물)(?:는|이|도)?\s*(?:뭐(?:야|예요)|무엇|(?:알려|찾아)\s*(?:줘|주세요))?")),
     ("purchase", re.compile(r"(?:필요한\s*(?:부품|공구|제품)(?:은|는|을|를)?\s*)?(?:어디(?:에서|서)?\s*(?:구매|구입|사)|구매처|살\s*수\s*있는\s*곳)(?:해|하지|나요|요|요\s*\?)?\s*(?:알려\s*줘|찾아\s*줘)?")),
+    ("purchase", _NEEDED_ITEMS),
     ("alternative", re.compile(r"다른\s*(?:방법|절차)(?:은|는|도)?\s*(?:있어(?:요)?|알려\s*줘)?")),
     ("weather_day", re.compile(r"(?:오늘|내일|모레|글피)(?:은|는|도)?\s*(?:어때(?:요)?|알려\s*줘)?")),
     ("allowance", re.compile(r"(?:여유(?:분|율)?|손실률|로스)(?:을|를)?\s*\d{1,3}(?:\.\d{1,2})?\s*%\s*(?:포함해서|로|로\s*바꿔서)?\s*(?:다시\s*)?(?:계산해\s*(?:줘|주세요)|계산|바꿔\s*줘)?")),
@@ -62,6 +65,7 @@ def resolve_followup(question: str, history: list[str]) -> Followup | None:
         action = "safety_update"
     if action is None:
         return None
+    needs_repair_items = bool(_NEEDED_ITEMS.fullmatch(_REFERENCE_LEAD.sub("", question.strip(" .?!,"))))
     trail = []
     for turn in reversed(history[-12:]):
         text = normalize_query(turn)
@@ -77,7 +81,7 @@ def resolve_followup(question: str, history: list[str]) -> Followup | None:
             if revised:
                 return Followup(action, revised, "자재 수량")
         else:
-            if action in {"product_filter", "purchase", "photos"} and wants_purchase(text):
+            if action in {"product_filter", "purchase", "photos"} and not interpretation.work and not needs_repair_items and wants_purchase(text):
                 try:
                     _, terms = direct_criteria(text)
                 except ApiError:

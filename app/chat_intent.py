@@ -2,13 +2,14 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from app.product_catalog import purchase_is_local, wants_purchase
 from app.schemas import ChatMessage
 from app.search_query import (
     explicit_web_search, local_only, normalize_query, requires_web_evidence, rule_search_intent,
 )
 from app.work_guidance import WORK_REQUEST, SafetyRisk, safety_risk
 
-Intent = Literal["conversation", "knowledge", "web", "visual", "appearance", "design", "repair", "symptom"]
+Intent = Literal["conversation", "knowledge", "web", "product", "visual", "appearance", "design", "repair", "symptom"]
 
 _VISUAL = re.compile(
     r"(?:사진|이미지|실물|모습|형태|모양|생김새|생겼|어떻게\s*생김).{0,32}"
@@ -99,6 +100,8 @@ def analyze_question(messages: list[ChatMessage]) -> Question:
         intent: Intent = "repair"
     elif risk or _SYMPTOM.search(context) or (follow_up and WORK_REQUEST.search(previous)):
         intent = "symptom"
+    elif not (company or local_only(text) or purchase_is_local(text)) and wants_purchase(text):
+        intent = "product"
     elif visual:
         intent = "appearance" if _APPEARANCE.search(text) else "design" if _DESIGN.search(text) else "visual"
     elif web is not False:

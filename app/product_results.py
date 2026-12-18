@@ -119,7 +119,7 @@ _ASSET_PARAMETERS = _REDIRECT_PARAMS | {
     "uri", "src", "file", "filepath", "path", "location", "token", "signature", "x-amz-signature", "authorization",
 }
 _QUALIFIER_GROUPS = ("수성 유성", "원홀 투홀", "유선 무선", "천장형 벽부형")
-_COUPANG_CATEGORY = re.compile(r"\s+-\s+[^|]+\s*\|\s*쿠팡\s*$")
+_COUPANG_CATEGORY = re.compile(r"\s+-\s+(?P<label>[^|]+?)\s*\|\s*쿠팡\s*$")
 
 
 def product_url(value: object) -> str | None:
@@ -341,6 +341,10 @@ def _spec_matches(request: ProductCriteria, requested: set[str], indexed: set[st
 def matches_product(title: str, request: ProductCriteria, *, full_title: str | None = None) -> bool:
     aliases = request.kind.aliases
     excluded = _EXCLUDED_PRODUCT_TITLES.get(request.kind.name)
+    if request.kind.subject_head and (category := _COUPANG_CATEGORY.search(full_title or title)):
+        label = category["label"].casefold()
+        if request.kind.subject_head.casefold() not in label and category.string[:category.start()].casefold().endswith(label):
+            return False
     # A brand such as 노루페인트 may contain the generic product name.
     evidence = _BRANDS.sub(lambda brand: "" if aliases.search(brand.group()) else brand.group(), title)
     return bool(aliases.search(evidence) and not (excluded and excluded.search(full_title or title)))
