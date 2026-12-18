@@ -15,7 +15,7 @@ from app.product_catalog import (
 from app.product_images import ProductImages, distinct_product_images
 from app.product_merchants import DETAIL_SCOPES, MAIN_MARKETPLACES, MERCHANTS, SPECIALIST_SCOPES, merchant_search_url
 from app.product_pages import PublicProductPages
-from app.product_results import order_products, product_key, rank_products
+from app.product_results import order_products, product_key, product_search_title, rank_products
 from app.product_schema import (
     MerchantSearchLink, ProductGroup, ProductResult, ProductSearchAttempt, ProductSearchMetadata, ProductSearchResponse,
     ProductStatus,
@@ -23,7 +23,7 @@ from app.product_schema import (
 from app.repair_safety import detect_hazards
 from app.repair_schema import RepairItem, RepairResult
 from app.schemas import ChatRequest
-from app.search_query import check_search_privacy, local_only
+from app.search_query import MAX_QUERY_LENGTH, check_search_privacy, local_only, validate_public_query
 from app.search_results import clean_text
 from app.searxng import SearXNGClient
 
@@ -59,7 +59,7 @@ def _store_queries(request: ProductCriteria, merchant: str) -> list[ProductIndex
 
 
 def _detail_merchants(results: list[ProductResult]) -> set[str]:
-    return {item.merchant_id or item.merchant for item in results if item.product_url}
+    return {item.merchant_id or item.merchant for item in results if item.link_type == "product_page"}
 
 
 def _enough_details(merchants: set[str]) -> bool:
@@ -439,6 +439,19 @@ class ProductSearchService:
             status = next((value for value in ("error", "timeout", "unavailable", "disabled") if value in statuses), "no_results")
         attempts = [attempt for result in results.values() for attempt in result.attempts]
         links = {link.url: link for result in results.values() for link in result.merchant_search_links}
+        for index, item in enumerate(products):
+            if item.link_type != "product_page" or item.link_status == "verified" or item.merchant_id not in MERCHANTS:
+                continue
+            try:
+                title = product_search_title(item.title)
+                terms = validate_public_query(title[:MAX_QUERY_LENGTH])
+            except ApiError:
+                continue
+            url = merchant_search_url(item.merchant_id, terms)
+            if url:
+                products[index] = item.model_copy(update={"fallback_search_url": url})
+                links.setdefault(url, MerchantSearchLink(merchant_id=item.merchant_id, merchant=item.merchant,
+                                                         url=url, product_id=item.id, product_title=title))
         checked: Counter[str] = Counter()
         image_checks: Counter[str] = Counter()
         for result in results.values():
@@ -456,9 +469,15 @@ class ProductSearchService:
 
 
 def purchase_answer(metadata: ProductSearchMetadata, *, cards: bool = False) -> str:
-    fallback = "\n\n공식 상품 검색 페이지\n" + "\n".join(
-        f"- [{link.merchant}]({link.url})" for link in metadata.merchant_search_links
-    ) if metadata.merchant_search_links else ""
+    links = []
+    for link in metadata.merchant_search_links:
+        label = f"{link.merchant} · {link.product_title}" if link.product_title else link.merchant
+        label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+        links.append(f"- [{label}]({link.url})")
+    fallback = "\n\n공식 상품 검색 페이지\n" + "\n".join(links) if links else ""
+    notice = ("Core 서버에서 상세 페이지 확인이 제한된 상품은 판매처 공식 검색 링크에서 상품명을 확인할 수 있습니다."
+              if any(item.link_status in {"access_restricted", "unverified", "removed_or_discontinued"}
+                     and item.fallback_search_url for item in metadata.products) else "")
     pricing = ""
     if metadata.product_price_order:
         pricing = ("비교할 수 있는 표시 가격을 낮은 순서로 정리했습니다. 배송비와 옵션별 가격은 판매처에서 확인해야 합니다."
@@ -466,9 +485,10 @@ def purchase_answer(metadata: ProductSearchMetadata, *, cards: bool = False) -> 
                    else "확인된 판매가가 없어 더 저렴한 상품을 순서대로 비교할 수 없습니다.") + "\n\n"
     if metadata.products:
         if cards:
-            return f"{pricing}{fallback}".strip()
-        if any(item.product_url for item in metadata.products):
-            return pricing + "검색에서 찾은 구매 후보를 상품 카드에 정리했습니다. 주문 전에 판매 페이지에서 가격과 재고를 확인하고, 기존 부품의 규격과 비교하세요." + fallback
+            return f"{pricing}{notice}{fallback}".strip()
+        if any(item.link_type == "product_page" for item in metadata.products):
+            return (pricing + "검색에서 찾은 상품을 카드에 정리했습니다. 가격·재고와 규격은 판매처에서 확인해 주세요."
+                    + (f"\n\n{notice}" if notice else "") + fallback)
         return pricing + "상품을 찾아볼 수 있는 판매처 검색·비교 페이지를 카드에 정리했습니다. 개별 판매 상품은 확인되지 않았습니다." + fallback
     return pricing + {
         "skipped": "상품 검색이 생략됐습니다. 온라인 구매 후보를 보려면 상품 검색을 켜 주세요.",

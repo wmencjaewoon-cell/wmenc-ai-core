@@ -7,12 +7,12 @@ from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.errors import ApiError
-from app.product_catalog import ProductCriteria, _BRANDS, indexed_brand_matches, specifications_in
+from app.product_catalog import ProductCriteria, _BRANDS, indexed_brand_matches, product_model_codes, specifications_in
 from app.product_image_assets import PublicProductImageAssets, approved_image_asset, image_key
 from app.product_merchants import manufacturer_for_host
 from app.product_results import (
     _DETAIL_PARAMS, _VARIANT_KEYS, _page_type, _seller, item_material, matching_specs, matches_product,
-    product_detail_key, product_listing_number, product_url, product_variants,
+    product_detail_key, product_listing_number, product_search_title, product_url, product_variants,
 )
 from app.product_schema import ProductImageEvidence, ProductImageStatus, ProductResult
 from app.search_query import MAX_QUERY_LENGTH, validate_public_query
@@ -20,9 +20,6 @@ from app.search_results import clean_text, url_key
 from app.searxng import SearXNGClient
 
 _IMAGE_ENGINES = ("bing images", "naver images")
-_MODEL = re.compile(r"(?<![\w-])(?:[a-z]{2,}(?:[-_][a-z]+)?[-_]?\d[a-z0-9]*|[a-z]\d[-_]\d[a-z0-9]*)"
-                    r"(?:[-_][a-z0-9]+)*(?![\w-])", re.I | re.ASCII)
-_SPEC_CODE = re.compile(r"(?:e|gu|gx|led|ip)\d{1,4}(?:[wv])?", re.I)
 _PACK_SIZE = re.compile(r"(?<![\d.])(\d{1,4})\s*(개(?:입)?|장|본|박스|세트|ea\b|p\b)", re.I)
 _COLOR = re.compile(r"오프화이트|화이트|흰색|백색|아이보리|검정색?|블랙|그레이|회색|실버|은색|골드|금색|"
                     r"무광|유광|주광색|주백색|전구색", re.I)
@@ -30,13 +27,11 @@ _COLORS = {"흰색": "화이트", "백색": "화이트", "검정": "블랙", "�
            "회색": "그레이", "은색": "실버", "금색": "골드"}
 _FINISH = {"무광", "유광"}
 _BULB_COLOR = {"주광색", "주백색", "전구색"}
-_SHOP_TITLE_SUFFIX = re.compile(r"\s+(?:[-|–]\s*[^|]+\s*\|\s*쿠팡|[-|–]\s*(?:쿠팡|옥션|G마켓|11번가))\s*$", re.I)
 _STEEL = re.compile(r"스테인[리레]스(?:강)?|스텐")
 
 
 def _query(item: ProductResult, request: ProductCriteria) -> str:
-    title = _SHOP_TITLE_SUFFIX.sub("", item.title).strip(" -…./")
-    title = re.sub(r"^(?:G마켓\s*[-–]\s*|\[11번가\]\s*)", "", title)
+    title = product_search_title(item.title)
     listing = product_listing_number(item.source_url)
     parts = (item.brand or request.brand, item.material, *request.specs, *request.qualifiers, item.merchant)
     conditions = [part for part in dict.fromkeys(parts) if part and part.casefold() not in title.casefold()]
@@ -44,10 +39,6 @@ def _query(item: ProductResult, request: ProductCriteria) -> str:
     limit = MAX_QUERY_LENGTH - len(suffix) - 1
     terms = " ".join(part for part in (title[:max(1, limit)].rstrip(), suffix) if part)
     return validate_public_query(terms)
-
-
-def _models(text: str) -> set[str]:
-    return {re.sub(r"[-_]", "", code.casefold()) for code in _MODEL.findall(text) if not _SPEC_CODE.fullmatch(code)}
 
 
 def _pack_sizes(text: str) -> set[tuple[int, str]]:
@@ -68,7 +59,7 @@ def _colors(text: str) -> set[str]:
 
 
 def _conflicting_options(item: ProductResult, candidate: str, request: ProductCriteria) -> bool:
-    left_models, right_models = _models(item.title), _models(candidate)
+    left_models, right_models = product_model_codes(item.title), product_model_codes(candidate)
     if left_models and right_models and not left_models & right_models:
         return True
     indexed_brand = _BRANDS.search(candidate)
@@ -136,7 +127,7 @@ def _image_match(item: ProductResult, request: ProductCriteria, raw: object) -> 
         brand = manufacturer_for_host(host)
         _, eligible, confirmed = matching_specs(_item_specs(item, request), title)
         if (not brand or not indexed_brand_matches(brand, f"{item.brand or ''} {item.title}")
-                or not (_models(item.title) & _models(title)) or not eligible or not confirmed
+                or not (product_model_codes(item.title) & product_model_codes(title)) or not eligible or not confirmed
                 or _pack_sizes(item.title) != _pack_sizes(title)
                 or _colors(item.title) != _colors(title)):
             return None

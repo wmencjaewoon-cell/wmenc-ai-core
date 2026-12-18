@@ -6,25 +6,24 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from time import monotonic
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from app.product_catalog import ProductCriteria, indexed_brand_matches, specifications_in
-from app.product_merchants import manufacturer_for_host
+from app.product_catalog import ProductCriteria, indexed_brand_matches, product_model_codes, specifications_in
+from app.product_merchants import MARKET_DETAIL_HOSTS, manufacturer_for_host
 from app.product_results import (
-    _DETAIL_PARAMS, _page_type, _seller, matches_product, matching_specs, product_image, product_listing_number,
-    product_url, product_variants,
+    _DETAIL_PARAMS, _VARIANT_KEYS, _page_type, _seller, matches_product, matching_specs, normalized_purchase_url,
+    product_image, product_listing_number, product_url, product_variants,
 )
-from app.product_schema import ProductImageEvidence, ProductResult
+from app.product_schema import ProductImageEvidence, ProductLinkEvidence, ProductLinkStatus, ProductResult
 from app.public_http import public_ipv4
 from app.search_results import clean_text, url_key
 
 _AGENT = "WMAI-Products/1.0"
-_PAGE_HOSTS = frozenset({
-    "www.coupang.com", "smartstore.naver.com", "brand.naver.com", "item.gmarket.co.kr", "itempage3.auction.co.kr",
-    "www.11st.co.kr", "prdm.daisomall.co.kr", "www.daisomall.co.kr", "mall.iroyalbath.com", "dr-piel.com",
+_PAGE_HOSTS = frozenset().union(*MARKET_DETAIL_HOSTS.values(), {
+    "mall.iroyalbath.com", "dr-piel.com",
     "bathday.com", "jojomall.co.kr", "m.dkled.kr", "dkled.kr", "www.dkled.kr", "www.ezlight.co.kr",
     "chulmin.co.kr", "iveranda.com", "navimro.com", "www.navimro.com", "toolnshop.kr", "kcjmall.com",
     "gluemall.co.kr", "home-s.co.kr", "m.etlandmall.co.kr", "www.ssg.com", "ohou.se", "store.ohou.se", "cmstore.kr",
@@ -32,6 +31,16 @@ _PAGE_HOSTS = frozenset({
 })
 _PREVIEW_DENIED = re.compile(r"\b(?:nosnippet|noai|noimageindex)\b", re.I)
 _CHALLENGE = re.compile(r"(?:verify (?:that )?you are human|access denied|captcha(?: verification)?|attention required)", re.I)
+_DENIAL_MESSAGE = re.compile(
+    r"(?:요청하신|요청한|해당|이)\s*페이지(?:에|의)?\s*(?:접근할|접속할|사용할|접근|접속|사용)?\s*권한이\s*없"
+    r"|(?:보안\s*문자|자동\s*입력\s*방지)\s*(?:확인|인증)"
+    r"|\baccess denied\b|you (?:do not|don't) have permission to access|verify (?:that )?you are human", re.I,
+)
+_ENDED = re.compile(
+    r"(?:판매가?\s*(?:종료|중지)된|삭제된|존재하지\s*않는|등록되지\s*않은)\s*상품(?:입니다|입니다\.)"
+    r"|해당\s*상품(?:은|이)\s*(?:판매\s*(?:종료|중지)|삭제)\s*(?:되었|됐|된)", re.I,
+)
+_HTML_IGNORED = frozenset({"script", "style", "noscript", "template", "svg"})
 _PRICE = re.compile(r"(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})(?:\.0{1,2})?")
 _MAX_HTML_BYTES = 600_000
 
@@ -44,6 +53,9 @@ class _ProductHTML(HTMLParser):
         self._script: list[str] | None = None
         self._in_title = False
         self.title: list[str] = []
+        self._ignored = 0
+        self.visible: list[str] = []
+        self._visible_size = 0
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
@@ -55,12 +67,19 @@ class _ProductHTML(HTMLParser):
             self._script = []
         if tag == "title":
             self._in_title = True
+        if tag in _HTML_IGNORED:
+            self._ignored += 1
 
     def handle_data(self, data):
         if self._script is not None:
             self._script.append(data)
         if self._in_title:
             self.title.append(data)
+        if not self._ignored and self._visible_size < 6_000:
+            piece = " ".join(data.split())[:6_000 - self._visible_size]
+            if piece:
+                self.visible.append(piece)
+                self._visible_size += len(piece)
 
     def handle_endtag(self, tag):
         if tag == "script" and self._script is not None:
@@ -69,6 +88,8 @@ class _ProductHTML(HTMLParser):
             self._script = None
         if tag == "title":
             self._in_title = False
+        if tag in _HTML_IGNORED and self._ignored:
+            self._ignored -= 1
 
 
 def _entities(value: object, depth: int = 0) -> list[dict]:
@@ -98,6 +119,15 @@ def _sale_price(offer: object) -> int | None:
     if offer.get("priceCurrency") == "KRW" and isinstance(amount, (str, int, float)) and _PRICE.fullmatch(str(amount).strip()):
         return int(str(amount).strip().replace(",", "").split(".")[0])
     return None
+
+
+def _discontinued(offers: object) -> bool:
+    rows = offers if isinstance(offers, list) else [offers]
+    return bool(rows) and all(
+        isinstance(row, dict)
+        and str(row.get("availability", "")).rstrip("/").rsplit("/", 1)[-1].casefold() == "discontinued"
+        for row in rows
+    )
 
 
 def _page_image(product: dict, og: dict[str, str], url: str) -> str | None:
@@ -142,7 +172,9 @@ def _metadata(
 ) -> tuple[str, ProductResult | None]:
     parser = _ProductHTML()
     parser.feed(html)
-    if _CHALLENGE.search(" ".join(parser.title)):
+    page_title = " ".join(parser.title)
+    shown = " ".join(parser.visible)
+    if _CHALLENGE.search(page_title) or _DENIAL_MESSAGE.search(shown):
         return "access_denied", None
     if _PREVIEW_DENIED.search(parser.meta.get("robots", "")):
         return "preview_denied", None
@@ -154,12 +186,21 @@ def _metadata(
             continue
     identified = [entity for entity in products
                   if (canonical := _entity_url(url, entity)) and _page_identity(canonical) == _page_identity(url)]
-    anonymous = [entity for entity in products if _entity_url(url, entity) is None]
+    anonymous = [entity for entity in products if not (entity.get("url") or entity.get("mainEntityOfPage"))]
     product = (identified[0] if len(identified) == 1 else anonymous[0]
                if not identified and len(products) == len(anonymous) == 1 else {})
     og = parser.meta
     og_product = og.get("og:type", "").casefold() in {"product", "og:product"} and not products
     og_matches = _og_identifies_product(og, url)
+    if _ENDED.search(page_title) or (not identified and not og_product and _ENDED.search(shown)):
+        return "product_discontinued", None
+    if og_product and og.get("og:url") and not og_matches:
+        pointed = product_url(urljoin(url, og["og:url"]))
+        if pointed and product_listing_number(pointed) not in {"", product_listing_number(url)}:
+            return "different_product", None
+        return "page_identity_unconfirmed", None
+    if product_variants(url) and not (identified or og_matches):
+        return "page_identity_unconfirmed", None
     if not product and not og_product:
         title = clean_text(og.get("og:title"), 230)
         compared = replace(request, specs=tuple(dict.fromkeys((*request.specs, *specifications_in(result.title)))))
@@ -173,18 +214,27 @@ def _metadata(
         return "no_product_title", None
     if not matches_product(title, request):
         return "different_product", None
+    indexed_models, page_models = product_model_codes(result.title), product_model_codes(title)
+    if indexed_models and page_models and not indexed_models & page_models:
+        return "different_product", None
     brand = product.get("brand") or og.get("product:brand")
     if isinstance(brand, dict):
         brand = brand.get("name")
-    brand = clean_text(brand, 60) or result.brand
+    page_brand = clean_text(brand, 60)
+    if result.brand and page_brand and not indexed_brand_matches(result.brand, page_brand):
+        return "different_product", None
+    brand = page_brand or result.brand
     if request.brand and not indexed_brand_matches(request.brand, f"{title} {brand or ''}"):
         return "different_product", None
     material = clean_text(product.get("material"), 80) or result.material
-    specs, compatible, _ = matching_specs(request, f"{title} {material or ''}")
+    compared = replace(request, specs=tuple(dict.fromkeys((*request.specs, *specifications_in(result.title)))))
+    specs, compatible, _ = matching_specs(compared, f"{title} {material or ''}")
     if not compatible:
         return "different_product", None
     image_url = _page_image(product, og if og_matches or not og.get("og:url") else {}, url)
     offer = product.get("offers")
+    if _discontinued(offer):
+        return "product_discontinued", None
     if isinstance(offer, list) and len(offer) == 1:
         offer = offer[0]
     price = _sale_price(offer) if product else _sale_price(
@@ -207,28 +257,46 @@ def _metadata(
 
 def _page_identity(url: str) -> tuple:
     host, _, path, pairs = url_key(url)
-    ids = tuple(sorted((key.casefold(), value.casefold()) for key, value in pairs
-                       if key.casefold() in (_DETAIL_PARAMS - {"itemid"}) | {"idx", "no"}))
+    params = {key.casefold(): value for key, value in pairs}
+    ids = tuple(sorted((key, value if key in _VARIANT_KEYS else value.casefold()) for key, value in params.items()
+                       if key in _DETAIL_PARAMS | _VARIANT_KEYS | {"idx", "no"}))
     return host, path.casefold(), ids
 
 
 def _metadata_url(value: str) -> str | None:
     if not product_url(value) or len(value) > 2000:
         return None
-    parts = urlsplit(value)
+    url = normalized_purchase_url(value)
+    parts = urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in _PAGE_HOSTS:
         return None
-    ids = [(key, val) for key, val in parse_qsl(parts.query)
-           if key.casefold() in _DETAIL_PARAMS | {"vendoritemid", "idx", "no"}
-           and re.fullmatch(r"[A-Za-z]{0,4}[-_]?\d{1,20}(?:_\d{2,10})?", val)]
-    return urlunsplit(("https", parts.hostname, parts.path, urlencode(ids), ""))
+    domain, _ = _seller(parts.hostname)
+    if _page_type(url, "", "", parts.hostname, domain) != "product_page":
+        return None
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", key) or not re.fullmatch(r"[A-Za-z0-9_.-]{0,64}", value)
+           for key, value in params):
+        return None
+    return urlunsplit(("https", parts.netloc, parts.path, parts.query, ""))
+
+
+def _with_link_evidence(
+    item: ProductResult, status: ProductLinkStatus, reason: str, *, http: int | None = None,
+    robots_http: int | None = None, observed: bool = True, hide_detail: bool = False,
+) -> ProductResult:
+    return item.model_copy(update={
+        "link_status": status,
+        "link_evidence": ProductLinkEvidence(reason=reason, http_status=http, robots_http_status=robots_http,
+                                             checked_at=datetime.now(timezone.utc) if observed else None),
+        "product_url": None if hide_detail else item.product_url,
+    })
 
 
 class PublicProductPages:
     def __init__(self) -> None:
         self._slots = asyncio.Semaphore(3)
         self._hosts: dict[str, asyncio.Lock] = {}
-        self._robots: dict[str, tuple[float, RobotFileParser | None, str | None]] = {}
+        self._robots: dict[str, tuple[float, RobotFileParser | None, str | None, int]] = {}
         self._backoff: dict[str, tuple[float, str]] = {}
 
     async def enrich(
@@ -239,53 +307,71 @@ class PublicProductPages:
         if not tasks:
             return items, {}
         counts: Counter[str] = Counter()
-        results: list[ProductResult | None] = list(items)
+        results = list(items)
         try:
             done, pending = await asyncio.wait(tasks, timeout=budget)
             counts["timeout"] += len(pending)
+            for task in pending:
+                index = tasks[task]
+                results[index] = _with_link_evidence(items[index], "unverified", "check_budget_exhausted", observed=False)
             for task in done:
                 code, product = task.result()
                 counts[code] += 1
-                if product or code in {"missing_product_page", "different_product"}:
-                    results[tasks[task]] = product
+                results[tasks[task]] = product
         finally:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        return [item for item in results if item is not None], dict(+counts)
+        return results, dict(+counts)
 
-    async def _check(self, item: ProductResult, request: ProductCriteria) -> tuple[str, ProductResult | None]:
-        url = _metadata_url(item.source_url)
+    async def _check(self, item: ProductResult, request: ProductCriteria) -> tuple[str, ProductResult]:
+        url = _metadata_url(item.product_url or item.source_url)
         if url is None:
-            return "unsupported_metadata_host", None
+            return "unsupported_metadata_host", _with_link_evidence(
+                item, "search_result_only", "server_check_unsupported", observed=False,
+            )
         host = urlsplit(url).hostname
         assert host is not None
         try:
             async with self._hosts.setdefault(host, asyncio.Lock()):
                 if (backoff := self._backoff.get(host)) and backoff[0] > monotonic():
-                    return backoff[1], None
-                if reason := await self._robots_reason(host, url):
-                    return reason, None
+                    return backoff[1], _with_link_evidence(item, "access_restricted", "host_backoff", observed=False)
+                reason, robots_http = await self._robots_reason(host, url)
+                if reason:
+                    link_status = "unverified" if reason == "robots_unavailable" else "access_restricted"
+                    return reason, _with_link_evidence(item, link_status, reason, robots_http=robots_http or None)
                 status, html = await self._get(url, _MAX_HTML_BYTES)
                 if status == 200 and html:
                     code, enriched = _metadata(html, url, item, request)
                     if code == "access_denied":
                         self._backoff[host] = (monotonic() + 600, code)
-                    return code, enriched
+                        return code, _with_link_evidence(item, "access_restricted", "page_access_denied",
+                                                          http=status, hide_detail=True)
+                    if code == "product_discontinued":
+                        return code, _with_link_evidence(item, "removed_or_discontinued", code, http=status,
+                                                          hide_detail=True)
+                    if code in {"verified", "image_preview_verified"}:
+                        return code, _with_link_evidence(enriched or item, "verified", "matching_product_page", http=status)
+                    return code, _with_link_evidence(item, "unverified", code, http=status,
+                                                      hide_detail=code == "different_product")
                 reason = {
                     401: "access_denied", 403: "access_denied", 429: "rate_limited",
                     404: "missing_product_page", 410: "missing_product_page",
                 }.get(status, "redirect" if 300 <= status < 400 else "metadata_http_error")
                 if reason in {"access_denied", "rate_limited"}:
                     self._backoff[host] = (monotonic() + 600, reason)
-                return reason, None
+                    return reason, _with_link_evidence(item, "access_restricted", reason, http=status)
+                if status in {404, 410}:
+                    link_status = "removed_or_discontinued" if status == 410 else "unverified"
+                    return reason, _with_link_evidence(item, link_status, reason, http=status, hide_detail=True)
+                return reason, _with_link_evidence(item, "unverified", reason, http=status or None)
         except (TimeoutError, httpx.TimeoutException):
-            return "timeout", None
+            return "timeout", _with_link_evidence(item, "unverified", "server_timeout")
         except (httpx.HTTPError, OSError, ValueError):
-            return "metadata_connection_error", None
+            return "metadata_connection_error", _with_link_evidence(item, "unverified", "server_connection_error")
 
-    async def _robots_reason(self, host: str, url: str) -> str | None:
+    async def _robots_reason(self, host: str, url: str) -> tuple[str | None, int]:
         entry = self._robots.get(host)
         if not entry or entry[0] <= monotonic():
             status, text = await self._get(f"https://{host}/robots.txt", 65_536)
@@ -297,10 +383,10 @@ class PublicProductPages:
                 reason = {401: "robots_access_denied", 403: "robots_access_denied", 429: "robots_rate_limited"}.get(
                     status, "robots_unavailable",
                 )
-            entry = self._robots[host] = (monotonic() + (3600 if reason is None else 300), rules, reason)
+            entry = self._robots[host] = (monotonic() + (3600 if reason is None else 300), rules, reason, status)
         if entry[1] and not entry[1].can_fetch(_AGENT, url):
-            return "robots_disallowed"
-        return entry[2]
+            return "robots_disallowed", entry[3]
+        return entry[2], entry[3]
 
     async def _get(self, url: str, limit: int) -> tuple[int, str | None]:
         target = httpx.URL(url)
@@ -317,6 +403,9 @@ class PublicProductPages:
                         return status, None
                     if _PREVIEW_DENIED.search(response.headers.get("x-robots-tag", "")):
                         return status, "<meta name='robots' content='nosnippet'>"
+                    mime = response.headers.get("content-type", "").partition(";")[0].strip().casefold()
+                    if target.path != "/robots.txt" and mime and mime not in {"text/html", "application/xhtml+xml"}:
+                        return status, None
                     if response.headers.get("content-encoding", "identity").casefold() not in {"", "identity"}:
                         return status, None
                     body = bytearray()

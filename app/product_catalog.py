@@ -63,6 +63,9 @@ _SPEC = re.compile(
     r"(?=$|[^a-z가-힣]|짜리|용|급|형|로|만|인|의|을|를|까지|예요)"
     r"|(?<![a-z0-9])(?:e\d{2}|gu\d{1,2}(?:\.\d)?|gx\d{2}|g\s*\d/\d)(?![a-z0-9])", re.IGNORECASE,
 )
+_MODEL = re.compile(r"(?<![\w-])(?:[a-z]{2,}(?:[-_][a-z]+)?[-_]?\d[a-z0-9]*|[a-z]\d[-_]\d[a-z0-9]*)"
+                    r"(?:[-_][a-z0-9]+)*(?![\w-])", re.I | re.ASCII)
+_SPEC_CODE = re.compile(r"(?:e|gu|gx|led|ip)\d{1,4}(?:[wv])?", re.I)
 _BRANDS = re.compile(
     r"\b(?:blum|hettich|bahco|stanley|knipex|wera|bosch|makita|dewalt|philips|philips hue|osram|kcc|dowsil)\b"
     r"|블룸|헤티히|바코|스탠리|크니펙스|세신버팔로|로얄앤코|대림바스|다이소|닥터피엘"
@@ -259,6 +262,11 @@ def specification_role(spec: str, kind: ProductKind) -> str:
 
 def specifications_in(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(match.group().strip() for match in _SPEC.finditer(text)))
+
+
+def product_model_codes(text: str) -> set[str]:
+    return {code.casefold().replace("-", "").replace("_", "")
+            for code in _MODEL.findall(text) if not _SPEC_CODE.fullmatch(code)}
 
 
 @dataclass(frozen=True, slots=True)

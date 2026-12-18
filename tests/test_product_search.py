@@ -8,6 +8,7 @@ import httpx
 
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.main import app
+from app.product_pages import PublicProductPages
 from repair_fixtures import is_repair_format, repair_draft, shower_guide
 
 _MODEL = "qwen3-vl:8b-instruct"
@@ -91,8 +92,9 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
     async def direct(self, q, **params):
         return await self.client.get("/api/v1/search/products", params={"query": q, **params})
 
-    async def test_direct_classifies_and_deduplicates_preserving_actual_urls(self):
-        listing = "https://www.coupang.com/vp/products/1234567?utm_source=search"
+    async def test_direct_deduplicates_detail_urls_and_keeps_product_options(self):
+        clean_listing = "https://www.coupang.com/vp/products/1234567?itemId=431&vendorItemId=773"
+        listing = clean_listing + "&sourceType=srp_product_ads&utm_source=search"
         self.custom = [
             hit("https://www.gmarket.co.kr/n/search?keyword=spanner", "몽키스패너 검색결과", "최저가 7,000원"),
             hit("https://blog.naver.com/user/1", "몽키스패너 구매 안내"),
@@ -107,7 +109,9 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         item, = data["results"]
         self.assertEqual(item["link_type"], "product_page")
         self.assertEqual((item["product_url"], item["price"], item["currency"], item["price_basis"]),
-                         (listing, 12900, "KRW", "search_snippet"))
+                         (clean_listing, 12900, "KRW", "search_snippet"))
+        self.assertEqual(item["source_url"], clean_listing)
+        self.assertEqual(item["listing_number"], "1234567")
         self.assertEqual(item["verification_status"], "search_result_only")
         self.assertIsNone(item["availability"])
         self.assertIsNone(item["image_url"])
@@ -301,6 +305,64 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["link_type"] for p in result["results"]], ["comparison_page", "search_page"])
         self.assertTrue(all(p["price"] is None and p["product_url"] is None for p in result["results"]))
 
+    async def test_all_marketplace_links_keep_listing_and_option_identifiers(self):
+        urls = {
+            "coupang": ("https://www.coupang.com/vp/products/112345?itemId=98&vendorItemId=76&searchId=99",
+                        "https://www.coupang.com/vp/products/112345?itemId=98&vendorItemId=76", "112345"),
+            "gmarket": ("https://item.gmarket.co.kr/Item?goodsCode=223456&jaehuid=321&optionId=AB-7",
+                        "https://item.gmarket.co.kr/Item?goodsCode=223456&optionId=AB-7", "223456"),
+            "auction": ("https://itempage3.auction.co.kr/DetailView.aspx?ItemNo=A334567&frm3=V2",
+                        "https://itempage3.auction.co.kr/DetailView.aspx?ItemNo=A334567", "A334567"),
+            "11st": ("https://www.11st.co.kr/products/445678?checkCtlgPrd=true&trTypeCd=24",
+                     "https://www.11st.co.kr/products/445678?checkCtlgPrd=true", "445678"),
+            "naver": ("https://smartstore.naver.com/shop/products/556789?NaPm=trace&selectedOptionId=AB%2D9",
+                      "https://smartstore.naver.com/shop/products/556789?selectedOptionId=AB%2D9", "556789"),
+            "daiso": ("https://prdm.daisomall.co.kr/pd/pdl/SCR_PDL_0001?pdNo=667890&recmYn=N&srsltid=abc",
+                      "https://prdm.daisomall.co.kr/pd/pdl/SCR_PDL_0001?pdNo=667890&recmYn=N", "667890"),
+        }
+        self.custom = [
+            hit(raw, "메탈 오토락 줄자 3m | 다이소 | 측정/측량도구 | 1,000원 -..." if key == "daiso" else "메탈 오토락 줄자 3m")
+            for key, (raw, _, _) in urls.items()
+        ] + [
+            hit("https://link.coupang.com/a/Example", "메탈 오토락 줄자 3m"),
+            hit("https://cr3.shopping.naver.com/v2/bridge/searchGate?nv_mid=556789", "메탈 오토락 줄자 3m"),
+            hit("https://item.gmarket.co.kr/Item?optionId=823456", "메탈 오토락 줄자 3m"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=223456&goodscode=445566", "메탈 오토락 줄자 3m"),
+        ]
+        data = (await self.direct("줄자", limit=10)).raise_for_status().json()
+        self.assertEqual({item["merchant_id"] for item in data["results"]}, set(urls))
+        self.assertEqual(data["attempts"][0]["exclusions"]["redirect_link"], 2)
+        self.assertEqual(data["attempts"][0]["exclusions"]["invalid_url"], 1)
+        for item in data["results"]:
+            _, clean, number = urls[item["merchant_id"]]
+            self.assertEqual((item["product_url"], item["listing_number"], item["link_status"]),
+                             (clean, number, "search_result_only"))
+        self.assertEqual({link["product_title"] for link in data["merchant_search_links"]}, {"메탈 오토락 줄자 3m"})
+        self.assertEqual(len(data["merchant_search_links"]), 6)
+
+    async def test_stream_keeps_the_card_and_official_search_after_an_access_denial_page(self):
+        listing = "https://www.coupang.com/vp/products/1234567?itemId=19&utm_source=fixture"
+        asset = "https://thumbnail.coupangcdn.com/image/fixture.jpg"
+        self.custom = [hit(listing, "PVC 샤워기 호스 1.5m", "판매가 5,000원", thumbnail=asset)]
+        pages = PublicProductPages()
+        with (patch.object(app.state.settings, "product_search_timeout", 1.0),
+              patch.object(app.state.products._provider, "_pages", pages),
+              patch.object(pages, "_get", side_effect=[
+                  (200, "User-agent: *\nDisallow:\n"),
+                  (200, "<title>쿠팡</title><p>요청하신 페이지의 사용권한이 없습니다.</p>"),
+              ])):
+            response = await self.chat("쿠팡에서 샤워기 호스 온라인 구매처 알려줘", stream=True)
+        done = json.loads(response.text.splitlines()[-1])
+        item, = done["products"]
+        fallback, = done["merchant_search_links"]
+        self.assertEqual((done["type"], done["done_reason"]), ("done", "product_search"))
+        self.assertEqual((item["image_url"], item["price_basis"]), (asset, "search_snippet"))
+        self.assertIsNone(item["product_url"])
+        self.assertEqual(item["link_status"], "access_restricted")
+        self.assertEqual(fallback["product_title"], "PVC 샤워기 호스 1.5m")
+        self.assertEqual(item["fallback_search_url"], fallback["url"])
+        self.assertFalse(self.models)
+
     async def test_detail_scopes_find_alphanumeric_and_mobile_offers_without_counting_store_links(self):
         def listings(query):
             if "site:itempage3.auction.co.kr" in query:
@@ -325,7 +387,13 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(item["link_type"] == "product_page" for item in result["results"]))
         self.assertEqual([item["price"] for item in result["results"] if item["price"]], [2100])
         self.assertEqual(sum(bool(item["image_url"]) for item in result["results"]), 1)
-        self.assertEqual({link["merchant_id"] for link in result["merchant_search_links"]}, {"naver", "11st"})
+        links = result["merchant_search_links"]
+        self.assertEqual({link["merchant_id"] for link in links if link["product_id"] is None}, {"naver", "11st"})
+        per_product = {link["product_id"]: link for link in links if link["product_id"] is not None}
+        self.assertEqual(set(per_product), {item["id"] for item in result["results"]})
+        for item in result["results"]:
+            self.assertEqual(per_product[item["id"]]["url"], item["fallback_search_url"])
+            self.assertEqual(per_product[item["id"]]["link_status"], "official_search")
         attempt = next(attempt for attempt in result["attempts"] if attempt["merchant_id"] == "coupang")
         self.assertEqual(attempt["indexed_detail_pages"], 3)
         self.assertEqual(attempt["detail_pages"], 1)

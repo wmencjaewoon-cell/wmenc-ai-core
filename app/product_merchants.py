@@ -23,7 +23,8 @@ MERCHANTS = {
         ("auction", "옥션", r"옥션|\bauction\b", ("auction.co.kr",), ("https://browse.auction.co.kr/search", "keyword")),
         ("11st", "11번가", r"11\s*번가|십일번가|\b11st\b", ("11st.co.kr",),
          ("https://search.11st.co.kr/MW/search", "searchKeyword")),
-        ("daiso", "다이소몰", r"다이소(?:몰)?", ("daisomall.co.kr",), None),
+        ("daiso", "다이소몰", r"다이소(?:몰)?", ("daisomall.co.kr",),
+         ("https://www.daisomall.co.kr/ds/dst/SCR_DST_0015", "searchTerm")),
         ("danawa", "다나와", r"다나와|\bdanawa\b", ("danawa.com",), ("https://search.danawa.com/dsearch.php", "query")),
         ("hanssem", "한샘몰", r"한샘몰", ("hanssem.com",), None),
         ("royal", "로얄앤코", r"로얄앤코", ("iroyalbath.com",), None),
@@ -32,6 +33,14 @@ MERCHANTS = {
 }
 
 MAIN_MARKETPLACES = ("coupang", "naver", "gmarket", "auction", "11st", "daiso")
+MARKET_DETAIL_HOSTS = {
+    "coupang": frozenset({"www.coupang.com", "m.coupang.com", "coupang.com"}),
+    "naver": frozenset({"smartstore.naver.com", "brand.naver.com"}),
+    "gmarket": frozenset({"item.gmarket.co.kr", "www.gmarket.co.kr", "m.gmarket.co.kr", "gmarket.co.kr"}),
+    "auction": frozenset({"itempage3.auction.co.kr", "itempage.auction.co.kr", "mitem.auction.co.kr", "m.auction.co.kr"}),
+    "11st": frozenset({"www.11st.co.kr", "m.11st.co.kr"}),
+    "daiso": frozenset({"prdm.daisomall.co.kr", "www.daisomall.co.kr", "m.daisomall.co.kr"}),
+}
 
 # These are index search scopes. A path points the index at detail pages.
 DETAIL_SCOPES = {

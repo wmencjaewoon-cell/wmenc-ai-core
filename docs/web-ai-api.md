@@ -130,11 +130,26 @@ const request = {
 
 `쿠팡에서 찾아줘`, `1.5m짜리로 찾아줘`, `더 저렴한 제품은?` 같은 요청은 같은 대화의 상품과 기존 검색 조건을 사용합니다. `products[].merchant_id`는 판매처 식별자입니다. `product_queries`와 `product_attempts[]`는 실제 요청한 검색어와 단계별 결과를 제공합니다. `product_price_order: true`일 때는 검색에서 확인한 가격만 비교에 사용하며 배송비와 옵션별 가격은 판매 페이지에서 확인해야 합니다.
 
-`product_page`는 실제 상품 상세 주소 `product_url`로 엽니다. 한 상품군에 상세 결과가 있으면 해당 그룹에는 상품 카드만 담깁니다. 상세 결과가 없는 경우 `search_page`와 `comparison_page`를 `source_url`로 열 수 있습니다. 상세 링크를 찾지 못한 판매처의 공식 검색 페이지는 `merchant_search_links`에 따로 오며 상품·가격·재고 집계에서 제외합니다.
+`product_page`는 상품 카드입니다. `product_url`은 검색 추적 항목을 정리하고 상품·옵션 식별자를 보존한 상세 주소입니다. `listing_number`는 주소에서 확인한 판매처 상품 번호이며 문자를 포함할 수 있습니다. 상세 화면에서 권한 오류, 링크 없음 또는 판매 종료를 확인한 카드는 상품명과 기존 이미지·가격 출처를 담고 `product_url`을 `null`로 반환할 수 있습니다. 가격 비교 결과와 판매처 검색 결과는 기존의 `comparison_page`와 `search_page` 유형을 사용합니다.
 
 상품의 `retrieved_at`은 검색에서 본 시각입니다. `verification_status: "search_result_only"`는 검색에서 확인한 제목, URL과 선택적 메타데이터를 뜻합니다. `"sale_page_verified"`에는 판매 페이지에서 확인한 `metadata_source_url`과 `metadata_checked_at`이 함께 옵니다. `price_basis`의 `search_snippet`과 `provider_metadata`로 조회 시점의 가격 출처를 표시합니다. `image_url`, `price`, `brand` 또는 `material`이 `null`이면 미확인입니다. 재질과 규격은 원본 제품명이나 공개 상품 메타데이터의 표기입니다.
 
 `product_attempts[]`에는 검색에 사용한 `engines`와 엔진별 원본 건수 `engine_hits`, 상품 필터 적용 전 `indexed_detail_pages`와 적용 후 `detail_pages`, 사유별 `exclusions` 및 `elapsed_ms`가 제공됩니다. 여러 엔진이 같은 URL을 반환하면 해당 결과는 각 엔진의 건수에 포함됩니다. 공개 상세 페이지를 추가로 확인한 경우에는 `product_metadata_checks`에 상태별 건수가 옵니다. 직접 상품 검색에서는 같은 값이 `attempts`, `metadata_checks`, `cached`와 함께 제공됩니다.
+
+#### 상품 구매 링크 상태
+
+| `link_status` | 표시 방법 |
+| --- | --- |
+| `verified` | Core에서 동일 상품의 상세 페이지를 확인했습니다. `product_url`을 상세 보기로 표시합니다. |
+| `search_result_only` | 판매처 상세 주소를 검색 색인에서 찾았습니다. 공식 상품 검색 링크가 있으면 함께 표시합니다. |
+| `access_restricted` | Core 서버에서 robots.txt, HTTP 접근 거부·호출 제한 또는 권한 안내 화면을 확인했습니다. 공식 상품 검색을 우선 표시합니다. |
+| `removed_or_discontinued` | 판매처의 HTTP 410 또는 판매 종료·상품 삭제 안내가 확인됐습니다. 공식 상품 검색으로 연결합니다. |
+| `unverified` | 시간 초과, HTTP 404, 리다이렉트 또는 상품 식별 정보 부족으로 확인이 끝나지 않았습니다. 공식 상품 검색을 우선 표시합니다. |
+| `official_search` | 판매처 공식 상품 검색 페이지입니다. `merchant_search_links[]`로 전달됩니다. |
+
+`link_evidence.scope`는 `core_server`입니다. `http_status`는 상세 요청에서 직접 받은 상태이며 `robots_http_status`는 robots.txt 응답에 해당합니다. `reason`의 `host_backoff`는 호스트의 앞선 거부를 따라 추가 호출을 건너뛴 경우입니다. `page_access_denied`와 `http_status=200`이 함께 오면 권한 안내 화면이 HTTP 200으로 응답한 경우입니다. `page_identity_unconfirmed`는 해당 상세 URL의 상품 또는 선택 옵션을 페이지에서 확인하지 못한 경우입니다. `checked_at`은 Core 관측 시각입니다. 브라우저 접속과 구매 가능 여부는 이 서버 검증과 별도로 취급합니다.
+
+카드의 `fallback_search_url`에는 해당 상품명으로 검색하는 공식 판매처 주소가 옵니다. 카드 안에서 판매처명과 함께 표시하고 `product_url`이 있을 때만 상세 보기 동작을 제공하면 됩니다. `source_url`은 검색 근거이며 상세 보기에는 `product_url`을 사용합니다. `merchant_search_links[]`에도 기존 화면과 호환되는 공식 검색 링크가 있으며, `product_id`가 카드의 `id`와 일치할 때 `product_title`을 링크 이름에 표시할 수 있습니다. 상품 카드 아래에 같은 링크를 보여주는 화면은 URL로 중복을 제거합니다. 링크 상태와 가격·이미지 출처는 독립 필드로 표시합니다.
 
 #### 상품 이미지
 

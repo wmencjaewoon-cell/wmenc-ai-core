@@ -7,12 +7,23 @@ from app.tool_schema import SearchEngineFailure
 
 ProductStatus = Literal["skipped", "disabled", "blocked", "no_query", "success", "partial", "no_results", "unavailable", "timeout", "error"]
 ProductImageStatus = Literal["merchant_official", "manufacturer_official", "matched_search", "reference", "unverified"]
+ProductLinkStatus = Literal[
+    "verified", "search_result_only", "access_restricted", "removed_or_discontinued", "unverified", "official_search",
+]
 
 
 class ProductImageEvidence(BaseModel):
     source_url: str
     match_basis: Literal["product_page_metadata", "indexed_listing", "same_product_url", "same_listing_id", "official_brand_model"]
     engine: str | None = None
+    checked_at: datetime | None = None
+
+
+class ProductLinkEvidence(BaseModel):
+    reason: str
+    scope: Literal["core_server"] = "core_server"
+    http_status: int | None = None
+    robots_http_status: int | None = None
     checked_at: datetime | None = None
 
 
@@ -26,6 +37,10 @@ class ProductResult(BaseModel):
     merchant: str
     merchant_id: str | None = None
     product_url: str | None = None
+    listing_number: str | None = None
+    link_status: ProductLinkStatus = "search_result_only"
+    link_evidence: ProductLinkEvidence | None = None
+    fallback_search_url: str | None = None
     image_url: str | None = None
     image_status: ProductImageStatus = "unverified"
     image_evidence: ProductImageEvidence | None = None
@@ -78,6 +93,9 @@ class MerchantSearchLink(BaseModel):
     merchant: str
     url: str
     link_type: Literal["search_page"] = "search_page"
+    link_status: Literal["official_search"] = "official_search"
+    product_id: int | None = None
+    product_title: str | None = None
 
 
 class ProductSearchResponse(BaseModel):

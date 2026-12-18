@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.product_catalog import direct_criteria
-from app.product_pages import PublicProductPages, _metadata
+from app.product_pages import PublicProductPages, _metadata, _metadata_url
 from app.product_schema import ProductResult
 
 _URL = "https://himpelshop.com/product/fan/88/category/25/display/1/"
@@ -74,6 +74,9 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
             results, checked = await self.pages.enrich([candidate()], self.criteria, 1, 5)
             self.assertEqual(checked, {"robots_disallowed": 1})
             self.assertEqual(results[0].verification_status, "search_result_only")
+            self.assertEqual(results[0].link_status, "access_restricted")
+            self.assertEqual(results[0].link_evidence.robots_http_status, 200)
+            self.assertEqual(results[0].product_url, _URL)
             self.pages._get.assert_awaited_once_with("https://himpelshop.com/robots.txt", 65_536)
 
         pages = PublicProductPages()
@@ -81,6 +84,9 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
             results, checked = await pages.enrich([candidate(), candidate(_URL.replace("/88/", "/89/"))], self.criteria, 1, 5)
             self.assertEqual(checked, {"access_denied": 2})
             self.assertEqual(len(results), 2)
+            self.assertEqual([row.link_evidence.http_status for row in results], [403, None])
+            self.assertEqual(results[1].link_evidence.reason, "host_backoff")
+            self.assertEqual(results[1].product_url, _URL.replace("/88/", "/89/"))
             self.assertEqual(pages._get.await_count, 2)
 
     async def test_unknown_host_private_resolution_and_redirects_are_never_requested(self):
@@ -113,9 +119,68 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checked, {"redirect": 1})
         self.assertEqual(len(visited), 2)
 
-    async def test_missing_page_is_removed_but_a_timeout_preserves_indexed_product(self):
+    async def test_not_found_hides_the_detail_action_and_timeout_preserves_the_candidate(self):
         with patch.object(self.pages, "_get", new=AsyncMock(side_effect=[(200, _RULES), (404, None), TimeoutError])):
             second = candidate(_URL.replace("/88/", "/89/"))
             items, checked = await self.pages.enrich([candidate(), second], self.criteria, 1, 5)
-        self.assertEqual(items, [second])
+        self.assertEqual(len(items), 2)
+        self.assertIsNone(items[0].product_url)
+        self.assertEqual((items[0].link_status, items[0].link_evidence.http_status), ("unverified", 404))
+        self.assertEqual(items[1].product_url, second.product_url)
+        self.assertEqual(items[1].link_evidence.reason, "server_timeout")
         self.assertEqual(checked, {"missing_product_page": 1, "timeout": 1})
+
+    def test_server_checks_the_cleaned_market_url_with_the_exact_option(self):
+        clean = "https://www.coupang.com/vp/products/123456?itemId=5432&vendorItemId=8765&optionId=AA%2D27"
+        self.assertEqual(_metadata_url(clean + "&utm_source=engine&token=stub"), clean)
+
+    async def test_http_200_access_denial_is_not_reported_as_a_product_page(self):
+        html = ("<html><title>쇼핑몰</title><body><p>요청하신 페이지의 사용권한이 없습니다.</p>"
+                + document(price=25000, priceCurrency="KRW") + "</body></html>")
+        original = candidate().model_copy(update={"image_url": _IMAGE})
+        with patch.object(self.pages, "_get", new=AsyncMock(side_effect=[(200, _RULES), (200, html)])):
+            (item,), checked = await self.pages.enrich([original], self.criteria, 1, 5)
+        self.assertEqual(checked, {"access_denied": 1})
+        self.assertEqual((item.link_status, item.link_evidence.http_status), ("access_restricted", 200))
+        self.assertEqual(item.link_evidence.reason, "page_access_denied")
+        self.assertIsNone(item.product_url)
+        self.assertIsNone(item.price)
+        self.assertEqual(item.image_url, _IMAGE)
+
+    async def test_end_of_sale_markup_and_http_410_hide_detail_without_erasing_the_result(self):
+        for response in ((410, None), (200, "<title>판매가 종료된 상품입니다.</title>"),
+                         (200, document(availability="https://schema.org/Discontinued"))):
+            pages = PublicProductPages()
+            with patch.object(pages, "_get", new=AsyncMock(side_effect=[(200, _RULES), response])):
+                (item,), _ = await pages.enrich([candidate()], self.criteria, 1, 5)
+            self.assertEqual(item.link_status, "removed_or_discontinued")
+            self.assertIsNone(item.product_url)
+            self.assertEqual(item.source_url, _URL)
+
+    async def test_http_200_requires_matching_product_evidence(self):
+        valid = document(price=25000, priceCurrency="KRW")
+        for html, expected in (
+            (valid, "verified"),
+            (document(availability="https://schema.org/OutOfStock"), "verified"),
+            ("<title>욕실 환풍기 검색 결과</title>", "unverified"),
+            (valid.replace("90CMH", "20CMH"), "unverified"),
+            ("<script>var help = '판매가 종료된 상품입니다.';</script>" + valid, "verified"),
+        ):
+            pages = PublicProductPages()
+            original = candidate().model_copy(update={"title": "힘펠 욕실 환풍기 90CMH"})
+            with patch.object(pages, "_get", new=AsyncMock(side_effect=[(200, _RULES), (200, html)])):
+                (item,), _ = await pages.enrich([original], self.criteria, 1, 5)
+            self.assertEqual((item.link_status, item.link_evidence.http_status), (expected, 200))
+
+    async def test_option_link_stays_available_when_the_page_only_identifies_the_base_product(self):
+        base = "https://www.coupang.com/vp/products/123456"
+        exact = f"{base}?optionId=AB-7"
+        for target, expected in ((base, "unverified"), (f"{base}?optionId=ab-7", "unverified"), (exact, "verified")):
+            pages = PublicProductPages()
+            html = ('<meta property="og:type" content="product"><meta property="og:title" content="욕실 환풍기 C2">'
+                    f'<meta property="og:url" content="{target}">')
+            with patch.object(pages, "_get", new=AsyncMock(side_effect=[(200, _RULES), (200, html)])):
+                (item,), _ = await pages.enrich([candidate(exact)], self.criteria, 1, 5)
+            self.assertEqual((item.link_status, item.product_url), (expected, exact))
+            if expected == "unverified":
+                self.assertEqual(item.link_evidence.reason, "page_identity_unconfirmed")
