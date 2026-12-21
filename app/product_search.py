@@ -484,9 +484,12 @@ def purchase_answer(metadata: ProductSearchMetadata, *, cards: bool = False) -> 
         label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
         links.append(f"- [{label}]({link.url})")
     fallback = "\n\n공식 상품 검색 페이지\n" + "\n".join(links) if links else ""
-    notice = ("Core 서버에서 상세 페이지 확인이 제한된 상품은 판매처 공식 검색 링크에서 상품명을 확인할 수 있습니다."
-              if any(item.link_status in {"access_restricted", "unverified", "removed_or_discontinued"}
-                     and item.fallback_search_url for item in metadata.products) else "")
+    restricted = list(dict.fromkeys(item.merchant for item in metadata.products if item.link_status == "access_restricted"))
+    notice = (f"{', '.join(restricted)}의 상세 페이지는 판매처 접근 정책으로 Core에서 확인이 제한됐습니다."
+              if restricted else "")
+    if any(item.link_status in {"access_restricted", "unverified", "removed_or_discontinued"}
+           and item.fallback_search_url for item in metadata.products):
+        notice = " ".join(filter(None, (notice, "해당 상품명으로 찾을 수 있는 판매처 공식 검색 링크를 제공했습니다.")))
     pricing = ""
     if metadata.product_price_order:
         pricing = ("비교할 수 있는 표시 가격을 낮은 순서로 정리했습니다. 배송비와 옵션별 가격은 판매처에서 확인해야 합니다."

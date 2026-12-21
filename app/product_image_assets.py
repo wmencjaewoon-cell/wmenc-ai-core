@@ -20,7 +20,7 @@ _AGENT = "WMAI-Products/1.0"
 _IMAGE_DOMAINS = (
     "coupangcdn.com", "gmarket.com", "gmarket.co.kr", "auction.co.kr", "esmplus.com", "11st.co.kr", "011st.com",
     "pstatic.net", "phinf.naver.net", "ssgcdn.com", "cafe24img.com", "cafe24.com", "ohou.se", "speedgabia.com",
-    "esellersimg.co.kr",
+    "esellersimg.co.kr", "cdn.daisomall.co.kr",
 )
 _RASTER_TYPES = {
     "image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP", "image/avif": "AVIF", "image/gif": "GIF",
@@ -31,7 +31,7 @@ _MAX_BYTES = 2_000_000
 
 def _thumbnail_source(url: str) -> str:
     parts = urlsplit(url)
-    if (parts.netloc, parts.path) == ("search.pstatic.net", "/sunny"):
+    if parts.netloc == "search.pstatic.net" and parts.path in {"/sunny", "/sunny/"}:
         return dict(parse_qsl(parts.query)).get("src", url)
     return url
 

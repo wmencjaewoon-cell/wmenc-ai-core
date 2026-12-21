@@ -16,6 +16,7 @@ from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, se
 from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
 from app.calculation import Calculations, plan_calculations
 from app.chat_intent import analyze_question
+from app.chat_memory import ChatMemory, RecalledConversation, estimated_tokens, recent_messages
 from app.errors import ApiError
 from app.fresh_search import fresh_search
 from app.followup_context import FollowupAction, reference_action, resolve_followup
@@ -657,6 +658,35 @@ async def _prepare_chat(
         num_predict = min(240, num_predict)
     elif _LONG_ANSWER.search(question.text) and not question.work:
         num_predict = settings.chat_long_max_tokens
+
+    system_prompt = "\n\n".join(prompts)
+    latest = model_body.messages[-1]
+    output_reserve = min(num_predict, settings.ollama_num_ctx // 3)
+    extra_budget = max(0, settings.ollama_num_ctx - output_reserve - 64 - estimated_tokens(
+        "\n\n".join((system_prompt, system_context.system_prompt(), latest.content, evidence)),
+    ))
+    history_budget = min(settings.chat_history_max_tokens, extra_budget)
+    memory = None
+    recalled = RecalledConversation()
+    memory_started = monotonic()
+    if (settings.chat_memory_enabled and user is not None and body.conversation_id is not None and body.memory == "auto"
+            and question.intent in {"knowledge", "conversation"} and not question.company and not question.risk
+            and freshness is None and metadata.search_status == "skipped" and images.image_search_status == "skipped"):
+        memory = ChatMemory(user, body.conversation_id, body.messages[-1].content, settings.chat_memory_timeout)
+        if extra_budget:
+            recalled = await memory.recall(include_current=history_budget > 0 and len(body.messages) == 1)
+
+    model_messages, history_used = recent_messages(
+        [*recalled.current, latest] if recalled.current else model_body.messages, history_budget,
+    )
+    memory_prompt = recalled.related_prompt(min(settings.chat_memory_max_tokens, extra_budget - history_used))
+    if memory_prompt:
+        system_prompt += "\n\n" + memory_prompt
+    if memory is not None and extra_budget:
+        used = memory_prompt or (recalled.current and len(model_messages) > 1)
+        execution.record("chat_memory", "used" if used else "not_used" if memory.available else "unavailable", memory_started)
+    model_body = model_body.model_copy(update={"messages": model_messages})
+
     product_task = asyncio.create_task(execution.run("product_search", lambda: products.for_chat(
         "off" if question.company else body.product_search, question.text, history=user_turns,
         search_images=body.image_search != "off",
@@ -664,7 +694,7 @@ async def _prepare_chat(
     try:
         model_start = monotonic()
         async with ollama.open_chat(
-            model_body, system_prompt="\n\n".join(prompts), evidence=evidence,
+            model_body, system_prompt=system_prompt, evidence=evidence,
             temperature=0.2 if excerpts or question.work or question.company or question.visual else None,
             num_predict=num_predict, repeat_penalty=settings.chat_repeat_penalty, system_context=system_context,
         ) as generation:

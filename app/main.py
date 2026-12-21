@@ -20,6 +20,7 @@ from app.errors import ApiError
 from app.kakao import KakaoLocalClient
 from app.nearby import NearbySearch
 from app.ollama import OllamaClient
+from app.operations import RequestMetadataMiddleware
 from app.product_search import ProductSearchService, SearXNGProductProvider
 from app.provider_http import without_private_urls
 from app.schemas import ErrorResponse
@@ -85,6 +86,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="WM AI Core", version="0.1.0", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+app.add_middleware(RequestMetadataMiddleware)
 app.include_router(router)
 app.include_router(user_router)
 app.include_router(as_router)

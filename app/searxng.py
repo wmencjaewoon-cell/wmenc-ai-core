@@ -167,6 +167,8 @@ class SearXNGClient:
         self._image_slots = asyncio.Semaphore(2)
         self._image_cache: OrderedDict[str, tuple[float, ImageSearchResponse]] = OrderedDict()
         self._image_pending: dict[str, asyncio.Task[ImageSearchResponse]] = {}
+        self._image_engine_config: tuple[float, frozenset[str]] = (0, frozenset())
+        self._image_config_lock = asyncio.Lock()
         if settings.searxng_base_url is not None and (
             settings.web_search_enabled or settings.image_search_enabled or settings.product_search_enabled
         ):
@@ -265,6 +267,27 @@ class SearXNGClient:
             query=query, status="partial" if has_failures else "success" if images else "no_results",
             results=images, failed_engines=failed_engines,
         )
+
+    async def enabled_image_engines(self, preferred: tuple[str, ...]) -> tuple[str, ...]:
+        if not self.image_enabled or self._http is None:
+            return ()
+        async with self._image_config_lock:
+            expires, enabled = self._image_engine_config
+            if expires <= monotonic():
+                try:
+                    async with asyncio.timeout(.4):
+                        response = await self._http.get("config", timeout=.4)
+                        response.raise_for_status()
+                        data = response.json()
+                except (TimeoutError, httpx.HTTPError, ValueError):
+                    data = None
+                rows = data.get("engines") if isinstance(data, dict) else None
+                enabled = frozenset(row["name"] for row in rows
+                                    if isinstance(row, dict) and isinstance(row.get("name"), str)
+                                    and row.get("enabled") is True and isinstance(row.get("categories"), list)
+                                    and "images" in row["categories"]) if isinstance(rows, list) else frozenset()
+                self._image_engine_config = (monotonic() + (300 if enabled else 30), enabled)
+        return tuple(name for name in preferred if name in enabled)
 
     async def image_hits(
         self, query: str, timeout: float, *, engines: tuple[str, ...] = (),

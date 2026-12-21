@@ -46,6 +46,10 @@ class Settings(BaseModel):
     chat_max_tokens: int = Field(default=2048, ge=64, le=8192, validation_alias="WM_AI_CHAT_MAX_TOKENS")
     chat_long_max_tokens: int = Field(default=3072, ge=64, le=8192, validation_alias="WM_AI_CHAT_LONG_MAX_TOKENS")
     chat_repeat_penalty: float = Field(default=1.12, ge=1, le=1.5, validation_alias="WM_AI_CHAT_REPEAT_PENALTY")
+    chat_history_max_tokens: int = Field(default=1000, ge=0, le=4096, validation_alias="WM_AI_CHAT_HISTORY_MAX_TOKENS")
+    chat_memory_enabled: bool = Field(default=False, validation_alias="WM_AI_CHAT_MEMORY_ENABLED")
+    chat_memory_max_tokens: int = Field(default=420, ge=64, le=1024, validation_alias="WM_AI_CHAT_MEMORY_MAX_TOKENS")
+    chat_memory_timeout: float = Field(default=1.5, gt=0, le=5, validation_alias="WM_AI_CHAT_MEMORY_TIMEOUT_SECONDS")
     searxng_base_url: HttpUrl | None = Field(default=None, validation_alias="SEARXNG_BASE_URL")
     searxng_language: str = Field(
         default="ko-KR", pattern=r"^[A-Za-z0-9-]{2,20}$", validation_alias="SEARXNG_LANGUAGE"

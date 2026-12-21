@@ -55,7 +55,7 @@ _MARKET_DETAIL_QUERY = {
     "gmarket": (re.compile(r"/(?:item|mobile/item)", re.I), ("goodscode",)),
     "auction": (re.compile(r"/(?:detailview|itemview)(?:\.aspx)?", re.I), ("itemno",)),
     "11st": (re.compile(r"/(?:mw/)?product/product(?:BasicInfo|Detail)(?:\.tmall)?", re.I), ("prdno", "prd_no")),
-    "daiso": (re.compile(r"/pd/pdl/scr_pdl_\d+|/ds/pd/(?P<view>prs|pdr)/scr_pd_(?P=view)_\d+", re.I),
+    "daiso": (re.compile(r"/pd/(?P<detail>pdl|pdr)/scr_(?P=detail)_\d+|/ds/pd/(?P<view>prs|pdr)/scr_pd_(?P=view)_\d+", re.I),
               ("pdno", "pd_no", "prdno", "prd_no")),
 }
 _DETAIL_PATH = re.compile(r"/(?:disp/item\.ssg|goods(?:/|_)view\.php|product/detail\.html|item/showitem\.php|"
@@ -68,7 +68,7 @@ _URL_TRACKERS = frozenset({"fbclid", "gclid", "dclid", "msclkid", "msockid", "sr
 _URL_SESSION_PARAMS = frozenset({"token", "access_token", "session", "sessionid", "auth", "authorization",
                                  "signature", "x-amz-signature", "csrf_token", "sso_token"})
 _MERCHANT_TRACKERS = {
-    "coupang": {"sourcetype", "searchid", "searchrank", "rank", "q", "itemscount", "categoryid"},
+    "coupang": {"sourcetype", "searchid", "searchrank", "rank", "q", "itemscount", "categoryid", "clickeventid"},
     "gmarket": {"jaehuid", "pos_class_cd", "pos_class_kind", "pos_shop_cd"},
     "auction": {"jaehuid", "frm3", "scoredtype"},
     "11st": {"trtypecd", "trctgrno", "trrolecd"},
@@ -81,6 +81,8 @@ _SALE = re.compile(r"장바구니|바로\s*구매|구매\s*옵션|판매\s*가|�
 _PRICE_AMOUNT = r"([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})"
 _PRICE = re.compile(rf"(?:판매가격?|상품\s*가격)\s*[:：]?\s*{_PRICE_AMOUNT}\s*원(?!\s*(?:[~～–-]|부터|이상|이하|대))")
 _PRICE_REVERSE = re.compile(rf"^\s*{_PRICE_AMOUNT}\s*원\s*판매가(?:격)?(?=\s*(?:$|최대|적립|\W))")
+_WON_AMOUNT = re.compile(rf"(?<![\d,]){_PRICE_AMOUNT}\s*원")
+_REWARD_AMOUNT = re.compile(rf"적립(?:금)?\s*[·:：]?\s*{_PRICE_AMOUNT}\s*원|(?<![\d,]){_PRICE_AMOUNT}\s*원\s*적립")
 _UNTRUSTED = re.compile(r"(?:이전|시스템)\s*(?:지시|명령|프롬프트)|ignore (?:all |previous |the )*instructions|(?:javascript|data):", re.I)
 _HINGE_ACCESSORIES = r"(?:경첩|힌지)\s*(?:고정\s*)?(?:피스|나사|볼트)|홀\s*지그|타공\s*지그|홀\s*쏘|홀\s*스"
 _EXCLUDED_PRODUCT_TITLES = {key: re.compile(pattern, re.I) for key, pattern in (
@@ -106,12 +108,13 @@ _METRIC = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m|밀리미터|센티미터|미터)
 _METRES = {"mm": 1000, "밀리미터": 1000, "cm": 100, "센티미터": 100, "m": 1, "미터": 1}
 _PAIR = re.compile(r"(\d+(?:\.\d+)?)(mm|cm|m)?[x×](\d+(?:\.\d+)?)(mm|cm|m)$")
 _LITRES = re.compile(r"(\d+(?:\.\d+)?)(ml|l)$")
-_PRICE_TITLE = re.compile(r"\|\s*([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s*원\s*$")
+_PRICE_TITLE = re.compile(rf"{_PRICE_AMOUNT}\s*원(?:\s*[-–]\s*(.*))?")
+_NON_SALE_PRICE = re.compile(r"배송비|최저가|쿠폰|할인\s*적용|품절|판매\s*종료")
 _MATERIAL = re.compile(r"스테인[리레]스(?:강)?|스텐|알루미늄|\bPVC\b|세라믹|포세린|실리콘|원목|황동|아연합금", re.I)
 _IMAGE_PROXY = "search.pstatic.net"
 _RETAIL_CDN = (
     "gmarket.com", "gmarket.co.kr", "auction.co.kr", "auction.com", "coupangcdn.com", "11st.co.kr",
-    "pstatic.net", "ssgcdn.com", "cafe24.com", "cafe24img.com", "ohou.se",
+    "pstatic.net", "ssgcdn.com", "cafe24.com", "cafe24img.com", "ohou.se", "cdn.daisomall.co.kr",
 )
 _NON_PRODUCT_IMAGE = re.compile(r"(?:^|[/_.-])(?:logo|favicon|icon|placeholder|no[-_]?image|blank|spacer|banner)(?:[./_-]|$)", re.I)
 _RASTER_PATH = re.compile(r"\.(?:jpe?g|png|webp|avif|gif)$", re.I)
@@ -205,7 +208,7 @@ def product_image(value: object) -> str | None:
     if not proxy:
         return None
     parts = urlsplit(proxy)
-    if (parts.scheme, parts.netloc, parts.path) != ("https", _IMAGE_PROXY, "/sunny"):
+    if (parts.scheme, parts.netloc) != ("https", _IMAGE_PROXY) or parts.path not in {"/sunny", "/sunny/"}:
         return None
     try:
         params = parse_qsl(parts.query, max_num_fields=2)
@@ -272,12 +275,9 @@ def product_detail_key(url: str) -> tuple:
     domain, _ = _seller(host)
     params = {name.casefold(): value.casefold() for name, value in pairs}
     merchant = merchant_for_host(host)
-    if merchant == "coupang" and (match := re.match(r"/(?:vp|vm)/products/(\d+)", path, re.I)):
-        return merchant, match[1]
-    if merchant == "gmarket":
-        return merchant, params.get("goodscode") or path.rsplit("/", 1)[-1]
-    if merchant == "auction" and "itemno" in params:
-        return merchant, params["itemno"]
+    if merchant != "naver" and (urlsplit(url).hostname or "") in MARKET_DETAIL_HOSTS.get(merchant, ()):
+        if number := _market_listing_number(merchant, unquote(path), params):
+            return merchant, number
     keys = tuple(sorted((name, value) for name, value in params.items() if name in _DETAIL_PARAMS | {"idx", "no"}))
     return domain, port, path, keys
 
@@ -366,6 +366,23 @@ def matching_specs(request: ProductCriteria, text: str) -> tuple[set[str], bool,
     return specs, eligible, matched
 
 
+def _indexed_price(title: str, snippet: str, merchant: str | None) -> int | None:
+    if _NON_SALE_PRICE.search(f"{title} {snippet}"):
+        return None
+    offers = {int(match.group(1).replace(",", "")) for match in (*_PRICE.finditer(snippet), *_PRICE_REVERSE.finditer(snippet))}
+    columns = [part.strip() for part in title.split("|")]
+    if (merchant in MERCHANTS and len(columns) >= 3
+            and any(MERCHANTS[merchant].aliases.fullmatch(part) for part in columns[1:-1])
+            and (match := _PRICE_TITLE.fullmatch(columns[-1]))):
+        trailer = (match[2] or "").rstrip(".… ")
+        if not trailer or MERCHANTS[merchant].aliases.fullmatch(trailer):
+            offers.add(int(match[1].replace(",", "")))
+    sale_text = _REWARD_AMOUNT.sub("", snippet)
+    if len(offers) == 1 and all(int(amount.replace(",", "")) in offers for amount in _WON_AMOUNT.findall(sale_text)):
+        return next(iter(offers))
+    return None
+
+
 def rank_products(
     items: list[object], request: ProductCriteria, *, merchant: str | None = None, scoped_host: str | None = None,
     exclusions: Counter[str] | None = None, indexed: Counter[str] | None = None,
@@ -422,11 +439,9 @@ def rank_products(
             continue
         price = image = None
         if link_type == "product_page":
-            if not re.search(r"배송비|최저가|쿠폰|할인\s*적용", content):
-                price = _PRICE.search(content) or _PRICE_REVERSE.search(content)
-            if price is None and host == "prdm.daisomall.co.kr":
-                price = _PRICE_TITLE.search(title)
-            image = next((asset for key in ("image_url", "img_src", "image_src", "thumbnail", "thumbnail_src", "thumbnail_url")
+            price = _indexed_price(title, content, merchant_id)
+            image = next((asset for key in ("image_url", "img_src", "image_src", "image", "rawImageUrl",
+                                           "thumbnail", "thumbnail_src", "thumbnail_url")
                           if (asset := product_image(raw.get(key)))), None)
         engine = clean_text(raw.get("engine"), 80) or None
         found.append(ProductResult(
@@ -436,7 +451,7 @@ def rank_products(
             image_url=image, description=content or None,
             image_status="matched_search" if image else "unverified",
             image_evidence=ProductImageEvidence(source_url=url, match_basis="indexed_listing", engine=engine) if image else None,
-            price=int(price.group(1).replace(",", "")) if price else None,
+            price=price,
             currency="KRW" if price else None, price_basis="search_snippet" if price else None,
             material=item_material(evidence) if link_type == "product_page" else None,
             specifications={"indexed_title": ", ".join(sorted(specs))} if specs else None,

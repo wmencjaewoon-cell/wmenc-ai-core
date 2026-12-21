@@ -95,7 +95,7 @@ def _claims_for_project(token: str, issuer: str) -> tuple[UUID, int]:
 
 async def _read_json(
     http: httpx.AsyncClient, path: str, timeout: float, *, params: Mapping[str, str] | None = None,
-    authentication: bool = False, expires_at: int, body: dict[str, str] | None = None,
+    authentication: bool = False, expires_at: int, body: dict[str, object] | None = None,
 ) -> object:
     try:
         async with asyncio.timeout(timeout):
@@ -116,7 +116,7 @@ async def _read_json(
         if authentication:
             raise invalid_token()
         raise ApiError(403, "supabase_read_forbidden", "이 사용자 정보에 접근할 수 없습니다.")
-    if body is not None and response.status_code in {400, 404, 422}:
+    if path == "functions/v1/nearby-as-places" and response.status_code in {400, 404, 422}:
         raise ApiError(response.status_code, "nearby_analysis_or_home_unavailable",
                        "완료된 본인 분석과 해당 분석에 연결된 집 위치를 확인해 주세요.")
     if not response.is_success:
@@ -144,6 +144,13 @@ class SupabaseSession:
     async def nearby_as_places(self, analysis_id: UUID, home_id: UUID) -> object:
         return await _read_json(self._http, "functions/v1/nearby-as-places", self._timeout, expires_at=self._expires_at,
                                 body={"analysis_id": str(analysis_id), "home_id": str(home_id)})
+
+    async def chat_memory(self, conversation_id: UUID, *, include_current: bool, terms: list[str], timeout: float) -> object:
+        return await _read_json(self._http, "rest/v1/rpc/wm_ai_memory_context", min(timeout, self._timeout),
+                                expires_at=self._expires_at, body={
+                                    "p_conversation_id": str(conversation_id), "p_include_current": include_current,
+                                    "p_terms": terms,
+                                })
 
 
 class SupabaseClient:

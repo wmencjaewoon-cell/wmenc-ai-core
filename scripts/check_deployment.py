@@ -6,6 +6,7 @@ import shutil
 import socket
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
@@ -41,14 +42,18 @@ def _json_object(response: httpx.Response) -> dict:
 
 def _check_http(
     checks: Checks, client: httpx.Client, label: str, method: str, url: str,
-    expected: Callable[[httpx.Response], bool], **request_options,
+    expected: Callable[[httpx.Response], bool], *, report_elapsed: bool = False, **request_options,
 ) -> None:
+    started = monotonic()
     try:
         response = client.request(method, url, **request_options)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
         checks.report(label, False, type(error).__name__)
         return
-    checks.report(label, expected(response), f"HTTP {response.status_code}")
+    detail = f"HTTP {response.status_code}"
+    if report_elapsed:
+        detail += f", {monotonic() - started:.3f}s"
+    checks.report(label, expected(response), detail)
 
 
 def _has_model(response: httpx.Response, model: str) -> bool:

@@ -56,6 +56,17 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
         restricted = '<meta name="robots" content="nosnippet">' + document(price=25000, priceCurrency="KRW")
         self.assertEqual(_metadata(restricted, _URL, candidate(), self.criteria), ("preview_denied", None))
 
+    def test_another_offer_url_cannot_set_the_selected_listings_price(self):
+        for offer_url, expected in (
+            (_URL, 25000),
+            (_URL.replace("/88/", "/89/"), None),
+            (_URL + "?optionId=AB-4", None),
+        ):
+            with self.subTest(url=offer_url):
+                status, row = _metadata(document(price=25000, priceCurrency="KRW", url=offer_url), _URL, candidate(), self.criteria)
+                self.assertEqual(status, "verified")
+                self.assertEqual(row.price, expected)
+
     def test_website_preview_uses_its_canonical_product_and_does_not_upgrade_price_evidence(self):
         html = ('<meta property="og:type" content="website">'
                 '<meta property="og:title" content="힘펠 욕실 환풍기 C2">'

@@ -11,7 +11,7 @@ from app.config import Settings
 from app.product_catalog import direct_criteria
 from app.product_image_assets import PublicProductImageAssets, approved_image_asset
 from app.product_images import ProductImages, _image_match, distinct_product_images
-from app.product_schema import ProductImageEvidence, ProductResult
+from app.product_schema import ProductImageEvidence, ProductLinkEvidence, ProductResult
 from app.searxng import SearXNGClient
 
 _COUPANG = "https://www.coupang.com/vp/products/987654321"
@@ -65,6 +65,26 @@ class ProductImageMatchingTests(unittest.TestCase):
         self.assertEqual((match.status, match.evidence.match_basis), ("manufacturer_official", "official_brand_model"))
         self.assertIsNone(_image_match(item, request, hit(title.replace("90CMH", "70CMH"), source, asset)))
         self.assertIsNone(_image_match(item, request, hit(title.replace("100LW", "100LF"), source, asset)))
+
+    def test_same_market_listing_accepts_the_published_detail_alias_and_origin_image(self):
+        title = "셀프 오토락 줄자 19mm 3m"
+        old = "https://prdm.daisomall.co.kr/pd/pdl/SCR_PDL_0001?pdNo=12345&recmYn=N"
+        detail = "https://www.daisomall.co.kr/pd/pdr/SCR_PDR_0001?pdNo=12345"
+        asset = "https://cdn.daisomall.co.kr/file/PD/fixture.jpg"
+        request = direct_criteria("줄자 3m")[1][0]
+        item = product(title, old)
+        row = {**hit(title, detail, asset), "source_url": "https://www.daisomall.co.kr/"}
+        match = _image_match(item, request, row)
+        self.assertEqual((match.url, match.evidence.source_url, match.evidence.match_basis), (asset, detail, "same_listing_id"))
+        self.assertIsNone(_image_match(item, request, {**row, "url": detail.replace("12345", "98765")}))
+
+    def test_variant_image_without_an_indexed_option_needs_the_same_product_title(self):
+        title = "비츠온 LED 전구 E26 8W"
+        request = direct_criteria("LED 전구")[1][0]
+        item = product(title)
+        selected = _COUPANG + "?itemId=42&vendorItemId=53"
+        self.assertIsNotNone(_image_match(item, request, hit(title + " - 쿠팡", selected)))
+        self.assertIsNone(_image_match(item, request, hit(title + " 옵션형", selected)))
 
     def test_deduplicates_cdn_resize_urls_without_displacing_the_official_image(self):
         indexed = product("샤워기 호스", image_url=_ASSET, image_status="matched_search")
@@ -138,6 +158,23 @@ class PublicProductImageTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProductImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_image_engines_follow_the_instance_configuration(self):
+        settings = Settings.model_validate({"SEARXNG_BASE_URL": "http://searx.test"})
+        client = SearXNGClient(settings)
+        self.addAsyncCleanup(client.aclose)
+        config = {"engines": [
+            {"name": "naver images", "categories": ["images"], "enabled": True},
+            {"name": "bing images", "categories": ["images"], "enabled": False},
+            {"name": "google cse images", "categories": ["images"], "enabled": True},
+            {"name": "google", "categories": ["general"], "enabled": True},
+        ]}
+        reply = httpx.Response(200, json=config, request=httpx.Request("GET", "http://searx.test/config"))
+        with patch.object(client._http, "get", new=AsyncMock(return_value=reply)) as get:
+            preferred = ("naver images", "bing images", "google cse images", "google")
+            self.assertEqual(await client.enabled_image_engines(preferred), ("naver images", "google cse images"))
+            self.assertEqual(await client.enabled_image_engines(preferred), ("naver images", "google cse images"))
+        get.assert_awaited_once_with("config", timeout=.4)
+
     async def test_cached_listing_image_reuses_verified_asset_and_keeps_preexisting_image(self):
         request = direct_criteria("샤워기 호스 1.5m")[1][0]
         item = product("PVC 샤워기 호스 1.5m", material="PVC")
@@ -154,10 +191,23 @@ class ProductImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(rows[1].image_evidence.checked_at)
         self.assertEqual(repeated[1].image_url, _ASSET)
         self.assertEqual((checks["queries"], checks["filled"], cached["cached"]), (1, 1, 1))
-        self.assertIn("987654321", search.call_args.args[0])
-        self.assertIn("1.5m", search.call_args.args[0])
+        self.assertEqual(search.call_args.args[0], item.title)
+        self.assertEqual(search.call_args.kwargs["engines"], ())
         search.assert_awaited_once()
         asset.assert_awaited_once()
+
+    async def test_restricted_detail_can_still_use_a_decoded_image_from_the_same_listing(self):
+        request = direct_criteria("샤워기 호스 2m")[1][0]
+        item = product("샤워기 호스 2m", link_status="access_restricted",
+                       link_evidence=ProductLinkEvidence(reason="page_access_denied", http_status=200))
+        item = item.model_copy(update={"product_url": None})
+        client = SearXNGClient(Settings())
+        images = ProductImages(client)
+        with (patch.object(client, "image_hits", new=AsyncMock(return_value=([hit(item.title)], [], False))),
+              patch.object(images._assets, "verify", new=AsyncMock(return_value=("loadable", _ASSET, "digest")))):
+            (result,), checks = await images.enrich([item], request, 1, 5)
+        self.assertEqual((result.image_url, result.link_status, result.product_url), (_ASSET, "access_restricted", None))
+        self.assertEqual(checks["filled"], 1)
 
     async def test_slow_image_lookup_is_cancelled_without_removing_a_product_card(self):
         request = direct_criteria("샤워기 호스")[1][0]
@@ -178,3 +228,18 @@ class ProductImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         self.assertIsNone(rows[0].image_url)
         self.assertEqual(rows[0].price, 5500)
+
+    async def test_slow_engine_config_leaves_time_for_the_default_image_search(self):
+        request = direct_criteria("샤워기 호스 2m")[1][0]
+        item = product("샤워기 호스 2m")
+        client = SearXNGClient(Settings())
+        images = ProductImages(client)
+
+        async def slow(*_):
+            await asyncio.sleep(2)
+
+        with (patch.object(client, "enabled_image_engines", side_effect=slow),
+              patch.object(client, "image_hits", new=AsyncMock(return_value=([hit(item.title)], [], False))) as search,
+              patch.object(images._assets, "verify", new=AsyncMock(return_value=("loadable", _ASSET, "digest")))):
+            (result,), checks = await images.enrich([item], request, .4, 5)
+        self.assertEqual((result.image_url, checks["filled"], search.call_args.kwargs["engines"]), (_ASSET, 1, ()))

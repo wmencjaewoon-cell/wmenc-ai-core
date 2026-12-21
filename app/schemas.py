@@ -71,6 +71,9 @@ class ChatRequest(BaseModel):
         default=None, description="앞선 A/S 추가 질문에서 발급한 question_id와 option_id를 전달합니다.",
     )
     conversation_id: UUID | None = None
+    memory: Literal["auto", "off"] = Field(
+        default="auto", description="off는 이 요청의 서버 기억 조회를 생략합니다.",
+    )
     repair_context_token: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$", max_length=1200)] | None = Field(
         default=None, repr=False, description="현재 대화에서 Core가 발급한 검토 수리 상태입니다.",
     )

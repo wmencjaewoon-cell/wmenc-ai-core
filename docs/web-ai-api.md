@@ -28,7 +28,7 @@ WM_AI_WEB_TEST_USER_IDS=<승인된 UUID>,<승인된 UUID>
 
 브라우저는 기존 Supabase 로그인에서 받은 **access token**을 `Authorization: Bearer <access_token>`으로 보냅니다. 두 모드 모두 Core가 토큰의 프로젝트·형식·만료를 확인하고, 설정한 Supabase Auth의 `/auth/v1/user`에서 인증을 확인합니다. 본인 데이터와 주변 검색에는 같은 사용자 토큰을 사용하며 기존 소유권 확인과 RLS가 적용됩니다. 브라우저의 Supabase 클라이언트에는 프로젝트 공개 키를 사용합니다. [Supabase 사용자 확인](https://supabase.com/docs/reference/javascript/auth-getuser), [Supabase JWT](https://supabase.com/docs/guides/auth/jwts)
 
-Windows에서는 `python -m app --port 8100`으로 실행합니다. 웹 서버의 동일 출처 프록시는 승인받은 배포에서 `/api/v1/web/*`만 `http://127.0.0.1:8100`으로 전달하고 원본 `Host`를 `127.0.0.1`로 설정합니다. React 개발 서버도 같은 경로를 로컬 Core로 프록시할 수 있습니다. 기존 Market HTTPS 경로에는 기존 서버 간 헤더를 사용합니다. Mac에서 React를 개발할 때는 Mac에서 실행한 Core를 프록시 대상으로 사용할 수 있습니다.
+Windows에서는 Core를 `python -m app --port 8100`으로 실행합니다. Mac의 Vite 개발 프록시는 `WM_AI_CORE_DEV_TARGET`에 지정한 공개 Core HTTPS 또는 개발 루프백에 `/api/v1/web/*`를 전달합니다. 정식 Web은 별도 호스팅에서 같은 출처의 `/api/v1/web/*`를 승인된 공개 Core API `https://ai-web-api.wmenc.co.kr`의 같은 경로로 연결합니다. 프록시는 요청 메서드·본문과 `Authorization`을 전달하고 NDJSON 스트리밍과 `Cache-Control: no-store`를 보존합니다. Windows의 동일 호스트 터널이 Core 루프백을 원본으로 쓰는 구성에서는 터널 원본의 `Host`를 `127.0.0.1`로 확인합니다. [운영 경로 점검](windows-operations.md#4-https와-web-배포-점검)
 
 ## 계정별 요청 제한
 
@@ -126,6 +126,16 @@ const request = {
 
 이미지 검색 검증 집계는 `image_search_checks[]`의 `query`, `result_count`, `linked_count`, `status`에 있습니다. `content_verification: "reviewed"`는 내용을 확인한 제조사 예시이며 `"not_checked"`는 단계에 맞는 출처·제목·설명 메타데이터를 확인했다는 뜻입니다. 각 사진을 해당 `repair_steps[].image_ids`로 연결합니다. 제조사 예시 이미지는 사용 중인 설비의 모델이나 규격 판정에 사용하지 않습니다.
 
+### 계정별 대화 기억
+
+두 클라이언트는 인증된 `POST /api/v1/web/chat`을 공통으로 사용할 수 있습니다. Core의 기존 인증된 `POST /api/v1/chat` 요청에도 같은 기억 규칙이 적용됩니다. 방에서 일관된 `conversation_id`를 사용하고, 이전 `user`·`assistant`의 메시지를 `messages`에 순서대로 전달합니다. 마지막 메시지는 현재 사용자 질문입니다. 일반 모델 답변에는 최신 질문을 보존하고 이전 메시지를 모델 컨텍스트와 추정 토큰 한도에 맞춰 최근 대화부터 전달합니다. 수리 조건과 기존 후속 검색에 필요한 메시지 배열은 기존 검증 경로에 전달합니다.
+
+`memory`의 기본값은 `auto`입니다. 서버 기능이 활성화된 경우 확인된 계정 UUID로 Web의 `wm_ai_conversations`와 `wm_ai_conversation_entries`에 동기화된 완료 대화를 조회합니다. 이전 메시지가 없는 같은 방 요청은 저장된 최근 대화를 사용할 수 있습니다. 다른 방은 질문과 의미 있는 검색어가 겹치는 기록만 최대 세 건을 참고합니다. 현재 요청의 메시지가 우선합니다. `memory: "off"`는 그 요청에서 Core의 기억 조회를 생략합니다. 현재 방의 `messages`와 Web의 기록 동기화는 기존 흐름으로 동작합니다.
+
+서버 기억은 모델 답변의 참고 텍스트로만 사용합니다. 전문 A/S, 수리 안전 판정, 외부 검색어, 집 소유권, 현재 날씨·날짜 조회는 기존 도구 경로에서 처리합니다. 본인의 표시 이름, 대표동네, 검색 반경을 명시적으로 요청하면 기존 사용자 컨텍스트에서 확인합니다. 기억 조회 실패나 적합한 자료가 없는 경우에는 전달받은 메시지로 계속 답합니다. JSON과 NDJSON의 형식은 기존과 동일합니다. 승인된 테스트 계정의 `diagnostics.tools`에서 `name: "chat_memory"`의 사용 상태를 확인할 수 있습니다.
+
+Web은 기존 브라우저 기록을 가져오고 새 기록을 같은 Supabase 저장소에 동기화합니다. 기억 조회에는 동기화된 과거 기록도 포함됩니다. 모바일은 같은 계정 세션으로 공통 채팅 API를 호출하고, 모바일에서 생성한 기록의 교차 기기 동기화는 Web과 동일한 방·질문·답변 행 계약을 사용합니다. 같은 방을 이어갈 때는 같은 UUID를 보냅니다. [설정과 검증 절차](../README.md#서버-대화-기억)
+
 ### 온라인 판매처 후속 검색
 
 `product_search: "auto"`는 상품이나 자재·공구와 함께 찾아 달라는 요청 또는 제품 추천을 받으면 상품 검색을 실행합니다. `구매처`라는 표현 없이 품목과 규격을 전달할 수 있습니다. 일반 상품 정보·설명서·사진 요청은 요청에 맞는 검색 경로를 사용합니다. 교체 방법과 부품을 함께 요청하면 안전 검증을 거친 수리 결과에 관련 상품을 연결합니다.
@@ -136,7 +146,7 @@ const request = {
 
 `product_page`는 상품 카드입니다. `product_url`은 검색 추적 항목을 정리하고 상품·옵션 식별자를 보존한 상세 주소입니다. `listing_number`는 주소에서 확인한 판매처 상품 번호이며 문자를 포함할 수 있습니다. 상세 화면에서 권한 오류, 링크 없음 또는 판매 종료를 확인한 카드는 상품명과 기존 이미지·가격 출처를 담고 `product_url`을 `null`로 반환할 수 있습니다. 가격 비교 결과와 판매처 검색 결과는 기존의 `comparison_page`와 `search_page` 유형을 사용합니다.
 
-상품의 `retrieved_at`은 검색에서 본 시각입니다. `verification_status: "search_result_only"`는 검색에서 확인한 제목, URL과 선택적 메타데이터를 뜻합니다. `"sale_page_verified"`에는 판매 페이지에서 확인한 `metadata_source_url`과 `metadata_checked_at`이 함께 옵니다. `price_basis`의 `search_snippet`과 `provider_metadata`로 조회 시점의 가격 출처를 표시합니다. `image_url`, `price`, `brand` 또는 `material`이 `null`이면 미확인입니다. 재질과 규격은 원본 제품명이나 공개 상품 메타데이터의 표기입니다.
+상품의 `retrieved_at`은 검색에서 본 시각입니다. `verification_status: "search_result_only"`는 검색에서 확인한 제목, URL과 선택적 메타데이터를 뜻합니다. `"sale_page_verified"`에는 판매 페이지에서 확인한 `metadata_source_url`과 `metadata_checked_at`이 함께 옵니다. `price_basis`의 `search_snippet`은 해당 상세 결과의 가격 표기, `provider_metadata`는 판매 페이지의 공개 가격 메타데이터입니다. 여러 금액이 충돌하거나 다른 옵션의 판매 정보가 가리켜지면 해당 근거의 가격을 생략합니다. `image_url`, `price`, `brand` 또는 `material`이 `null`이면 미확인입니다. 재질과 규격은 원본 제품명이나 공개 상품 메타데이터의 표기입니다.
 
 `product_attempts[]`에는 검색에 사용한 `engines`와 엔진별 원본 건수 `engine_hits`, 상품 필터 적용 전 `indexed_detail_pages`와 적용 후 `detail_pages`, 사유별 `exclusions` 및 `elapsed_ms`가 제공됩니다. 여러 엔진이 같은 URL을 반환하면 해당 결과는 각 엔진의 건수에 포함됩니다. 공개 상세 페이지를 추가로 확인한 경우에는 `product_metadata_checks`에 상태별 건수가 옵니다. 직접 상품 검색에서는 같은 값이 `attempts`, `metadata_checks`, `cached`와 함께 제공됩니다.
 
@@ -151,7 +161,7 @@ const request = {
 | `unverified` | 시간 초과, HTTP 404, 리다이렉트 또는 상품 식별 정보 부족으로 확인이 끝나지 않았습니다. 공식 상품 검색을 우선 표시합니다. |
 | `official_search` | 판매처 공식 상품 검색 페이지입니다. `merchant_search_links[]`로 전달됩니다. |
 
-`link_evidence.scope`는 `core_server`입니다. `http_status`는 상세 요청에서 직접 받은 상태이며 `robots_http_status`는 robots.txt 응답에 해당합니다. `reason`의 `host_backoff`는 호스트의 앞선 거부를 따라 추가 호출을 건너뛴 경우입니다. `page_access_denied`와 `http_status=200`이 함께 오면 권한 안내 화면이 HTTP 200으로 응답한 경우입니다. `page_identity_unconfirmed`는 해당 상세 URL의 상품 또는 선택 옵션을 페이지에서 확인하지 못한 경우입니다. `checked_at`은 Core 관측 시각입니다. 브라우저 접속과 구매 가능 여부는 이 서버 검증과 별도로 취급합니다.
+`link_evidence.scope`는 `core_server`입니다. `http_status`는 상세 요청에서 직접 받은 상태이며 `robots_http_status`는 robots.txt 응답에 해당합니다. `reason`의 `host_backoff`는 호스트의 앞선 거부를 따라 추가 호출을 건너뛴 경우입니다. `page_access_denied`와 `http_status=200`이 함께 오면 권한 안내 화면이 HTTP 200으로 응답한 경우입니다. `page_identity_unconfirmed`는 해당 상세 URL의 상품 또는 선택 옵션을 페이지에서 확인하지 못한 경우입니다. `checked_at`은 Core 관측 시각입니다. 구매 안내에는 Core의 조회가 제한된 판매처의 이름이 포함됩니다. 브라우저에서 공식 검색 또는 상세 링크가 열리는지는 판매처와 접속 환경의 정책에 따릅니다.
 
 카드의 `fallback_search_url`에는 해당 상품명으로 검색하는 공식 판매처 주소가 옵니다. 카드 안에서 판매처명과 함께 표시하고 `product_url`이 있을 때만 상세 보기 동작을 제공하면 됩니다. `source_url`은 검색 근거이며 상세 보기에는 `product_url`을 사용합니다. `merchant_search_links[]`에도 기존 화면과 호환되는 공식 검색 링크가 있으며, `product_id`가 카드의 `id`와 일치할 때 `product_title`을 링크 이름에 표시할 수 있습니다. 상품 카드 아래에 같은 링크를 보여주는 화면은 URL로 중복을 제거합니다. 링크 상태와 가격·이미지 출처는 독립 필드로 표시합니다.
 
@@ -167,7 +177,9 @@ const request = {
 | `reference` | 참고 전용 예약 값. 참고 이미지는 상품 카드의 `image_url`과 분리합니다. |
 | `unverified` | 이미지 미확인. `image_url`은 `null`입니다. |
 
-상품 이미지 보완은 기존 SearXNG 이미지 검색이 활성화된 환경에서 동작합니다. `PRODUCT_IMAGE_SEARCH_ENABLED`로 제어하고 `PRODUCT_IMAGE_MAX_QUERIES`로 상품 검색어당 최대 횟수를 설정합니다. 기본값은 5회이며 상품 하나에는 최대 한 번 요청합니다. 기존 이미지가 있거나 채팅에서 `image_search: "off"`를 지정하면 보완을 건너뜁니다. 검색과 이미지 파일 확인은 기존 상품 검색 시간 예산 안에서 진행합니다.
+상품 이미지 보완은 기존 SearXNG 이미지 검색이 활성화된 환경에서 동작합니다. 상품명과 확인된 브랜드·재질·규격을 검색어로 쓰고 상품 번호와 옵션은 후보를 대조할 때 사용합니다. 인스턴스의 설정에서 활성화된 이미지 엔진을 사용하고, 설정을 확인할 수 없을 때는 인스턴스의 기본 이미지 카테고리로 요청합니다. 같은 판매처의 공식 상세 주소 형식이 서로 다르더라도 상품 번호를 비교합니다. 보완 사진은 동일 상품 근거를 갖추고 공개 이미지 파일을 정상적으로 디코딩한 경우에만 `image_url`에 연결합니다.
+
+`PRODUCT_IMAGE_SEARCH_ENABLED`로 제어하고 `PRODUCT_IMAGE_MAX_QUERIES`로 상품 검색어당 최대 횟수를 설정합니다. 기본값은 5회이며 상품 하나에는 최대 한 번 요청합니다. 기존 이미지가 있거나 채팅에서 `image_search: "off"`를 지정하면 보완을 건너뜁니다. 검색과 이미지 파일 확인은 기존 상품 검색 시간 예산 안에서 진행합니다.
 
 직접 상품 API의 `image_checks`와 채팅의 `product_image_checks`에는 요청을 시작한 횟수(`queries`), 채운 상품 수(`filled`), 캐시 사용(`cached`), 동일 상품 근거 부족(`no_product_match`), 제한과 조회 오류, 보완 소요 시간(`elapsed_ms`)이 포함될 수 있습니다. 여러 상품 검색어를 동시에 실행하면 `elapsed_ms`는 각 보완의 합계입니다. 전체 상품 응답이 캐시된 경우 집계는 최초 조회를 나타냅니다.
 

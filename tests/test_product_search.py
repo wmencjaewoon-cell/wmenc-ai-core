@@ -376,7 +376,7 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_marketplace_links_keep_listing_and_option_identifiers(self):
         urls = {
-            "coupang": ("https://www.coupang.com/vp/products/112345?itemId=98&vendorItemId=76&searchId=99",
+            "coupang": ("https://www.coupang.com/vp/products/112345?itemId=98&vendorItemId=76&searchId=99&clickEventId=trace",
                         "https://www.coupang.com/vp/products/112345?itemId=98&vendorItemId=76", "112345"),
             "gmarket": ("https://item.gmarket.co.kr/Item?goodsCode=223456&jaehuid=321&optionId=AB-7",
                         "https://item.gmarket.co.kr/Item?goodsCode=223456&optionId=AB-7", "223456"),
@@ -408,6 +408,19 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
                              (clean, number, "search_result_only"))
         self.assertEqual({link["product_title"] for link in data["merchant_search_links"]}, {"메탈 오토락 줄자 3m"})
         self.assertEqual(len(data["merchant_search_links"]), 6)
+
+    async def test_price_requires_a_consistent_amount_on_the_listing(self):
+        self.custom = [
+            hit("https://www.daisomall.co.kr/pd/pdr/SCR_PDR_0001?pdNo=11111", "오토락 줄자 3m | 다이소 | 측정도구 | 1,000원 - 다이소..."),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=22222", "오토락 줄자 3m", "판매가 3,000원, 5m 옵션 상품 가격 5,000원"),
+            hit("https://item.gmarket.co.kr/Item?goodsCode=33333", "오토락 줄자 3m",
+                "3,000원판매가최대 5% 추가 적립 · 150원 · 시작하기최대 7% 추가 적립 · 210원 · 혜택받기"),
+            hit("https://www.daisomall.co.kr/pd/pdr/SCR_PDR_0001?pdNo=44444", "오토락 줄자 3m | 다이소 | 측정도구 | 3,..."),
+        ]
+        data = (await self.direct("줄자 3m")).raise_for_status().json()
+        self.assertEqual({p["listing_number"]: p["price"] for p in data["results"]},
+                         {"11111": 1000, "22222": None, "33333": 3000, "44444": None})
+        self.assertTrue(all(p["price_basis"] == "search_snippet" for p in data["results"] if p["price"]))
 
     async def test_stream_keeps_the_card_and_official_search_after_an_access_denial_page(self):
         listing = "https://www.coupang.com/vp/products/1234567?itemId=19&utm_source=fixture"

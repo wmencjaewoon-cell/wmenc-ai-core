@@ -25,6 +25,8 @@ if [ ! -f .env ]; then cp .env.example .env; fi
 
 ### Windows PowerShell
 
+Windows 운영 배포, 자동 실행, HTTPS·Supabase 점검과 복구 명령은 [Windows 운영 가이드](docs/windows-operations.md)를 참고합니다.
+
 ```powershell
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -318,6 +320,23 @@ curl -sS http://127.0.0.1:8100/api/v1/chat \
     {"role":"user","content":"앞서 알려 준 프로젝트 코드를 그대로 적어 주세요."}
   ]}'
 ```
+
+#### 서버 대화 기억
+
+`WM_AI_CHAT_MEMORY_ENABLED`는 기본 `false`입니다. Web과 인테리어마켓이 동일한 Supabase 프로젝트에 연결되는지 확인합니다. 승인된 테스트 프로젝트에 `wmenc-ai-web`의 `supabase/migrations/20261221000000_wm_ai_conversation_history.sql`을 적용한 뒤 [Core 기억 조회 SQL](docs/supabase-chat-memory.sql)을 적용합니다. 이 SQL은 기존 두 테이블에 조회 인덱스와 RLS를 따르는 조회 함수를 추가합니다. Core는 `SUPABASE_ENABLED=true`, 같은 프로젝트의 공개 키 및 요청 사용자의 세션으로 조회합니다. 테스트 프로젝트에서 계정 격리와 실제 로그인 연동을 검증한 뒤 운영에서 활성화합니다. [Supabase RLS](https://supabase.com/docs/guides/database/postgres/row-level-security)
+
+| 환경변수 | 기본값 | 용도 |
+| --- | --- | --- |
+| `WM_AI_CHAT_HISTORY_MAX_TOKENS` | `1000` | 일반 모델 응답에 보내는 이전 메시지의 추정 토큰 상한 |
+| `WM_AI_CHAT_MEMORY_ENABLED` | `false` | 인증된 일반 채팅에서 동기화된 대화 기록 조회 |
+| `WM_AI_CHAT_MEMORY_MAX_TOKENS` | `420` | 다른 대화방 참고 기록에 할당할 추정 토큰 상한 |
+| `WM_AI_CHAT_MEMORY_TIMEOUT_SECONDS` | `1.5` | 기억 조회 요청의 제한 시간(초) |
+
+Core는 현재 질문과 시스템·검색 근거를 위해 컨텍스트를 확보한 뒤 이전 메시지를 선별합니다. 한국어와 코드가 섞인 입력도 다루도록 UTF-8 바이트를 기준으로 토큰 사용량을 추정합니다. 다른 방의 기억은 SQL에서 일치하는 후보를 최대 12건으로 제한하고 Core에서 최대 3건을 선별합니다. 같은 방의 서버 이력은 이전 메시지를 받지 않은 경우 최대 6턴을 조회합니다. 조회마다 추가 모델 호출은 발생하지 않습니다.
+
+Web의 동기화가 기록을 저장하며 Core는 조회만 수행합니다. 질문에 연결된 가장 최근 완료 일반 답변을 선택해 각 발화를 2,000자로 제한합니다. 인증 문자열, 연락처, 상세 주소 또는 URL이 검색 개인정보 필터에 걸린 기록은 모델 참고에서 제외합니다. 전문 분석, 미완료 답변, 도구 결과와 수리 상태는 기존 경로에서 처리합니다. Core 재시작 뒤에도 동기화된 이력을 조회합니다. 기억 조회가 실패하면 해당 요청의 채팅은 전달받은 메시지로 계속 진행합니다.
+
+`./.venv/bin/python -m unittest discover -s tests -p 'test_chat_memory.py'`로 회귀 검사를 실행합니다. PostgreSQL RLS와 저장소 재오픈을 별도 시험하려면 임시 개발 디렉터리에 `@electric-sql/pglite`를 설치하고 `node tests/check_chat_memory_rls.mjs <임시-디렉터리>`를 실행합니다. [기억 요청 계약](docs/web-ai-api.md#계정별-대화-기억)
 
 ### 텍스트 A/S 분석
 

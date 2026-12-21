@@ -112,9 +112,13 @@ def _entity_url(url: str, entity: dict) -> str | None:
     return product_url(urljoin(url, value)) if isinstance(value, str) else None
 
 
-def _sale_price(offer: object) -> int | None:
+def _sale_price(offer: object, url: str) -> int | None:
     if not isinstance(offer, dict) or offer.get("@type", "Offer") != "Offer":
         return None
+    if offer.get("url"):
+        linked = _entity_url(url, offer)
+        if not linked or _page_identity(linked) != _page_identity(url):
+            return None
     amount = offer.get("price")
     if offer.get("priceCurrency") == "KRW" and isinstance(amount, (str, int, float)) and _PRICE.fullmatch(str(amount).strip()):
         return int(str(amount).strip().replace(",", "").split(".")[0])
@@ -237,8 +241,8 @@ def _metadata(
         return "product_discontinued", None
     if isinstance(offer, list) and len(offer) == 1:
         offer = offer[0]
-    price = _sale_price(offer) if product else _sale_price(
-        {"price": og.get("product:price:amount"), "priceCurrency": og.get("product:price:currency")},
+    price = _sale_price(offer, url) if product else _sale_price(
+        {"price": og.get("product:price:amount"), "priceCurrency": og.get("product:price:currency")}, url,
     )
     specifications = dict(result.specifications or {})
     if specs:

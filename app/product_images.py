@@ -12,14 +12,14 @@ from app.product_image_assets import PublicProductImageAssets, approved_image_as
 from app.product_merchants import manufacturer_for_host
 from app.product_results import (
     _DETAIL_PARAMS, _VARIANT_KEYS, _page_type, _seller, item_material, matching_specs, matches_product,
-    product_detail_key, product_listing_number, product_search_title, product_url, product_variants,
+    product_detail_key, product_search_title, product_url, product_variants,
 )
 from app.product_schema import ProductImageEvidence, ProductImageStatus, ProductResult
 from app.search_query import MAX_QUERY_LENGTH, validate_public_query
 from app.search_results import clean_text, url_key
 from app.searxng import SearXNGClient
 
-_IMAGE_ENGINES = ("bing images", "naver images")
+_IMAGE_ENGINES = ("naver images", "bing images", "google cse images")
 _PACK_SIZE = re.compile(r"(?<![\d.])(\d{1,4})\s*(개(?:입)?|장|본|박스|세트|ea\b|p\b)", re.I)
 _COLOR = re.compile(r"오프화이트|화이트|흰색|백색|아이보리|검정색?|블랙|그레이|회색|실버|은색|골드|금색|"
                     r"무광|유광|주광색|주백색|전구색", re.I)
@@ -32,10 +32,9 @@ _STEEL = re.compile(r"스테인[리레]스(?:강)?|스텐")
 
 def _query(item: ProductResult, request: ProductCriteria) -> str:
     title = product_search_title(item.title)
-    listing = product_listing_number(item.source_url)
-    parts = (item.brand or request.brand, item.material, *request.specs, *request.qualifiers, item.merchant)
+    parts = (item.brand or request.brand, item.material, *request.specs, *request.qualifiers)
     conditions = [part for part in dict.fromkeys(parts) if part and part.casefold() not in title.casefold()]
-    suffix = " ".join([*conditions, listing]).strip()
+    suffix = " ".join(conditions)
     limit = MAX_QUERY_LENGTH - len(suffix) - 1
     terms = " ".join(part for part in (title[:max(1, limit)].rstrip(), suffix) if part)
     return validate_public_query(terms)
@@ -99,15 +98,19 @@ class ImageMatch:
 def _image_match(item: ProductResult, request: ProductCriteria, raw: object) -> ImageMatch | None:
     if not isinstance(raw, dict):
         return None
-    source = next((url for field in ("source_url", "page_url", "context_url", "url")
-                   if (url := product_url(raw.get(field)))), None)
+    source = None
+    for field in ("source_url", "page_url", "context_url", "url", "source"):
+        if url := product_url(raw.get(field)):
+            host = urlsplit(url).hostname or ""
+            domain, _ = _seller(host)
+            if _page_type(url, "", "", host, domain) == "product_page":
+                source = url
+                break
     if not source:
         return None
     host = urlsplit(source).hostname or ""
     title = clean_text(raw.get("title"), 230)
-    domain, _ = _seller(host)
-    if (not matches_product(title, request) or _conflicting_options(item, title, request)
-            or _page_type(source, "", "", host, domain) != "product_page"):
+    if not matches_product(title, request) or _conflicting_options(item, title, request):
         return None
     candidate = next((image for field in ("img_src", "image_url", "image_src", "rawImageUrl", "image",
                                            "thumbnail_src", "thumbnail_url", "thumbnail")
@@ -120,7 +123,8 @@ def _image_match(item: ProductResult, request: ProductCriteria, raw: object) -> 
         expected, returned = product_variants(item.source_url), product_variants(source)
         if any(returned.get(key) != value for key, value in expected.items()):
             return None
-        if returned and not expected and (_pack_sizes(item.title) != _pack_sizes(title) or _colors(item.title) != _colors(title)):
+        if (returned and not expected
+                and product_search_title(item.title).casefold() != product_search_title(title).casefold()):
             return None
         basis = "same_product_url" if url_key(source) == url_key(item.source_url) else "same_listing_id"
     else:
@@ -144,7 +148,7 @@ def distinct_product_images(items: list[ProductResult]) -> list[ProductResult]:
     # Preserve the publisher's image if a later lookup reuses it for another card.
     ordered = sorted(enumerate(items), key=lambda pair: (
         pair[1].image_status not in {"merchant_official", "manufacturer_official"},
-        bool(pair[1].image_evidence and pair[1].image_evidence.checked_at),
+        not (pair[1].image_evidence and pair[1].image_evidence.checked_at),
     ))
     for index, item in ordered:
         if item.image_url:
@@ -171,14 +175,22 @@ class ProductImages:
         items = distinct_product_images(items)
         checks: Counter[str] = Counter()
         limit = self._client.settings.product_image_max_queries
-        selected = [i for i, item in enumerate(items[:visible]) if item.product_url and not item.image_url][:limit]
+        selected = [i for i, item in enumerate(items[:visible])
+                    if item.link_type == "product_page" and not item.image_url
+                    and item.link_status != "removed_or_discontinued"
+                    and (not item.link_evidence or item.link_evidence.reason not in {"different_product", "missing_product_page"})][:limit]
         if not selected:
             return items, {}
         started = monotonic()
         deadline = started + budget
-        tasks = {asyncio.create_task(self._find(items[index], request, deadline, checks)): index for index in selected}
         try:
-            done, pending = await asyncio.wait(tasks, timeout=budget)
+            async with asyncio.timeout(min(.5, budget / 2)):
+                engines = await self._client.enabled_image_engines(_IMAGE_ENGINES)
+        except TimeoutError:
+            engines = ()
+        tasks = {asyncio.create_task(self._find(items[index], request, deadline, checks, engines)): index for index in selected}
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=max(0, deadline - monotonic()))
             if pending:
                 checks["budget_exhausted"] += len(pending)
             for task in done:
@@ -200,7 +212,7 @@ class ProductImages:
         return output, dict(checks)
 
     async def _find(
-        self, item: ProductResult, request: ProductCriteria, deadline: float, checks: Counter[str],
+        self, item: ProductResult, request: ProductCriteria, deadline: float, checks: Counter[str], engines: tuple[str, ...],
     ) -> tuple[ImageMatch | None, str | None]:
         try:
             query = _query(item, request)
@@ -226,7 +238,7 @@ class ProductImages:
             return None, None
         try:
             checks["queries"] += 1
-            hits, _, failed = await self._client.image_hits(query, min(3.5, remaining), engines=_IMAGE_ENGINES)
+            hits, _, failed = await self._client.image_hits(query, min(3.5, remaining), engines=engines)
         except ApiError as error:
             checks[error.detail.code] += 1
             return remember(None, None, 25)
