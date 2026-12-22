@@ -114,13 +114,21 @@ class SearXNGProductProvider:
             probes = _store_queries(request, request.merchant)
             for probe in probes:
                 await lookup(probe)
-                if not attempts or attempts[-1].detail_pages or _index_unavailable(attempts[-1]):
+                if not attempts or _index_unavailable(attempts[-1]):
                     break
-            if attempts and not _detail_merchants(results) and not _index_unavailable(attempts[-1]):
-                if request.specs:
-                    await lookup(_store_queries(replace(request, specs=()), request.merchant)[0])
-                elif request.merchant == "coupang":
-                    await lookup(replace(probes[0], scope="coupang.com", terms=f"{request.terms} 상품"))
+                if any(item.product_url and item.specification_match != "unconfirmed" for item in results):
+                    break
+            else:
+                # Some engines ignore path restrictions. Change the index or
+                # spelling once, keeping the store, brand and dimensions intact.
+                primary = probes[0]
+                if primary.engines != _INDEX_ENGINES:
+                    await lookup(replace(primary, terms=request.terms, engines=_INDEX_ENGINES))
+                elif request.specs:
+                    alias = request.kind.index_alias or request.kind.name.replace(" ", "")
+                    alternative = alias + request.terms[len(request.kind.name):]
+                    if alternative != primary.terms:
+                        await lookup(replace(primary, terms=alternative))
         else:
             await lookup(ProductIndexQuery(f"{request.index_terms} 구매"))
             merchants = _detail_merchants(results)

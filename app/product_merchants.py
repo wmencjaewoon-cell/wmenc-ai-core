@@ -15,7 +15,8 @@ MERCHANTS = {
     key: Merchant(name, re.compile(aliases, re.I), domains, search_page)
     for key, name, aliases, domains, search_page in (
         ("coupang", "쿠팡", r"쿠팡|\bcoupang\b", ("coupang.com",), ("https://www.coupang.com/np/search", "q")),
-        ("naver", "네이버 쇼핑", r"네이버\s*(?:쇼핑|스마트\s*스토어|플러스\s*스토어)|스마트\s*스토어",
+        ("naver", "네이버 쇼핑", r"네이버\s*(?:쇼핑|스마트\s*스토어|플러스\s*스토어)|스마트\s*스토어"
+         r"|^네이버(?=\s*에서도?\s*(?:다시\s*)?(?:찾아|검색|추천|보여))",
          ("smartstore.naver.com", "brand.naver.com", "search.shopping.naver.com", "shopping.naver.com", "shopping.live.naver.com"),
          ("https://search.shopping.naver.com/ns/search", "query")),
         ("gmarket", "G마켓", r"G\s*마켓|지마켓|\bgmarket\b", ("gmarket.co.kr",),

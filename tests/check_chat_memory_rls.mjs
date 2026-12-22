@@ -25,7 +25,7 @@ async function user(id) {
   await db.query("select set_config('request.jwt.claim.sub', $1, false)", [id])
 }
 
-async function save(question, answer, room = roomA) {
+async function save(question, answer, room = roomA, reason = 'stop') {
   const turnId = randomUUID()
   const time = Date.now()
   await db.query('insert into wm_ai_conversations (id, mode, title, created_at_ms) values ($1,$2,$3,$4) on conflict do nothing',
@@ -33,14 +33,14 @@ async function save(question, answer, room = roomA) {
   await db.query(`insert into wm_ai_conversation_entries (id, conversation_id, turn_id, kind, occurred_at_ms, payload)
       values ($1,$2,$1,'question',$3,$4),($5,$2,$1,'answer',$6,$7),($8,$2,$1,'answer',$9,$10)`, [
     turnId, room, time, { text: question, request: { mode: 'chat', messages: [{ role: 'user', content: question }] } },
-    randomUUID(), time + 1, { text: answer, status: 'done', chat: { completion_status: 'complete', done_reason: 'stop' } },
+    randomUUID(), time + 1, { text: answer, status: 'done', chat: { completion_status: 'complete', done_reason: reason } },
     randomUUID(), time + 2, { text: '중단된 재시도 답변', status: 'incomplete' },
   ])
   return {turnId, time}
 }
 
-async function recall(room, includeCurrent) {
-  return (await db.query('select * from wm_ai_memory_context($1::uuid, $2, $3::text[])', [room, includeCurrent, terms])).rows
+async function recall(room, includeCurrent, keywords = terms) {
+  return (await db.query('select * from wm_ai_memory_context($1::uuid, $2, $3::text[])', [room, includeCurrent, keywords])).rows
 }
 
 try {
@@ -80,11 +80,17 @@ try {
   await user(userA)
   const same = await recall(roomA, true)
   const related = await recall(roomB, false)
-  assert.equal(same.length, 2)
-  assert.equal(related.length, 1)
+  assert.equal(same.length, 3)
+  assert.equal(related.length, 2)
   assert.ok([...same, ...related].every(row => row.user_id === userA))
-  assert.match(related[0].assistant_text, /청록색/)
-  assert.ok(same.every(row => row.assistant_text !== '중단된 재시도 답변'))
+  assert.deepEqual(related.map(row => row.assistant_text).sort(), ['지금 검색한 새 답변입니다.', '청록색을 기록했습니다.'])
+  assert.ok(same.every(row => !/중단된|붉은색/.test(row.assistant_text)))
+  const product = '쿠팡에서 샤워기 호스 2m 찾아줘'
+  await save(product, '상품 링크 https://example.com/product', roomA, 'product_search')
+  const keywords = ['호스', '찾아', '구매']
+  assert.deepEqual((await recall(roomB, true, keywords)).map(row => row.user_text), [product])
+  await user(userB)
+  assert.deepEqual(await recall(roomB, true, keywords), [])
   assert.equal((await db.query("select to_regclass('public.wm_ai_chat_turns') as separate_storage")).rows[0].separate_storage, null)
   console.log('PostgreSQL RLS, same-room history, related-room search and data recovery passed.')
 } finally {

@@ -19,14 +19,16 @@ from app.chat_intent import analyze_question
 from app.chat_memory import ChatMemory, RecalledConversation, estimated_tokens, recent_messages
 from app.errors import ApiError
 from app.fresh_search import fresh_search
-from app.followup_context import FollowupAction, reference_action, resolve_followup
+from app.followup_context import (
+    Followup, FollowupAction, prior_product, product_reference, recalled_product_answer, reference_action, resolve_followup,
+)
 from app.grounded_answer import GroundedAnswer
 from app.image_search import prepare_image_search
 from app.model_usage import measure_model
 from app.nearby import NearbySearchRequest, nearby_answer, requests_home
 from app.news import news_answer, news_notice
 from app.ollama import OllamaChat, OllamaClient
-from app.product_catalog import online_purchase_requested, wants_purchase
+from app.product_catalog import ProductCriteria, online_purchase_requested, product_recall, repeat_lookup, wants_purchase
 from app.product_schema import ProductSearchMetadata, ProductSearchResponse
 from app.product_search import ProductSearchService, purchase_answer
 from app.prompts import (
@@ -354,6 +356,37 @@ async def open_chat(
                 yield session
 
 
+async def _remember_product(
+    body: ChatRequest, user: OptionalUserSession, ollama: Ollama, turns: list[str], execution: ToolExecution,
+) -> ProductCriteria | None:
+    subject, refinements, recalled = product_reference(turns)
+    product = prior_product(turns[:-1], subject, scan=recalled)
+    if product:
+        return product
+    settings = ollama.settings
+    if not (user and body.conversation_id and body.memory == "auto" and settings.chat_memory_enabled):
+        return None
+    if len(turns) > 1 and not recalled and not refinements and not repeat_lookup(turns[-2]):
+        return None
+    started = monotonic()
+    memory = ChatMemory(user, body.conversation_id, turns[-1], settings.chat_memory_timeout)
+    current, *others = await memory.product_rooms(subject)
+    if len(turns) == 1 and current:
+        subject, refinements, recalled = product_reference([*current, *turns])
+    product = prior_product(current, subject, scan=recalled)
+    if product and len(turns) == 1:
+        refinements = []  # Already applied by prior_product from the stored turns.
+    elif not product and recalled:
+        candidates = [item for room in others if (item := prior_product(room, subject, scan=True))]
+        if candidates and all(item == candidates[0] for item in candidates):
+            product = candidates[0]
+    if product:
+        for refinement in refinements:
+            product = product.refine(refinement)
+    execution.record("chat_memory", "used" if product else "not_used" if memory.available else "unavailable", started)
+    return product
+
+
 async def _prepare_chat(
     body: ChatRequest, ollama: Ollama, search: Search, products: Products, user: OptionalUserSession,
     analysis: SpecializedAnalysis, tools: Tools, execution: ToolExecution,
@@ -366,6 +399,21 @@ async def _prepare_chat(
     user_id = user.user_id if user else None
     choice_scope = chat_choice_scope(body.conversation_id, user_id)
     followup = resolve_followup(question.text, user_turns[:-1]) if body.clarification_answer is None else None
+    if body.clarification_answer is None and not (question.work or question.company or question.visual):
+        recall = product_recall(question.text)
+        repeat = repeat_lookup(question.text)
+        unresolved = followup and followup.action == "product_filter" and not followup.target
+        if recall or repeat or unresolved:
+            product = await _remember_product(body, user, ollama, user_turns, execution)
+            if recall:
+                yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
+                                   recalled_product_answer(product, question.text), ProductSearchMetadata(),
+                                   "chat_memory" if product else "context_required", tools=execution.results)
+                return
+            if product:
+                followup = Followup("product_filter", target=product.kind.name, product=product.refine(question.text))
+            elif repeat and (len(user_turns) == 1 or product_recall(user_turns[-2])):
+                followup = Followup("product_filter")
     review_state = None
     if followup is not None:
         if followup.target is None and (followup.action not in {"details", "alternative"} or len(user_turns) == 1):

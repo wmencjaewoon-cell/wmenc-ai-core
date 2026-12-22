@@ -479,7 +479,15 @@ def order_products(items: list[ProductResult], price_order: bool = False) -> lis
     ))
     unique = {}
     for item in ordered:
-        unique.setdefault(product_key(item), item)
+        key = product_key(item)
+        best = unique.setdefault(key, item)
+        # A listing key can cover multiple options. Only join complementary
+        # evidence for the exact same normalized link (including variants) and title.
+        if (not best.image_url and item.image_url and item.product_url
+                and best.product_url == item.product_url and best.title == item.title):
+            unique[key] = best.model_copy(update={
+                "image_url": item.image_url, "image_evidence": item.image_evidence, "image_status": item.image_status,
+            })
     if price_order:
         return list(unique.values())
     seen = {}

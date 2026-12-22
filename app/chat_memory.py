@@ -16,6 +16,7 @@ _TURN_CHARS = 2000
 _RELATED_LIMIT = 3
 _TERM_LIMIT = 6
 _WORDS = re.compile(r"[a-z0-9가-힣]+", re.I)
+_LINK = re.compile(r"(?:\[([^\]\n]*)\]\()?(?:https?://|www\.)\S+", re.I)
 _PARTICLE = re.compile(r"(?<=[가-힣])(?:에서는|에게서|으로는|에서|에게|으로|이랑|까지|부터|랑|의|은|는|을|를|이|가|도|와|과|에|로)$")
 _GENERIC = frozenset(
     "안녕 안녕하세요 고마워 고마워요 hello hi thanks 나의 내가 제가 우리 본인 사용자가 사용자 현재 다시 예전에 지난번 방금 같은 다른 최근 기억 기억해 기억나 아까 앞서 저번 그때 대화 대화방 채팅 채팅방 말해 말한 말했던 얘기했던 이야기한 "
@@ -57,6 +58,12 @@ def _private_text(text: str) -> bool:
     except ApiError:
         return True
     return False
+
+
+def _safe_reply(text: str) -> str:
+    # Discard entire destinations (including query strings). Never dereference stored links.
+    clean = _LINK.sub(r"\1", text).strip()
+    return "" if _private_text(clean) else clean
 
 
 def _terms(text: str) -> list[str]:
@@ -125,12 +132,11 @@ class ChatMemory:
         self.timeout = timeout
         self.available = True
 
-    async def recall(self, *, include_current: bool) -> RecalledConversation:
+    async def _read(self, terms: list[str], include_current: bool) -> list[_StoredTurn]:
         if len(self.question) > _TURN_CHARS or _private_text(self.question):
-            return RecalledConversation()
-        terms = _terms(self.question)
+            return []
         if not include_current and not terms:
-            return RecalledConversation()
+            return []
         try:
             data = await self.session.chat_memory(self.conversation_id, include_current=include_current,
                                                   terms=terms, timeout=self.timeout)
@@ -142,14 +148,27 @@ class ChatMemory:
         except (ApiError, ValueError):
             self.available = False
             logger.info("chat_memory read=unavailable")
-            return RecalledConversation()
+            return []
+        return [turn for turn in turns if not _private_text(turn.user_text)]
 
+    async def product_rooms(self, subject: str) -> list[list[str]]:
+        # The same authenticated RPC and completed-turn filter as ordinary recall.
+        # Do not use assistant-suggested sellers, card titles or URLs as user choices.
+        terms = list(dict.fromkeys([*_terms(subject), "찾아", "구매", "검색", "구입", "추천", "판매처"]))[:_TERM_LIMIT]
+        turns = await self._read(terms, True)
+        rooms: dict[UUID, list[str]] = {self.conversation_id: []}
+        for turn in sorted(turns, key=lambda t: t.created_at):
+            rooms.setdefault(turn.conversation_id, []).append(turn.user_text)
+        return list(rooms.values())
+
+    async def recall(self, *, include_current: bool) -> RecalledConversation:
+        terms = _terms(self.question)
+        turns = await self._read(terms, include_current)
         current = []
         candidates = []
         current_text = normalize_query(self.question)
         for turn in turns:
-            if _private_text(turn.user_text) or _private_text(turn.assistant_text):
-                continue
+            turn = turn.model_copy(update={"assistant_text": _safe_reply(turn.assistant_text)})
             if turn.conversation_id == self.conversation_id:
                 if include_current and normalize_query(turn.user_text) != current_text:
                     current.append(turn)
@@ -159,9 +178,8 @@ class ChatMemory:
                 candidates.append((matched, turn))
 
         current.sort(key=lambda turn: turn.created_at)
-        messages = tuple(message for turn in current[-6:] for message in (
-            ChatMessage(role="user", content=turn.user_text), ChatMessage(role="assistant", content=turn.assistant_text),
-        ))
+        messages = tuple(ChatMessage(role=role, content=text) for turn in current[-6:]
+                         for role, text in (("user", turn.user_text), ("assistant", turn.assistant_text)) if text)
         related = {}
         for _, turn in sorted(candidates, key=lambda item: (item[0], item[1].created_at), reverse=True):
             related.setdefault(normalize_query(turn.user_text).casefold(), turn)

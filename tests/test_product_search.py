@@ -220,7 +220,7 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["product_search_status"], "no_results")
         self.assertFalse(data["products"] or data["product_search_used"])
         self.assertEqual(data["product_queries"], [
-            "샤워호스 1.5m site:www.coupang.com/vp/products", "샤워호스 site:www.coupang.com/vp/products",
+            "샤워호스 1.5m site:www.coupang.com/vp/products", "샤워기 호스 1.5m site:www.coupang.com/vp/products",
         ])
         link, = data["merchant_search_links"]
         self.assertEqual(link["link_type"], "search_page")
@@ -230,6 +230,46 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         data = (await self.chat("쿠팡에서 찾아줘")).json()
         self.assertEqual(data["done_reason"], "context_required")
         self.assertEqual(len(self.searches), count)
+
+    async def test_retry_preserves_store_spec_image_and_option_evidence_across_recall(self):
+        listing = "https://www.coupang.com/vp/products/123450?itemId=42&vendorItemId=777"
+        asset = "https://thumbnail.coupangcdn.com/item.jpg"
+
+        def indexed(query):
+            hits = [hit("https://smartstore.naver.com/shop/products/312345", "샤워기 호스 2m"),
+                    hit("https://www.coupang.com/vp/products/123440", "샤워기 호스 3m")]
+            if query.startswith("샤워기 호스 2m site:www.coupang.com/"):
+                hits.extend([
+                    hit(listing, "샤워기 호스 2m", "판매가 8,900원"),
+                    hit(listing.replace("itemId=42", "itemId=43"), "샤워기 호스 2m",
+                        thumbnail="https://thumbnail.coupangcdn.com/other.jpg"),
+                    hit(listing + "&utm_source=test", "샤워기 호스 2m", thumbnail=asset),
+                ])
+            return hits
+
+        self.custom = indexed
+        previous, results = [], []
+        for prompt in ("쿠팡에서 샤워기 호스 2m 찾아줘", "이전에 찾았던 호스 길이는?", "이전에 구매하려던 곳은?",
+                       "다시 찾아줘", "네이버에서 찾아줘"):
+            previous.append({"role": "user", "content": prompt})
+            reply = await self.chat(prompt, messages=previous, stream=True)
+            done = json.loads(reply.text.splitlines()[-1])
+            self.assertEqual((done["type"], done["completion_status"]), ("done", "complete"))
+            results.append(done)
+            previous.append({"role": "assistant", "content": done["answer"]})
+        first, length, store, repeat, changed = results
+        self.assertIn("naver", first["product_attempts"][1]["engines"])
+        for response in (first, repeat):
+            item, = response["products"]
+            self.assertEqual((item["product_url"], item["image_url"], item["price"]), (listing, asset, 8900))
+            self.assertEqual(item["image_evidence"]["source_url"], listing)
+            self.assertTrue(item["fallback_search_url"].startswith("https://www.coupang.com/np/search?"))
+        for response, fact in ((length, "2m"), (store, "쿠팡")):
+            self.assertIn(fact, response["answer"])
+            self.assertFalse(response["product_queries"] or response["products"])
+        self.assertEqual(changed["product_queries"], ["샤워기 호스 2m site:smartstore.naver.com"])
+        self.assertEqual([item["merchant_id"] for item in changed["products"]], ["naver"])
+        self.assertFalse(self.models)
 
     async def test_implicit_product_lookup_resolves_merchant_price_and_dimension_across_turns(self):
         self.custom = [

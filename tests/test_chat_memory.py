@@ -8,6 +8,7 @@ import httpx
 from app.chat_memory import recent_messages
 from app.config import Settings
 from app.main import app
+from app.product_schema import ProductSearchMetadata
 from app.schemas import ChatMessage
 from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
 
@@ -131,6 +132,71 @@ class ChatMemoryAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("자주색", prompt_a)
         self.assertIn("자주색", prompt_b)
         self.assertNotIn("청록색", prompt_b)
+
+    async def test_links_are_removed_without_discarding_safe_turns(self):
+        self.insert(_USER_A, ROOM_A, QUESTION, ANSWER + " [참조](https://example.com/item?key=private-value)")
+        self.insert(_USER_A, ROOM_A, "욕실 타일 색상 대안도 있었나요?", "https://example.com/offer API key: sample-secret")
+        self.insert(_USER_A, ROOM_A, "욕실 타일 색상 test@example.com", "기밀 사용자 답변")
+        async with app.router.lifespan_context(app):
+            await self.send(RECALL, room=ROOM_B)
+            await self.send("어떤 색이었지?")
+        for request in self.model_requests:
+            context = str(request["messages"][:-1])
+            self.assertIn(ANSWER, context)
+            self.assertIn("대안", context)
+            for forbidden in ("https:", "example.com", "private-value", "sample-secret", "기밀 사용자 답변"):
+                self.assertNotIn(forbidden, context)
+
+    async def test_product_memory_across_rooms_uses_only_user_choices_and_replays_filters(self):
+        self.insert(_USER_A, ROOM_A, "쿠팡에서 샤워기 호스 2m 찾아줘", "옥션 5m https://example.com/?token=secret")
+        previous = []
+        async with app.router.lifespan_context(app):
+            with patch.object(app.state.products, "for_chat", return_value=ProductSearchMetadata()) as search:
+                for text, expected in (("이전에 찾았던 호스 길이는?", "2m"), ("이전에 구매하려던 곳은?", "쿠팡"),
+                                       ("이전에 어디에서 구매하려고 했지?", "쿠팡")):
+                    reply = (await self.send(text, previous=previous, room=ROOM_B, product_search="auto")).json()
+                    self.assertIn(expected, reply["answer"])
+                    self.assertNotIn("옥션", reply["answer"])
+                    self.assertEqual(reply["product_search_status"], "skipped")
+                    previous.extend(({"role": "user", "content": text}, {"role": "assistant", "content": reply["answer"]}))
+                search.assert_not_awaited()
+                for text, merchant in (("다시 찾아줘", "coupang"), ("네이버에서 찾아줘", "naver")):
+                    reply = await self.send(text, previous=previous, room=ROOM_B, product_search="auto")
+                    choice = search.await_args.kwargs["criteria"]
+                    self.assertEqual((choice.merchant, choice.terms), (merchant, "샤워기 호스 2m"))
+                    previous.extend(({"role": "user", "content": text}, {"role": "assistant", "content": reply.json()["answer"]}))
+                self.assertEqual(search.await_count, 2)
+        self.assertIn("호스", self.memory_requests[0][2]["p_terms"])
+        self.assertFalse(self.model_requests)
+
+    async def test_product_recall_cannot_use_disabled_foreign_or_ambiguous_memory(self):
+        self.insert(_USER_A, ROOM_A, "옥션에서 싱크대 경첩 35mm 찾아줘", "https://example.com/")
+        prompt = "이전에 어디에서 구매하려고 했지?"
+        async with app.router.lifespan_context(app):
+            self.assertEqual((await self.send(prompt, memory="off")).json()["done_reason"], "context_required")
+            self.assertFalse(self.memory_requests)
+            self.assertIn("옥션", (await self.send(prompt)).json()["answer"])
+            self.foreign_row = True
+            self.assertEqual((await self.send(prompt, user=_USER_B)).json()["done_reason"], "context_required")
+            self.foreign_row = False
+            self.insert(_USER_A, ROOM_B, "쿠팡에서 줄자 5m 찾아줘", "상품 정보")
+            ambiguous = await self.send(prompt, room="00000000-0000-4000-8000-000000000103")
+            self.assertEqual(ambiguous.json()["done_reason"], "context_required")
+        self.assertFalse(self.model_requests)
+
+    async def test_stored_recall_in_current_room_resumes_only_the_referenced_product(self):
+        self.insert(_USER_A, ROOM_A, "쿠팡에서 싱크대 경첩 35mm 찾아줘", "https://example.com/item")
+        self.insert(_USER_A, ROOM_A, "옥션에서 줄자 5m 찾아줘", "다른 상품")
+        self.insert(_USER_A, ROOM_B, "이전에 찾았던 경첩 규격은?", "판매처나 규격을 답변에서 가져오면 안 됩니다.")
+        self.insert(_USER_A, ROOM_B, "네이버에서 찾아줘", "검색 결과")
+        async with app.router.lifespan_context(app):
+            with patch.object(app.state.products, "for_chat", return_value=ProductSearchMetadata()) as search:
+                await self.send("같은 조건으로 다시 찾아줘", room=ROOM_B, product_search="auto")
+                choice = search.await_args.kwargs["criteria"]
+                self.assertEqual((choice.merchant, choice.terms), ("naver", "싱크대 경첩 35mm"))
+                await self.send("쿠팡에서 줄자 3m 찾아줘", room=ROOM_B, product_search="auto")
+                self.assertIsNone(search.await_args.kwargs.get("criteria"))
+                self.assertEqual(len(self.memory_requests), 1)
 
     async def test_foreign_rows_and_memory_failure_do_not_affect_the_chat(self):
         self.insert(_USER_B, ROOM_A, QUESTION, ANSWER)

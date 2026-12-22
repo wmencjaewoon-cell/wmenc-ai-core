@@ -95,6 +95,13 @@ _REFINEMENT_TAIL = re.compile(r"(?:(?:에서도|에서|쪽에서도|으로도?|�
                               r"(?:찾아|보여|검색해?|알려|추천해?|부탁)?\s*(?:줘|주세요|줘요|주실래요|볼래|있어(?:요)?)?[.?!\s]*")
 _PURCHASE = re.compile(r"구매|구입|판매처|살\s*수|어디(?:에서|서)?\s*사|(?:파는|판매\s*하는)\s*(?:곳|데|가게|매장)"
                        r"|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
+_PAST = re.compile(r"이전|예전|저번|지난번|아까|그때|방금|앞서|기억|였(?:지|나|어)|했(?:지|었|더라)|(?:하|사)려던|(?:찾았|검색했|추천했|알아봤|골랐)던")
+_PAST_PRODUCT = re.compile(r"구매|구입|주문|판매처|쇼핑몰|사려고|사려던|상품|제품")
+_PAST_LOOKUP = re.compile(r"찾았|찾던|검색했|추천했|알아봤|골랐")
+_PRODUCT_ATTRIBUTE = re.compile(r"길이|크기|사이즈|규격|용량|치수|모델|몇\s*(?:[a-z]+|미터|센티|밀리|와트)")
+_RECALL_FIELD = re.compile(r"어디|어느|곳|판매처|구매처|쇼핑몰|몇|얼마|길이|크기|사이즈|규격|용량|치수|모델|뭐|무엇|기억|했지")
+_REPEAT = re.compile(r"(?:(?:그럼|그거|이거)\s*)?(?:(?:같은|기존|이전|그)\s*조건(?:으로)?\s*(?:다시\s*)?|한\s*번\s*더\s*|다시\s*)"
+                     r"(?:찾아|검색해?|보여|추천해?)\s*(?:줘|줘요|주세요|줄래요?)?[.!?\s]*")
 _LOOKUP = re.compile(r"(?:찾아|검색\s*해?|추천\s*해?|골라|비교해)\s*(?:서|보고)?\s*(?:알려|보여)?\s*"
                      r"(?:줘(?:요)?|주세요|봐(?:요)?|줄래(?:요)?|주실래요|주고|주면서|부탁해(?:요)?)?(?=[\s.!?,;]|$)")
 _INFO_OBJECT = re.compile(
@@ -200,7 +207,23 @@ def explicit_retail(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(dict.fromkeys((key, query) for _, key, query in sorted(stores)))
 
 
+def product_recall(text: str) -> bool:
+    """A question about an earlier choice, without a new lookup instruction."""
+    return bool(_PAST.search(text) and _RECALL_FIELD.search(text)
+                and (_PAST_PRODUCT.search(text) or (
+                    (_PAST_LOOKUP.search(text) or kinds_in(text)) and _PRODUCT_ATTRIBUTE.search(text.casefold())
+                ))
+                and not (_LOOKUP.search(text) or _LOCAL.search(text)
+                         or re.search(r"지금|현재|최신|요즘|새로|비교해|주문해|구매해", text)))
+
+
+def repeat_lookup(text: str) -> bool:
+    return bool(_REPEAT.fullmatch(text))
+
+
 def wants_purchase(text: str) -> bool:
+    if product_recall(text):
+        return False
     if _PURCHASE.search(text):
         return True
     subject = _lookup_subject(text)
@@ -221,6 +244,8 @@ def local_purchase_requested(text: str) -> bool:
 
 
 def online_purchase_requested(text: str) -> bool:
+    if product_recall(text):
+        return False
     if any(not _AFTER_CHANNEL.match(text[match.end():]) for match in _ONLINE.finditer(text)):
         return True
     merchant = requested_merchant(text)

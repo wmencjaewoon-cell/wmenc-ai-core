@@ -7,7 +7,10 @@ from app.as_analysis.targets import TARGETS, mentions_target
 from app.calculation_math import revise_material_allowance
 from app.chat_intent import analyze_question
 from app.errors import ApiError
-from app.product_catalog import ProductCriteria, direct_criteria, is_product_refinement, wants_purchase
+from app.product_catalog import (
+    ProductCriteria, direct_criteria, is_product_refinement, kinds_in, product_recall, repeat_lookup, wants_purchase,
+)
+from app.product_merchants import MERCHANTS
 from app.repair_safety import detect_hazards
 from app.schemas import ChatMessage
 from app.search_query import normalize_query
@@ -57,6 +60,79 @@ def reference_action(text: str) -> FollowupAction | None:
     if is_product_refinement(text):
         return "product_filter"
     return next((action for action, pattern in _ACTIONS if pattern.fullmatch(text)), None)
+
+
+def _recall_subject(text: str) -> str:
+    """Keep an item clue even when the user names only part of a product."""
+    if kinds := kinds_in(text):
+        return kinds[0].name
+    words = re.findall(r"[가-힣a-zA-Z0-9]{2,}", text)
+    return " ".join(re.sub(r"(?<=..)(?:의|을|를|은|는)$", "", word) for word in words if not re.match(
+        r"이전|예전|저번|지난|아까|그때|그거|방금|기억|찾|검색|구매|구입|주문|사려|판매|쇼핑|했|하려|추천|알아봤|골랐|"
+        r"다시|앞서|온라인|인터넷|그곳|그걸|그것|그런|어떤|저희|사용자|당시|최근|"
+        r"어디|어느|곳|뭐|무엇|몇|얼마|길이|크기|사이즈|규격|용량|치수|모델|제품|상품|가격|내가|제가|우리|알려|대화",
+        word,
+    ))
+
+
+def product_reference(turns: list[str]) -> tuple[str, list[str], bool]:
+    """Collect only contiguous refinements, never bridge a change of subject."""
+    recalled = product_recall(turns[-1])
+    subject = _recall_subject(turns[-1]) if recalled else ""
+    trail = []
+    for text in reversed(turns[:-1]):
+        if product_recall(text):
+            recalled = True
+            hint = _recall_subject(text)
+            if subject and hint and hint != subject:
+                break
+            subject = subject or hint
+        elif reference_action(text) == "product_filter":
+            trail.append(_REFERENCE_LEAD.sub("", text))
+        elif not repeat_lookup(text):
+            break
+    return subject, list(reversed(trail)), recalled
+
+
+def prior_product(history: list[str], subject: str, *, scan: bool = False) -> ProductCriteria | None:
+    trail = []
+    for text in reversed(history):
+        if product_recall(text) or repeat_lookup(text):
+            continue
+        if reference_action(text) == "product_filter":
+            trail.append(_REFERENCE_LEAD.sub("", text))
+            continue
+        if wants_purchase(text) and not detect_hazards(text):
+            question = analyze_question([ChatMessage(role="user", content=text)])
+            if question.intent == "product" and not (question.company or question.work):
+                try:
+                    _, choices = direct_criteria(text)
+                    matched = [choice for choice in choices if all(
+                        word.casefold() in choice.terms.casefold() for word in subject.split()
+                    )]
+                except ApiError:
+                    return None
+                if len(matched) == 1:
+                    product = matched[0]
+                    for instruction in reversed(trail):
+                        product = product.refine(instruction)
+                    return product
+        if not scan:
+            break
+        trail.clear()
+    return None
+
+
+def recalled_product_answer(product: ProductCriteria | None, text: str) -> str:
+    if not product:
+        return "어떤 상품을 말씀하시는지 기록에서 확인하기 어렵습니다. 품목명을 알려 주세요."
+    if re.search(r"어디|어느\s*(?:곳|몰)|구매처|판매처|쇼핑몰|(?:려던|했던|찾던)\s*곳", text):
+        if not product.merchant:
+            return f"이전 검색 상품은 {product.kind.name}입니다. 지정하신 판매처는 확인되지 않습니다."
+        return f"이전에 지정하신 판매처는 {MERCHANTS[product.merchant].name}입니다. 검색 조건은 {product.terms}입니다."
+    if not product.specs and re.search(r"길이|규격|사이즈|용량|크기|치수|몇", text):
+        return f"이전 검색 상품은 {product.kind.name}입니다. 지정하신 규격은 확인되지 않습니다."
+    return f"이전에 찾으신 상품은 {product.terms}입니다."
 
 
 def resolve_followup(question: str, history: list[str]) -> Followup | None:
