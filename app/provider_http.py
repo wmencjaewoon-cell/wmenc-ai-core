@@ -11,7 +11,7 @@ def without_private_urls(record: logging.LogRecord) -> bool:
         return True
     return not any(
         isinstance(value, httpx.URL) and (
-            value.host in {"dapi.kakao.com", "apis.data.go.kr"} or value.path == "/rest/v1/user_homes"
+            value.host in {"dapi.kakao.com", "apis.data.go.kr", "graph.threads.com", "graph.threads.net"} or value.path == "/rest/v1/user_homes"
         ) for value in record.args
     )
 

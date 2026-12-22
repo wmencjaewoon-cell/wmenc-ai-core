@@ -26,6 +26,8 @@ from app.provider_http import without_private_urls
 from app.schemas import ErrorResponse
 from app.searxng import SearXNGClient
 from app.supabase import SupabaseClient
+from app.threads.api import router as threads_router
+from app.threads.jobs import Service as ThreadsService
 from app.tool_execution import ToolServices
 from app.user_api import router as user_router
 from app.web_api import router as web_router
@@ -81,6 +83,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.supabase = SupabaseClient(settings)
         app.state.analysis = pipeline
         app.state.analysis_jobs = jobs
+        app.state.threads = None
+        if settings.threads:
+            app.state.threads = await stack.enter_async_context(aclosing(
+                ThreadsService(settings.threads, ollama, jobs)
+            ))
         yield
 
 
@@ -91,6 +98,7 @@ app.include_router(router)
 app.include_router(user_router)
 app.include_router(as_router)
 app.include_router(web_router)
+app.include_router(threads_router)
 
 
 @app.exception_handler(ApiError)

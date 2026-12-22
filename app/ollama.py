@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from app.config import Settings
 from app.errors import ApiError
+from app.model_scheduler import ModelScheduler
 from app.model_usage import ModelUsage, current_model_usage
 from app.prompts import WEB_SEARCH_DECISION_PROMPT, WM_AI_SYSTEM_PROMPT
 from app.schemas import ChatCompletion, ChatRequest, InstalledModel
@@ -133,6 +134,7 @@ class OllamaChat:
 class OllamaClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.scheduler = ModelScheduler()
         self._chat_slots = anyio.Semaphore(settings.max_concurrent_chats)
         self._http = httpx.AsyncClient(
             base_url=str(settings.ollama_base_url),
@@ -232,14 +234,19 @@ class OllamaClient:
     ) -> AsyncIterator[OllamaChat]:
         context = system_context or SystemContext.capture(self.settings.system_timezone)
         messages[0]["content"] = f"{messages[0]['content']}\n\n{context.system_prompt()}"
+        foreground = await self.scheduler.enter()
         try:
             if queue_timeout is None:
                 self._chat_slots.acquire_nowait()
             else:
                 async with asyncio.timeout(queue_timeout):
                     await self._chat_slots.acquire()
-        except (anyio.WouldBlock, TimeoutError) as exc:
-            raise ApiError(429, "chat_busy", "대화 생성 중입니다. 잠시 후 다시 요청하세요.") from exc
+        except BaseException as exc:
+            if foreground:
+                self.scheduler.leave()
+            if isinstance(exc, (anyio.WouldBlock, TimeoutError)):
+                raise ApiError(429, "chat_busy", "대화 생성 중입니다. 잠시 후 다시 요청하세요.") from exc
+            raise
 
         response = None
         generation = None
@@ -250,6 +257,8 @@ class OllamaClient:
             if usage is not None and started is not None:
                 usage.elapsed_ms += round((monotonic() - started) * 1000)
             self._chat_slots.release()
+            if foreground:
+                self.scheduler.leave()
 
         try:
             options: dict[str, int | float] = {"num_ctx": num_ctx or self.settings.ollama_num_ctx}

@@ -41,6 +41,10 @@ class AnalysisJobs:
         self._finished: OrderedDict[JobKey, PriorDelivery] = OrderedDict()
         self._closing = False
 
+    @property
+    def active(self) -> bool:
+        return bool(self._active)
+
     async def analyze(
         self, payload: MarketAnalysisRequest, *, queued: bool = False, manual_deadline: float | None = None,
     ) -> MediaAnalysis:

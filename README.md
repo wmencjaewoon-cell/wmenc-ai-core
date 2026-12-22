@@ -511,3 +511,11 @@ node --disable-warning=ExperimentalWarning tests/check_market_edge_contract.mjs 
 | `app/grounded_answer.py`, `app/work_guidance.py` | 답변의 근거·수치 점검과 위험 작업 정책 |
 | `app/config.py`, `app/schemas.py`, `app/prompts.py` | 환경 설정, API 데이터 형식, 기본 시스템 프롬프트 |
 # wmenc-ai-core
+
+## Threads 관리
+
+Windows Core의 기존 8100 포트와 Ollama를 사용합니다. 초기 모드는 반자동이며 기능, 작업 실행, 실제 게시, 자동 게시 스위치는 모두 꺼져 있습니다. 기존 로그인에 Threads 계정별 관리자 권한을 추가로 검사합니다.
+
+- [Web 관리 API와 예시](docs/threads-api.md)
+- [Windows 설정, 검증, 중지 및 복구](docs/threads-operations.md)
+- [관리자가 검토한 뒤 별도로 실행할 전용 SQL](docs/supabase-threads.sql)

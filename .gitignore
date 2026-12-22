@@ -13,3 +13,8 @@ __pycache__/
 .DS_Store
 /reports/supabase-account-check.local.json
 /reports/supabase-auth-check.local.json
+
+# Threads runtime credentials and legacy exports
+threads_token*.json
+threads_token*.tmp
+threads_drafts.jsonl

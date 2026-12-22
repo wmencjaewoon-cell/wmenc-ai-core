@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 from uuid import UUID
@@ -7,11 +8,13 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_validator
 
 from app.system_context import DEFAULT_TIMEZONE
+from app.threads.config import ThreadsSettings
 
 
 class Settings(BaseModel):
     model_config = ConfigDict(validate_default=True, hide_input_in_errors=True)
 
+    threads: ThreadsSettings | None = None
     system_timezone: ZoneInfo = Field(default=DEFAULT_TIMEZONE, validation_alias="WM_AI_TIMEZONE")
     ollama_base_url: HttpUrl = Field(
         default="http://127.0.0.1:11434", validation_alias="OLLAMA_BASE_URL"
@@ -145,4 +148,10 @@ def load_settings() -> Settings:
         key: value for key, value in dotenv_values(env_file).items() if value is not None
     }
     values.update(os.environ)
+    values.pop("threads", None)
+    if values.get("WM_AI_THREADS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            values["threads"] = ThreadsSettings.model_validate(values)
+        except ValueError:
+            logging.getLogger("app.operations").error("threads_disabled reason=invalid_configuration")
     return Settings.model_validate(values)

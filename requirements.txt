@@ -8,3 +8,4 @@ python-dotenv==1.2.4
 python-multipart==0.0.34
 tzdata==2026.6
 uvicorn==0.55.0
+asyncpg==0.31.0
