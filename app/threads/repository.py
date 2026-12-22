@@ -34,8 +34,14 @@ class Repository:
                     or (parts.username or "").split(".")[0] != "wm_threads_runtime"
                 ):
                     raise ApiError(503, "threads_db_config", "Threads 전용 DB 설정을 확인해 주세요.")
+                context = ssl.create_default_context()
+                if self.cfg.ssl_ca_file is not None:
+                    try:
+                        context.load_verify_locations(cafile=str(self.cfg.ssl_ca_file))
+                    except (OSError, ValueError):
+                        raise ApiError(503, "threads_db_ca_invalid", "Threads DB CA 인증서 파일을 확인해 주세요.") from None
                 self.pool = await asyncpg.create_pool(
-                    url, min_size=0, max_size=4, command_timeout=8, timeout=6, ssl=ssl.create_default_context()
+                    url, min_size=0, max_size=4, command_timeout=8, timeout=6, ssl=context
                 )
 
     @asynccontextmanager

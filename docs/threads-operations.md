@@ -82,6 +82,7 @@ WM_AI_THREADS_WORKER_ENABLED=false
 WM_AI_THREADS_PUBLISH_ENABLED=false
 WM_AI_THREADS_AUTO_PUBLISH_ENABLED=false
 WM_AI_THREADS_DATABASE_URL=postgresql://wm_threads_runtime:<URL_ENCODED_PASSWORD>@<DB_HOST>:5432/postgres
+WM_AI_THREADS_SSL_CA_FILE=
 THREADS_EXPECTED_USER_ID=<THREADS_USER_ID>
 THREADS_TOKEN_FILE=
 THREADS_APP_ID=<THREADS_APP_ID>
@@ -97,6 +98,13 @@ WM_AI_THREADS_MAX_PENDING_JOBS=20
 ```
 
 - 세션 풀러 사용자명은 프로젝트의 Connect 패널에 맞춰 wm_threads_runtime.프로젝트참조값 형식으로 설정한다. URL에는 추가 쿼리나 프래그먼트를 넣지 않는다.
+- Windows에서 프로젝트 CA가 필요하면 위 빈 줄을 다음 설정으로 바꾼다.
+
+  ~~~dotenv
+  WM_AI_THREADS_SSL_CA_FILE=C:\wm-ai\prod-ca-2021.crt
+  ~~~
+
+  Core 실행 계정이 읽을 수 있는 PEM 형식 CA 인증서의 절대 경로를 사용한다. Threads DB 연결 풀에서만 기본 신뢰 목록에 인증서를 추가하며 서버 인증서와 호스트 이름 검증을 유지한다. 생략하거나 비워 두면 기존 기본 신뢰 목록을 사용한다. 테스트 셸에서 임시 설정한 SSL_CERT_FILE은 다른 서비스에 영향을 주지 않도록 운영 환경에 복사하지 않는다. 설정 또는 파일 교체 후 Core를 재시작하고 로그인한 관리자로 GET /api/v1/web/threads/me를 확인한다. 503 threads_db_ca_invalid이면 경로, 파일 읽기 권한과 PEM 형식을 확인한다. [Python SSLContext 문서](https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_verify_locations)
 - 기존 SUPABASE_ENABLED와 WM_AI_WEB_TEST_ENABLED, 프로젝트 URL, 공개 키 및 Web 허용 정책을 유지한다. 테스트 허용 목록 모드라면 owner도 Web 허용 목록에 포함한다.
 - 기존 장기 토큰 검증에는 새 OAuth 시크릿이 필요 없다. 앱 ID를 설정하면 Meta가 반환한 앱 ID까지 확인한다. Web에서 OAuth를 새로 시작할 때만 앱 ID, 앱 시크릿, 승인된 정확한 HTTPS 복귀 주소가 모두 필요하다.
 - 복귀 주소의 경로는 /api/v1/web/threads/oauth/callback이다. Meta 앱의 허용 주소와 정확히 일치하고 실제 Core에 전달되는 주소를 사용한다. OAuth state와 code는 일시적인 값이다. 쿼리, 응답, Authorization, Meta 디버그 URL이 프록시 로그에 남지 않도록 확인한다. 기존 도메인과 터널은 자동 변경하지 않는다.

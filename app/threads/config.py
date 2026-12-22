@@ -11,6 +11,7 @@ class ThreadsSettings(BaseModel):
     publish: bool = Field(False, alias="WM_AI_THREADS_PUBLISH_ENABLED")
     auto_publish: bool = Field(False, alias="WM_AI_THREADS_AUTO_PUBLISH_ENABLED")
     dsn: SecretStr = Field(alias="WM_AI_THREADS_DATABASE_URL")
+    ssl_ca_file: Path | None = Field(None, alias="WM_AI_THREADS_SSL_CA_FILE")
     account: str = Field(alias="THREADS_EXPECTED_USER_ID", pattern=r"^[0-9]{1,50}$")
     token_file: Path | None = Field(None, alias="THREADS_TOKEN_FILE")
     app_id: str = Field("", alias="THREADS_APP_ID")
@@ -23,6 +24,11 @@ class ThreadsSettings(BaseModel):
     temperature: float = Field(0.3, alias="WM_AI_THREADS_TEMPERATURE", ge=0, le=1)
     refresh_days: int = Field(10, alias="WM_AI_THREADS_TOKEN_REFRESH_DAYS", ge=1, le=30)
     max_pending: int = Field(20, alias="WM_AI_THREADS_MAX_PENDING_JOBS", ge=1, le=100)
+
+    @field_validator("ssl_ca_file", mode="before")
+    @classmethod
+    def optional_ca_file(cls, value):
+        return (value.strip() or None) if isinstance(value, str) else value
 
     @field_validator("token_file", mode="before")
     @classmethod

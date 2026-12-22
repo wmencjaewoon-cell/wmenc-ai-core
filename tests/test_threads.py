@@ -1,13 +1,15 @@
 import asyncio
+import ssl
 import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+import certifi
 import httpx
 from pydantic import ValidationError
 
@@ -22,9 +24,60 @@ from app.threads.api import Preferences
 from app.threads.client import PUBLISH, MetaClient, parse_post
 from app.threads.config import ThreadsSettings
 from app.threads.publisher import publication_enabled
+from app.threads.repository import Repository
 
 TEXT = "아파트 주방 인테리어 업체 추천 부탁드립니다."
 COMMENT = "우명건축입니다. 동선과 주방 수납 공간도 확인해 보세요."
+
+
+class ThreadsDatabaseTLSTests(unittest.IsolatedAsyncioTestCase):
+    def repository(self, **kwargs):
+        return Repository(ThreadsSettings(
+            account="123", dsn="postgresql://wm_threads_runtime@db.example.test/postgres", **kwargs
+        ))
+
+    async def test_custom_ca_is_added_to_threads_pool_only(self):
+        repo = self.repository(WM_AI_THREADS_SSL_CA_FILE=certifi.where())
+        self.assertEqual(repo.cfg.ssl_ca_file, Path(certifi.where()))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with (
+            patch("app.threads.repository.ssl.create_default_context", return_value=context) as factory,
+            patch("app.threads.repository.asyncpg.create_pool", new_callable=AsyncMock) as create_pool,
+        ):
+            await repo._open()
+            await repo._open()
+        factory.assert_called_once_with()
+        create_pool.assert_awaited_once()
+        self.assertIs(create_pool.await_args.kwargs["ssl"], context)
+        self.assertGreater(context.cert_store_stats()["x509_ca"], 0)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    async def test_missing_or_blank_setting_uses_default_context(self):
+        for kwargs in ({}, {"WM_AI_THREADS_SSL_CA_FILE": ""}, {"WM_AI_THREADS_SSL_CA_FILE": "   "}):
+            repo = self.repository(**kwargs)
+            with (
+                patch("app.threads.repository.ssl.create_default_context") as factory,
+                patch("app.threads.repository.asyncpg.create_pool", new_callable=AsyncMock) as create_pool,
+            ):
+                await repo._open()
+            factory.assert_called_once_with()
+            factory.return_value.load_verify_locations.assert_not_called()
+            self.assertIs(create_pool.await_args.kwargs["ssl"], factory.return_value)
+
+    async def test_invalid_ca_never_opens_database_or_exposes_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "invalid.crt"
+            for contents in (None, "invalid PEM"):
+                if contents:
+                    path.write_text(contents, encoding="ascii")
+                repo = self.repository(WM_AI_THREADS_SSL_CA_FILE=str(path))
+                with patch("app.threads.repository.asyncpg.create_pool", new_callable=AsyncMock) as create_pool:
+                    with self.assertRaises(ApiError) as error:
+                        await repo._open()
+                self.assertEqual(error.exception.detail.code, "threads_db_ca_invalid")
+                self.assertNotIn(str(path), str(error.exception))
+                create_pool.assert_not_awaited()
 
 
 class ThreadTests(unittest.IsolatedAsyncioTestCase):
