@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -20,7 +21,8 @@ from app.chat_memory import ChatMemory, RecalledConversation, estimated_tokens, 
 from app.errors import ApiError
 from app.fresh_search import fresh_search
 from app.followup_context import (
-    Followup, FollowupAction, prior_product, product_reference, recalled_product_answer, reference_action, resolve_followup,
+    Followup, FollowupAction, common_product, prior_product, product_reference, recalled_product_answer,
+    reference_action, resolve_followup,
 )
 from app.grounded_answer import GroundedAnswer
 from app.image_search import prepare_image_search
@@ -28,7 +30,9 @@ from app.model_usage import measure_model
 from app.nearby import NearbySearchRequest, nearby_answer, requests_home
 from app.news import news_answer, news_notice
 from app.ollama import OllamaChat, OllamaClient
-from app.product_catalog import ProductCriteria, online_purchase_requested, product_recall, repeat_lookup, wants_purchase
+from app.product_catalog import (
+    ProductCriteria, online_purchase_requested, product_recall, recall_field, repeat_lookup, wants_purchase,
+)
 from app.product_schema import ProductSearchMetadata, ProductSearchResponse
 from app.product_search import ProductSearchService, purchase_answer
 from app.prompts import (
@@ -64,7 +68,7 @@ from app.searxng import SearXNGClient
 from app.system_context import SystemContext
 from app.supabase import SupabaseSession
 from app.tool_execution import ToolExecution, ToolServices, plan_tools
-from app.tool_schema import FollowupResolution, NearbyResult, ToolResults
+from app.tool_schema import FollowupResolution, MemoryDiagnostics, NearbyResult, ToolResults
 from app.user_api import AUTH_RESPONSES, OptionalUserSession, require_session
 from app.user_context_chat import context_answer
 from app.weather import weather_answer, weather_work_advice
@@ -72,6 +76,7 @@ from app.web_search import prepare_web_search, search_evidence
 from app.work_guidance import SAFETY_PROMPTS
 
 router = APIRouter()
+memory_logger = logging.getLogger("app.operations.memory")
 
 
 async def get_ollama(request: Request) -> OllamaClient:
@@ -358,33 +363,49 @@ async def open_chat(
 
 async def _remember_product(
     body: ChatRequest, user: OptionalUserSession, ollama: Ollama, turns: list[str], execution: ToolExecution,
+    trace: MemoryDiagnostics,
 ) -> ProductCriteria | None:
     subject, refinements, recalled = product_reference(turns)
-    product = prior_product(turns[:-1], subject, scan=recalled)
+    changing = reference_action(turns[-1]) == "product_filter"
+    product = prior_product(turns[:-1], subject, trace, scan=recalled)
     if product:
-        return product
+        trace.status = "request_history"
+        return product.refine(turns[-1]) if changing else product
     settings = ollama.settings
-    if not (user and body.conversation_id and body.memory == "auto" and settings.chat_memory_enabled):
+    if body.memory != "auto":
+        trace.status = "opted_out"
+        return None
+    if not settings.chat_memory_enabled:
+        trace.status = "disabled"
+        return None
+    if not user or not body.conversation_id:
+        trace.status = "anonymous" if not user else "missing_room"
         return None
     if len(turns) > 1 and not recalled and not refinements and not repeat_lookup(turns[-2]):
+        trace.status = "topic_changed"
         return None
     started = monotonic()
     memory = ChatMemory(user, body.conversation_id, turns[-1], settings.chat_memory_timeout)
-    current, *others = await memory.product_rooms(subject)
+    current, *others = await memory.product_rooms(subject, trace)
     if len(turns) == 1 and current:
         subject, refinements, recalled = product_reference([*current, *turns])
-    product = prior_product(current, subject, scan=recalled)
-    if product and len(turns) == 1:
-        refinements = []  # Already applied by prior_product from the stored turns.
-    elif not product and recalled:
-        candidates = [item for room in others if (item := prior_product(room, subject, scan=True))]
-        if candidates and all(item == candidates[0] for item in candidates):
-            product = candidates[0]
+    product = prior_product(current, subject, trace, scan=recalled)
+    candidates = []
     if product:
-        for refinement in refinements:
-            product = product.refine(refinement)
-    execution.record("chat_memory", "used" if product else "not_used" if memory.available else "unavailable", started)
-    return product
+        candidates = [product]
+        if len(turns) == 1:
+            refinements = []  # Already applied by prior_product from the stored turns.
+    elif recalled:
+        candidates = [item for room in others if (item := prior_product(room, subject, trace, scan=True))]
+    if changing:
+        refinements.append(turns[-1])
+    for refinement in refinements:
+        candidates = [item.refine(refinement) for item in candidates]
+    selected = common_product(candidates, trace)
+    if selected:
+        trace.status = "current_room" if product else "related_rooms"
+    execution.record("chat_memory", "used" if selected else "not_used" if memory.available else "unavailable", started)
+    return selected
 
 
 async def _prepare_chat(
@@ -404,14 +425,18 @@ async def _prepare_chat(
         repeat = repeat_lookup(question.text)
         unresolved = followup and followup.action == "product_filter" and not followup.target
         if recall or repeat or unresolved:
-            product = await _remember_product(body, user, ollama, user_turns, execution)
-            if recall:
+            trace = MemoryDiagnostics(enabled=ollama.settings.chat_memory_enabled,
+                                      field=recall_field(question.text) if recall else "product")
+            execution.memory = trace
+            product = await _remember_product(body, user, ollama, user_turns, execution, trace)
+            memory_logger.info("product_memory %s", trace.model_dump_json(exclude_none=True))
+            if recall or trace.status == "ambiguous":
                 yield PreparedText(body.stream, SearchMetadata(), ImageSearchMetadata(), ollama.settings.ollama_model,
-                                   recalled_product_answer(product, question.text), ProductSearchMetadata(),
+                                   recalled_product_answer(product, question.text, trace), ProductSearchMetadata(),
                                    "chat_memory" if product else "context_required", tools=execution.results)
                 return
             if product:
-                followup = Followup("product_filter", target=product.kind.name, product=product.refine(question.text))
+                followup = Followup("product_filter", target=product.kind.name, product=product)
             elif repeat and (len(user_turns) == 1 or product_recall(user_turns[-2])):
                 followup = Followup("product_filter")
     review_state = None

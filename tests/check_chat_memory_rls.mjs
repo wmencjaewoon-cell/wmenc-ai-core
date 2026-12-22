@@ -89,8 +89,21 @@ try {
   await save(product, '상품 링크 https://example.com/product', roomA, 'product_search')
   const keywords = ['호스', '찾아', '구매']
   assert.deepEqual((await recall(roomB, true, keywords)).map(row => row.user_text), [product])
+  const counts = async () => (await db.query(
+    'select wm_ai_memory_context_v2($1::uuid, true, $2::text[]) as result', [roomB, keywords],
+  )).rows[0].result
+  await save('찾아본 호스 길이는?', '추가 질문', roomA, 'context_required')
+  await save('호스 구매', '중단됨', roomA, 'length')
+  const report = await counts()
+  assert.equal(report.version, 2)
+  assert.equal(report.related_candidates, 3)
+  assert.equal(report.without_completed_answer, 1)
+  assert.equal(report.excluded_by_policy, 1)
+  assert.deepEqual(report.turns.map(row => row.user_text), [product])
   await user(userB)
   assert.deepEqual(await recall(roomB, true, keywords), [])
+  assert.equal((await counts()).related_candidates, 0)
+  assert.deepEqual((await counts()).turns, [])
   assert.equal((await db.query("select to_regclass('public.wm_ai_chat_turns') as separate_storage")).rows[0].separate_storage, null)
   console.log('PostgreSQL RLS, same-room history, related-room search and data recovery passed.')
 } finally {

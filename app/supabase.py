@@ -119,6 +119,8 @@ async def _read_json(
     if path == "functions/v1/nearby-as-places" and response.status_code in {400, 404, 422}:
         raise ApiError(response.status_code, "nearby_analysis_or_home_unavailable",
                        "완료된 본인 분석과 해당 분석에 연결된 집 위치를 확인해 주세요.")
+    if response.status_code == 404 and path in {"rest/v1/rpc/wm_ai_memory_context_v2", "rest/v1/rpc/wm_ai_memory_context"}:
+        raise ApiError(404, "memory_rpc_missing", "대화 기억 조회 함수를 찾을 수 없습니다.")
     if not response.is_success:
         raise ApiError(502, "supabase_read_failed", "Supabase 조회를 완료하지 못했습니다.")
     try:
@@ -145,8 +147,10 @@ class SupabaseSession:
         return await _read_json(self._http, "functions/v1/nearby-as-places", self._timeout, expires_at=self._expires_at,
                                 body={"analysis_id": str(analysis_id), "home_id": str(home_id)})
 
-    async def chat_memory(self, conversation_id: UUID, *, include_current: bool, terms: list[str], timeout: float) -> object:
-        return await _read_json(self._http, "rest/v1/rpc/wm_ai_memory_context", min(timeout, self._timeout),
+    async def chat_memory(self, conversation_id: UUID, *, include_current: bool, terms: list[str], timeout: float,
+                          with_counts: bool = False) -> object:
+        path = "rest/v1/rpc/wm_ai_memory_context_v2" if with_counts else "rest/v1/rpc/wm_ai_memory_context"
+        return await _read_json(self._http, path, min(timeout, self._timeout),
                                 expires_at=self._expires_at, body={
                                     "p_conversation_id": str(conversation_id), "p_include_current": include_current,
                                     "p_terms": terms,

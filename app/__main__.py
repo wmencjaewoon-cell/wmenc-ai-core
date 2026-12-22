@@ -48,6 +48,8 @@ def logging_config(log_dir: Path | None) -> dict:
             "uvicorn": monitored, "app.as_analysis": monitored, "app.operations": monitored,
             "httpx": quiet, "httpcore": quiet,
         })
+    else:
+        log_config["loggers"]["app.operations.memory"] = {"handlers": ["default"], "level": "INFO", "propagate": False}
     return log_config
 
 

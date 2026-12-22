@@ -2,26 +2,38 @@ import json
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
+from uuid import UUID
 
 import httpx
 
 from app.chat_memory import recent_messages
 from app.config import Settings
 from app.main import app
+from app.product_catalog import product_recall
 from app.product_schema import ProductSearchMetadata
 from app.schemas import ChatMessage
 from test_supabase_context import _ORIGIN, _PUBLISHABLE, _USER_A, _USER_B, bearer, token_for
 
 ROOM_A = "00000000-0000-4000-8000-000000000101"
 ROOM_B = "00000000-0000-4000-8000-000000000102"
+ROOM_C = "00000000-0000-4000-8000-000000000103"
 WEB_CHAT = "/api/v1/web/chat"
 MEMORY_RPC = "/rest/v1/rpc/wm_ai_memory_context"
+COUNTS_RPC = MEMORY_RPC + "_v2"
 QUESTION = "욕실 타일의 색상은 무광 청록색이라고 정했어요."
 RECALL = "이전 대화에서 욕실 타일 색상을 뭐라고 했어?"
 ANSWER = "무광 청록색입니다."
 
 
 class ChatHistoryTests(unittest.TestCase):
+    def test_recall_accepts_reported_speech_but_not_new_requests(self):
+        for question in ("저번에 찾은 줄자는 몇 미터였더라?", "전에 찾아 달라고 했던 경첩 규격이 뭐였지?",
+                         "내가 전구를 몇 와트로 물어봤었지?", "그때 문의한 페인트 용량이 얼마였어?"):
+            self.assertTrue(product_recall(question), question)
+        for question in ("전에 봤던 줄자 5m 다시 찾아줘", "샤워기 호스 길이 추천해 줘", "줄자 3m로 새로 검색해줘",
+                         "이전에 정한 욕실 타일 색상을 뭐라고 했어?", "내가 전에 욕실 폭을 몇 cm로 물어봤더라?"):
+            self.assertFalse(product_recall(question), question)
+
     def test_budget_retains_recent_pairs_and_entire_latest_question(self):
         messages = [ChatMessage(role=role, content=content) for role, content in (
             ("user", "오래된 요청 " * 100), ("assistant", "남은 답변"),
@@ -42,6 +54,8 @@ class ChatMemoryAPITests(unittest.IsolatedAsyncioTestCase):
         self.actors = {headers["Authorization"]: user for user, headers in self.users.items()}
         self.rows, self.memory_requests, self.model_requests = [], [], []
         self.failure = self.foreign_row = False
+        self.v2_status = 200
+        self.counts = {}
         self.reason = "stop"
         http_client = httpx.AsyncClient
 
@@ -67,17 +81,23 @@ class ChatMemoryAPITests(unittest.IsolatedAsyncioTestCase):
         uri = request.url.path
         if uri == "/auth/v1/user":
             return httpx.Response(200, json={"id": user})
-        self.assertEqual(uri, MEMORY_RPC)
+        self.assertIn(uri, {MEMORY_RPC, COUNTS_RPC})
         self.assertEqual(request.method, "POST")
         body = json.loads(request.content)
         self.memory_requests.append((user, uri, body))
         if self.failure:
             return httpx.Response(503)
-        if self.foreign_row:
-            return httpx.Response(200, json=self.rows)
-        return httpx.Response(200, json=[row for row in self.rows if row["user_id"] == user and (
+        rows = self.rows if self.foreign_row else [row for row in self.rows if row["user_id"] == user and (
             body["p_include_current"] or row["conversation_id"] != body["p_conversation_id"]
-        )])
+        )]
+        if uri == COUNTS_RPC:
+            same = sum(row["conversation_id"] == body["p_conversation_id"] for row in rows)
+            return httpx.Response(self.v2_status, json={
+                "version": 2, "has_history": bool(rows), "turns": rows,
+                "same_room_candidates": same, "related_candidates": len(rows) - same,
+                "without_completed_answer": 0, "excluded_by_policy": 0, **self.counts,
+            })
+        return httpx.Response(200, json=rows)
 
     def ollama(self, request: httpx.Request) -> httpx.Response:
         self.assertEqual(request.url.path, "/api/chat")
@@ -183,6 +203,89 @@ class ChatMemoryAPITests(unittest.IsolatedAsyncioTestCase):
             ambiguous = await self.send(prompt, room="00000000-0000-4000-8000-000000000103")
             self.assertEqual(ambiguous.json()["done_reason"], "context_required")
         self.assertFalse(self.model_requests)
+
+    async def test_recall_projects_only_the_requested_attribute_across_sellers(self):
+        self.settings.web_test_user_ids = frozenset({UUID(_USER_A)})
+        self.insert(_USER_A, ROOM_A, "쿠팡에서 샤워기 호스 2m 찾아줘", "상품 https://example.com/?key=private")
+        self.insert(_USER_A, ROOM_B, "네이버 쇼핑에서 저렴한 샤워기 호스 200cm 찾아줘", "판매처 추천 5m")
+        self.insert(_USER_B, ROOM_B, "옥션에서 샤워기 호스 7m 찾아줘", "타인 기록")
+        self.insert(_USER_A, ROOM_C, "쿠팡에서 샤워기 호스 9m 찾아줘 test@example.com", "비공개")
+        async with app.router.lifespan_context(app):
+            with self.assertLogs("app.operations.memory") as logs, patch.object(app.state.products, "for_chat") as search:
+                for stream, text in enumerate(("이전에 찾아던 샤워기 호스 길이가 몇 m였지?",
+                                               "내가 샤워기 호스 길이를 몇 m로 물어봣었냐고")):
+                    reply = await self.send(text, room=ROOM_C, product_search="auto", stream=bool(stream))
+                    data = json.loads(reply.text.splitlines()[-1]) if stream else reply.json()
+                    self.assertEqual(data["done_reason"], "chat_memory")
+                    self.assertIn("2m", data["answer"])
+                    self.assertNotRegex(data["answer"], "쿠팡|네이버|7m|9m|품목명")
+                    trace = data["diagnostics"]["memory"]
+                    self.assertEqual((trace["enabled"], trace["rpc"], trace["status"]), (True, "v2", "related_rooms"))
+                    self.assertEqual((trace["returned"], trace["product_candidates"]), (3, 2))
+                    self.assertEqual(trace["excluded"]["private_turn"], 1)
+                    self.assertEqual((data["product_search_status"], data["diagnostics"]["model_calls"]), ("skipped", 0))
+                store = (await self.send("이전에 샤워기 호스 어디에서 구매하려고 했지?", room=ROOM_C)).json()
+                self.assertEqual(store["diagnostics"]["memory"]["status"], "ambiguous")
+                self.assertNotRegex(store["answer"], "품목명|쿠팡|네이버")
+                search.assert_not_awaited()
+        self.assertFalse(self.model_requests)
+        for sensitive in (_USER_A, ROOM_A, "샤워기", "example.com", "쿠팡", "2m"):
+            self.assertNotIn(sensitive, str(logs.output))
+            self.assertNotIn(sensitive, str(trace))
+
+    async def test_conflicts_missing_values_and_exclusions_are_distinct(self):
+        self.settings.web_test_user_ids = frozenset({UUID(_USER_A)})
+        question = "내가 줄자 길이를 몇 m로 물어봣었냐고"
+        async with app.router.lifespan_context(app):
+            self.counts = {"has_history": True, "without_completed_answer": 1, "excluded_by_policy": 2}
+            filtered = (await self.send(question, room=ROOM_C)).json()
+            self.assertIn("완료된 답변", filtered["answer"])
+            self.assertEqual(filtered["diagnostics"]["memory"]["excluded"],
+                             {"without_completed_answer": 1, "excluded_by_policy": 2})
+            self.counts = {}
+            self.insert(_USER_A, ROOM_A, "쿠팡에서 줄자 찾아줘", "10m 추천")
+            missing = (await self.send(question, room=ROOM_C)).json()
+            self.assertIn("길이", missing["answer"])
+            self.assertEqual(missing["diagnostics"]["memory"]["excluded"]["missing_spec"], 1)
+            self.insert(_USER_A, ROOM_A, "쿠팡에서 줄자 3m 찾아줘", "상품")
+            self.insert(_USER_A, ROOM_B, "쿠팡에서 줄자 5m 찾아줘", "상품")
+            conflict = (await self.send(question, room=ROOM_C)).json()
+            self.assertEqual(conflict["done_reason"], "context_required")
+            self.assertIn("길이 정보가 다릅니다", conflict["answer"])
+            self.assertNotRegex(conflict["answer"], "3m|5m|품목명")
+            self.assertEqual(conflict["diagnostics"]["memory"]["excluded"]["conflicting_choices"], 2)
+
+    async def test_recall_does_not_confuse_other_attributes_or_missing_evidence(self):
+        self.insert(_USER_A, ROOM_A, "쿠팡에서 LED 전구 E26 10W 찾아줘", "판매처 추천 20W")
+        self.insert(_USER_A, ROOM_B, "네이버 쇼핑에서 LED 전구 E14 10w 찾아줘", "검색")
+        self.insert(_USER_A, ROOM_B, "옥션에서 LED 전구 E27 찾아줘", "12W")
+        async with app.router.lifespan_context(app):
+            result = (await self.send("내가 전구를 몇 와트로 물어봤었지?", room=ROOM_C)).json()
+            self.assertIn("10W", result["answer"])
+            self.assertNotRegex(result["answer"], "E26|E14|E27|20W|12W|쿠팡|네이버")
+            self.assertFalse(self.model_requests)
+
+    async def test_disabled_missing_rpc_and_permission_errors_are_distinct(self):
+        text = "이전에 찾아던 샤워기 호스 길이가 몇 m였지?"
+        async with app.router.lifespan_context(app):
+            with patch.object(self.settings, "chat_memory_enabled", False):
+                disabled = (await self.send(text)).json()
+                self.assertIn("꺼져", disabled["answer"])
+                self.assertIsNone(disabled["diagnostics"])
+                self.assertFalse(self.memory_requests)
+            empty = (await self.send(text)).json()
+            self.assertIn("이전 대화 기록이 없습니다", empty["answer"])
+            self.insert(_USER_A, ROOM_A, "쿠팡에서 샤워기 호스 2m 찾아줘", "검색")
+            self.v2_status = 403
+            forbidden = (await self.send(text, room=ROOM_C)).json()
+            self.assertIn("조회하지 못했습니다", forbidden["answer"])
+            self.assertEqual([r[1] for r in self.memory_requests], [COUNTS_RPC, COUNTS_RPC])
+            self.v2_status = 404
+            legacy = (await self.send(text, room=ROOM_C)).json()
+            self.assertEqual([r[1] for r in self.memory_requests[-2:]], [COUNTS_RPC, MEMORY_RPC])
+            self.assertIn("2m", legacy["answer"])
+            for data in (disabled, empty, forbidden, legacy):
+                self.assertNotIn("품목명", data["answer"])
 
     async def test_stored_recall_in_current_room_resumes_only_the_referenced_product(self):
         self.insert(_USER_A, ROOM_A, "쿠팡에서 싱크대 경첩 35mm 찾아줘", "https://example.com/item")

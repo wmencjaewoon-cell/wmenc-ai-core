@@ -8,12 +8,15 @@ from app.calculation_math import revise_material_allowance
 from app.chat_intent import analyze_question
 from app.errors import ApiError
 from app.product_catalog import (
-    ProductCriteria, direct_criteria, is_product_refinement, kinds_in, product_recall, repeat_lookup, wants_purchase,
+    ProductCriteria, direct_criteria, is_product_refinement, kinds_in, product_recall, repeat_lookup,
+    specification_role, wants_purchase,
 )
 from app.product_merchants import MERCHANTS
+from app.product_results import matching_specs
 from app.repair_safety import detect_hazards
 from app.schemas import ChatMessage
 from app.search_query import normalize_query
+from app.tool_schema import MemoryDiagnostics
 from app.weather_regions import named_weather_region
 
 FollowupAction = Literal[
@@ -69,9 +72,10 @@ def _recall_subject(text: str) -> str:
     words = re.findall(r"[가-힣a-zA-Z0-9]{2,}", text)
     return " ".join(re.sub(r"(?<=..)(?:의|을|를|은|는)$", "", word) for word in words if not re.match(
         r"이전|예전|저번|지난|아까|그때|그거|방금|기억|찾|검색|구매|구입|주문|사려|판매|쇼핑|했|하려|추천|알아봤|골랐|"
-        r"다시|앞서|온라인|인터넷|그곳|그걸|그것|그런|어떤|저희|사용자|당시|최근|"
+        r"다시|앞서|온라인|인터넷|그곳|그걸|그것|그런|어떤|저희|사용자|당시|최근|전에|물어|물었|문의|질문|여쭤|"
+        r"미터|센티|밀리|인치|와트|전압|전력|리터|요청|말했|얘기했|달라|(?:mm|cm|ml|m|w|v|l)(?:로|였|이|짜리|$)|"
         r"어디|어느|곳|뭐|무엇|몇|얼마|길이|크기|사이즈|규격|용량|치수|모델|제품|상품|가격|내가|제가|우리|알려|대화",
-        word,
+        word.casefold(),
     ))
 
 
@@ -94,14 +98,27 @@ def product_reference(turns: list[str]) -> tuple[str, list[str], bool]:
     return subject, list(reversed(trail)), recalled
 
 
-def prior_product(history: list[str], subject: str, *, scan: bool = False) -> ProductCriteria | None:
+_SPEC_LABEL = {"length": "길이", "wattage": "전력", "voltage": "전압", "capacity": "용량", "specification": "규격"}
+
+
+def _requested_specs(product: ProductCriteria, field: str) -> tuple[str, ...]:
+    if field == "length":
+        return tuple(spec for spec in product.specs if re.search(r'(?:mm|cm|m|미터|인치|″|")$', spec, re.I)
+                     and specification_role(spec, product.kind) != "connection")
+    role = {"wattage": "w", "voltage": "v", "capacity": "capacity"}.get(field)
+    return tuple(spec for spec in product.specs if not role or specification_role(spec, product.kind) == role)
+
+
+def prior_product(history: list[str], subject: str, trace: MemoryDiagnostics, *, scan: bool = False) -> ProductCriteria | None:
     trail = []
     for text in reversed(history):
         if product_recall(text) or repeat_lookup(text):
+            trace.exclude("reference_only")
             continue
         if reference_action(text) == "product_filter":
             trail.append(_REFERENCE_LEAD.sub("", text))
             continue
+        reason = "not_product"
         if wants_purchase(text) and not detect_hazards(text):
             question = analyze_question([ChatMessage(role="user", content=text)])
             if question.intent == "product" and not (question.company or question.work):
@@ -111,27 +128,77 @@ def prior_product(history: list[str], subject: str, *, scan: bool = False) -> Pr
                         word.casefold() in choice.terms.casefold() for word in subject.split()
                     )]
                 except ApiError:
-                    return None
+                    trace.exclude("invalid_query")
+                    if not scan:
+                        return None
+                    trail.clear()
+                    continue
+                reason = "multiple_items" if matched else "subject_mismatch"
                 if len(matched) == 1:
                     product = matched[0]
                     for instruction in reversed(trail):
                         product = product.refine(instruction)
-                    return product
+                    trace.product_candidates += 1
+                    if trace.field == "merchant" and not product.merchant:
+                        reason = "missing_merchant"
+                    elif trace.field in _SPEC_LABEL and not _requested_specs(product, trace.field):
+                        reason = "missing_spec"
+                    else:
+                        return product
+        trace.exclude(reason)
         if not scan:
             break
         trail.clear()
     return None
 
 
-def recalled_product_answer(product: ProductCriteria | None, text: str) -> str:
+def common_product(candidates: list[ProductCriteria], trace: MemoryDiagnostics) -> ProductCriteria | None:
+    """Agree only on the fact requested. Never assign an arbitrary seller to a replay."""
+    if not candidates:
+        return None
+    first = candidates[0]
+    if all(item == first for item in candidates):
+        return first
+    if all(item.kind.name == first.kind.name for item in candidates):
+        if trace.field == "merchant" and all(item.merchant == first.merchant for item in candidates):
+            return ProductCriteria(first.kind, merchant=first.merchant)
+        if trace.field in _SPEC_LABEL:
+            facts = [ProductCriteria(item.kind, specs=_requested_specs(item, trace.field)) for item in candidates]
+            # Compare both directions so a partial set of dimensions cannot hide a conflict.
+            if all(matching_specs(facts[0], " ".join(fact.specs))[2]
+                   and matching_specs(fact, " ".join(facts[0].specs))[2]
+                   for fact in facts[1:]):
+                return facts[0]
+    trace.status = "ambiguous"
+    trace.exclude("conflicting_choices", len(candidates))
+    return None
+
+
+def recalled_product_answer(product: ProductCriteria | None, text: str, trace: MemoryDiagnostics) -> str:
     if not product:
-        return "어떤 상품을 말씀하시는지 기록에서 확인하기 어렵습니다. 품목명을 알려 주세요."
-    if re.search(r"어디|어느\s*(?:곳|몰)|구매처|판매처|쇼핑몰|(?:려던|했던|찾던)\s*곳", text):
-        if not product.merchant:
-            return f"이전 검색 상품은 {product.kind.name}입니다. 지정하신 판매처는 확인되지 않습니다."
-        return f"이전에 지정하신 판매처는 {MERCHANTS[product.merchant].name}입니다. 검색 조건은 {product.terms}입니다."
-    if not product.specs and re.search(r"길이|규격|사이즈|용량|크기|치수|몇", text):
-        return f"이전 검색 상품은 {product.kind.name}입니다. 지정하신 규격은 확인되지 않습니다."
+        label = _SPEC_LABEL.get(trace.field, "판매처" if trace.field == "merchant" else "검색 조건")
+        if trace.status == "ambiguous":
+            return f"기록마다 {label} 정보가 다릅니다. 어느 시기나 대화방에서 찾으셨는지 알려 주세요."
+        if trace.status == "no_match" and trace.product_candidates:
+            return f"이전 상품 검색 기록에서 요청하신 {label} 정보를 확인할 수 없습니다."
+        if trace.status == "no_match" and trace.returned == 0 and trace.excluded:
+            return "검색된 대화 중 기억에 사용할 수 있는 완료된 답변이 없습니다."
+        return {
+            "disabled": "서버의 장기 기억 기능이 꺼져 있어 저장된 대화를 조회하지 못했습니다.",
+            "opted_out": "이번 요청에서는 저장된 대화 조회가 꺼져 있습니다.",
+            "anonymous": "이전 대화를 조회하려면 로그인이 필요합니다.",
+            "missing_room": "현재 대화방 정보가 전달되지 않아 이전 기록을 조회하지 못했습니다.",
+            "query_filtered": "민감정보 또는 입력 길이 제한으로 기억 조회를 생략했습니다.",
+            "rpc_failed": "저장된 대화 기록을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            "empty_history": "이 계정에서 조회할 수 있는 이전 대화 기록이 없습니다.",
+        }.get(trace.status, "조회한 기록에 조건과 일치하는 이전 상품 검색이 없습니다. 검색 시기나 판매처를 알려 주세요."
+              if _recall_subject(text) else "이전 검색을 구분할 수 없습니다. 품목명이나 검색 시기를 알려 주세요.")
+    if trace.field == "merchant" and product.merchant:
+        return f"이전에 지정하신 판매처는 {MERCHANTS[product.merchant].name}입니다."
+    if trace.field in _SPEC_LABEL:
+        specs = ", ".join(_requested_specs(product, trace.field))
+        particle = "는" if trace.field == "length" else "은"
+        return f"이전에 찾으신 {product.kind.name}의 {_SPEC_LABEL[trace.field]}{particle} {specs}입니다."
     return f"이전에 찾으신 상품은 {product.terms}입니다."
 
 

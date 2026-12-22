@@ -10,7 +10,7 @@ from app.model_usage import ModelUsage
 from app.fresh_search import FreshSearch, fresh_search
 from app.nearby import NearbySearch
 from app.system_context import SystemContext
-from app.tool_schema import ChatDiagnostics, ToolResults, ToolRun
+from app.tool_schema import ChatDiagnostics, MemoryDiagnostics, ToolResults, ToolRun
 from app.user_context_chat import is_local_purchase
 from app.weather import KMAWeather
 
@@ -45,6 +45,7 @@ class ToolExecution:
         self.started = monotonic()
         self.usage = ModelUsage()
         self.diagnostics_allowed = diagnostics_allowed
+        self.memory: MemoryDiagnostics | None = None
 
     def diagnostics(self, search_status, completion_status, reason) -> ChatDiagnostics | None:
         if not self.diagnostics_allowed:
@@ -56,6 +57,7 @@ class ToolExecution:
             input_tokens=self.usage.input_tokens, output_tokens=self.usage.output_tokens,
             num_ctx=self.usage.num_ctx, num_predict=self.usage.num_predict, model_done_reason=self.usage.done_reason,
             tools=self.results.runs, search_status=search_status, news_articles=len(news.articles) if news else 0,
+            memory=self.memory,
             engine_failures=news._engine_failures if news else [],
             weather_issues=weather.issues if weather else [], weather_cache=weather._cache if weather else {},
             completion_status=completion_status, done_reason=reason,

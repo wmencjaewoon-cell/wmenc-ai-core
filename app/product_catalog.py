@@ -95,11 +95,18 @@ _REFINEMENT_TAIL = re.compile(r"(?:(?:에서도|에서|쪽에서도|으로도?|�
                               r"(?:찾아|보여|검색해?|알려|추천해?|부탁)?\s*(?:줘|주세요|줘요|주실래요|볼래|있어(?:요)?)?[.?!\s]*")
 _PURCHASE = re.compile(r"구매|구입|판매처|살\s*수|어디(?:에서|서)?\s*사|(?:파는|판매\s*하는)\s*(?:곳|데|가게|매장)"
                        r"|사고\s*싶|\b(?:buy|where to purchase)\b", re.IGNORECASE)
-_PAST = re.compile(r"이전|예전|저번|지난번|아까|그때|방금|앞서|기억|였(?:지|나|어)|했(?:지|었|더라)|(?:하|사)려던|(?:찾았|검색했|추천했|알아봤|골랐)던")
+_PAST = re.compile(r"(?:^|\s)전에|이전|예전|저번|지난\s*번|아까|그때|방금|앞서|기억|"
+                   r"(?:이었|였|했)(?:지|나|어|었|더라|냐|던|는지)|(?:하|사)려던")
 _PAST_PRODUCT = re.compile(r"구매|구입|주문|판매처|쇼핑몰|사려고|사려던|상품|제품")
-_PAST_LOOKUP = re.compile(r"찾았|찾던|검색했|추천했|알아봤|골랐")
-_PRODUCT_ATTRIBUTE = re.compile(r"길이|크기|사이즈|규격|용량|치수|모델|몇\s*(?:[a-z]+|미터|센티|밀리|와트)")
-_RECALL_FIELD = re.compile(r"어디|어느|곳|판매처|구매처|쇼핑몰|몇|얼마|길이|크기|사이즈|규격|용량|치수|모델|뭐|무엇|기억|했지")
+_PAST_LOOKUP = re.compile(
+    r"찾(?:았|앗|아\s*던|던|은)|(?:물어|알아|찾아|여쭤)\s*(?:봤|봣|보았|본|보던)|물었|묻던|"
+    r"(?:검색|추천|문의|질문|요청)\s*(?:했|햇|하던|했던|한)|골랐|말했|얘기했"
+)
+_PRODUCT_ATTRIBUTE = re.compile(
+    r"길이|크기|사이즈|규격|용량|치수|모델|전력|전압|와트|몇\s*(?:[a-z]+|미터|센티|밀리|인치|리터|볼트|각)", re.I,
+)
+_RECALL_STORE = re.compile(r"어디|어느\s*(?:곳|몰|사이트)|구매처|판매처|쇼핑몰|(?:려던|했던|찾던|하려고\s*한)\s*곳")
+_RECALL_FIELD = re.compile(r"어느|곳|몇|얼마|뭐|무엇|기억|했지")
 _REPEAT = re.compile(r"(?:(?:그럼|그거|이거)\s*)?(?:(?:같은|기존|이전|그)\s*조건(?:으로)?\s*(?:다시\s*)?|한\s*번\s*더\s*|다시\s*)"
                      r"(?:찾아|검색해?|보여|추천해?)\s*(?:줘|줘요|주세요|줄래요?)?[.!?\s]*")
 _LOOKUP = re.compile(r"(?:찾아|검색\s*해?|추천\s*해?|골라|비교해)\s*(?:서|보고)?\s*(?:알려|보여)?\s*"
@@ -209,12 +216,33 @@ def explicit_retail(text: str) -> tuple[tuple[str, str], ...]:
 
 def product_recall(text: str) -> bool:
     """A question about an earlier choice, without a new lookup instruction."""
-    return bool(_PAST.search(text) and _RECALL_FIELD.search(text)
-                and (_PAST_PRODUCT.search(text) or (
-                    (_PAST_LOOKUP.search(text) or kinds_in(text)) and _PRODUCT_ATTRIBUTE.search(text.casefold())
-                ))
-                and not (_LOOKUP.search(text) or _LOCAL.search(text)
-                         or re.search(r"지금|현재|최신|요즘|새로|비교해|주문해|구매해", text)))
+    # Reported speech describes the earlier request. Keep any separate new imperative.
+    text = re.sub(r"(?:찾아|검색해)\s*(?:달라(?:고|구)|줘라고)", "찾았던", text)
+    lookup = _PAST_LOOKUP.search(text)
+    if not (lookup or _PAST.search(text)):
+        return False
+    if (_LOOKUP.search(text) or _LOCAL.search(text)
+            or re.search(r"지금|현재|최신|요즘|새로|비교해|주문해|구매해|해야\s*(?:해|하|할)", text)):
+        return False
+    shopping_lookup = lookup and lookup[0].startswith(("찾", "검색", "추천", "골랐"))
+    if _PRODUCT_ATTRIBUTE.search(text) and (shopping_lookup or kinds_in(text)):
+        return True
+    return bool(_PAST_PRODUCT.search(text) and (_RECALL_STORE.search(text) or _RECALL_FIELD.search(text)
+                                                or _PRODUCT_ATTRIBUTE.search(text)))
+
+
+def recall_field(text: str) -> str:
+    if _RECALL_STORE.search(text):
+        return "merchant"
+    if re.search(r"길이|몇\s*(?:mm|cm|m(?!l)|미터|센티|밀리미터|인치)", text, re.I):
+        return "length"
+    if re.search(r"와트|전력|몇\s*w", text, re.I):
+        return "wattage"
+    if re.search(r"용량|리터|몇\s*(?:ml|l)", text, re.I):
+        return "capacity"
+    if re.search(r"전압|볼트|몇\s*v", text, re.I):
+        return "voltage"
+    return "specification" if _PRODUCT_ATTRIBUTE.search(text) else "product"
 
 
 def repeat_lookup(text: str) -> bool:

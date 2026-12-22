@@ -170,6 +170,25 @@ class ToolRun(BaseModel):
     elapsed_ms: int
 
 
+class MemoryDiagnostics(BaseModel):
+    """Counts and internal reason codes only. Never include query text or account identifiers."""
+    enabled: bool
+    field: str = "product"
+    status: str = "not_requested"
+    rpc: Literal["not_called", "v2", "legacy"] = "not_called"
+    error: str | None = None
+    has_history: bool | None = None
+    same_room_candidates: int | None = None
+    related_candidates: int | None = None
+    returned: int = 0
+    product_candidates: int = 0
+    excluded: dict[str, int] = Field(default_factory=dict)
+
+    def exclude(self, reason: str, count: int = 1) -> None:
+        if count:
+            self.excluded[reason] = self.excluded.get(reason, 0) + count
+
+
 class ChatDiagnostics(BaseModel):
     elapsed_ms: int
     model_calls: int
@@ -180,6 +199,7 @@ class ChatDiagnostics(BaseModel):
     num_predict: int | None = None
     model_done_reason: str | None = None
     tools: list[ToolRun] = Field(default_factory=list)
+    memory: MemoryDiagnostics | None = None
     search_status: str
     news_articles: int
     engine_failures: list[SearchEngineFailure] = Field(default_factory=list)

@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from time import monotonic
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
@@ -10,6 +11,7 @@ from app.errors import ApiError
 from app.schemas import ChatMessage
 from app.search_query import check_search_privacy, normalize_query
 from app.supabase import SupabaseSession
+from app.tool_schema import MemoryDiagnostics
 
 logger = logging.getLogger(__name__)
 _TURN_CHARS = 2000
@@ -132,30 +134,72 @@ class ChatMemory:
         self.timeout = timeout
         self.available = True
 
-    async def _read(self, terms: list[str], include_current: bool) -> list[_StoredTurn]:
+    async def _product_rows(self, terms: list[str], trace: MemoryDiagnostics) -> object:
+        started = monotonic()
+        trace.rpc = "v2"
+        try:
+            data = await self.session.chat_memory(self.conversation_id, include_current=True, terms=terms,
+                                                  timeout=self.timeout, with_counts=True)
+        except ApiError as exc:
+            # Only fall back for an absent function, never on authorization or transport errors.
+            if exc.detail.code != "memory_rpc_missing":
+                raise
+            trace.rpc = "legacy"
+            remaining = max(.001, self.timeout - (monotonic() - started))
+            return await self.session.chat_memory(self.conversation_id, include_current=True, terms=terms, timeout=remaining)
+        if not isinstance(data, dict) or data.get("version") != 2 or type(data.get("has_history")) is not bool:
+            raise ValueError
+        for key in ("same_room_candidates", "related_candidates", "without_completed_answer", "excluded_by_policy"):
+            if type(data.get(key)) is not int or data[key] < 0:
+                raise ValueError
+        trace.has_history = data["has_history"]
+        trace.same_room_candidates = data["same_room_candidates"]
+        trace.related_candidates = data["related_candidates"]
+        trace.exclude("without_completed_answer", data["without_completed_answer"])
+        trace.exclude("excluded_by_policy", data["excluded_by_policy"])
+        return data.get("turns")
+
+    async def _read(self, terms: list[str], include_current: bool,
+                    trace: MemoryDiagnostics | None = None) -> list[_StoredTurn]:
         if len(self.question) > _TURN_CHARS or _private_text(self.question):
+            if trace:
+                trace.status = "query_filtered"
             return []
         if not include_current and not terms:
             return []
         try:
-            data = await self.session.chat_memory(self.conversation_id, include_current=include_current,
-                                                  terms=terms, timeout=self.timeout)
+            if trace:
+                data = await self._product_rows(terms, trace)
+            else:
+                data = await self.session.chat_memory(self.conversation_id, include_current=include_current,
+                                                      terms=terms, timeout=self.timeout)
             if not isinstance(data, list) or len(data) > 18:
                 raise ValueError
+            if trace:
+                trace.returned = len(data)
             turns = [_StoredTurn.model_validate(row) for row in data]
             if any(turn.user_id != self.session.user_id for turn in turns):
+                if trace:
+                    trace.exclude("owner_mismatch", len(turns))
                 raise ValueError
-        except (ApiError, ValueError):
+        except (ApiError, ValueError) as exc:
             self.available = False
+            if trace:
+                trace.status = "rpc_failed"
+                trace.error = exc.detail.code if isinstance(exc, ApiError) else "invalid_rows"
             logger.info("chat_memory read=unavailable")
             return []
-        return [turn for turn in turns if not _private_text(turn.user_text)]
+        safe = [turn for turn in turns if not _private_text(turn.user_text)]
+        if trace:
+            trace.exclude("private_turn", len(turns) - len(safe))
+            trace.status = "empty_history" if trace.has_history is False else "no_match"
+        return safe
 
-    async def product_rooms(self, subject: str) -> list[list[str]]:
+    async def product_rooms(self, subject: str, trace: MemoryDiagnostics) -> list[list[str]]:
         # The same authenticated RPC and completed-turn filter as ordinary recall.
         # Do not use assistant-suggested sellers, card titles or URLs as user choices.
         terms = list(dict.fromkeys([*_terms(subject), "찾아", "구매", "검색", "구입", "추천", "판매처"]))[:_TERM_LIMIT]
-        turns = await self._read(terms, True)
+        turns = await self._read(terms, True, trace)
         rooms: dict[UUID, list[str]] = {self.conversation_id: []}
         for turn in sorted(turns, key=lambda t: t.created_at):
             rooms.setdefault(turn.conversation_id, []).append(turn.user_text)
