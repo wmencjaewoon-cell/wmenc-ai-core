@@ -158,6 +158,36 @@ class PublicProductImageTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProductImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_indexed_thumbnail_uses_the_decoded_origin_without_an_image_query(self):
+        request = direct_criteria("줄자 3m")[1][0]
+        item = product("스텐 줄자 3m", image_url=_ASSET, image_status="matched_search",
+                       image_evidence=ProductImageEvidence(source_url=_COUPANG, match_basis="indexed_listing"))
+        client = SearXNGClient(Settings())
+        images = ProductImages(client)
+        with (patch.object(client, "image_hits") as search,
+              patch.object(images._assets, "verify", return_value=("loadable", _ASSET, "digest")) as verify):
+            (result,), checks = await images.enrich([item], request, 1, 5)
+        verify.assert_awaited_once_with(_ASSET, _COUPANG)
+        search.assert_not_awaited()
+        self.assertEqual((result.image_url, checks["indexed_verified"]), (_ASSET, 1))
+        self.assertIsNotNone(result.image_evidence.checked_at)
+
+    async def test_legacy_image_requires_exact_listing_and_https_permission(self):
+        request = direct_criteria("줄자 3m")[1][0]
+        detail = "https://itempage3.auction.co.kr/DetailView.aspx?itemno=B1234567"
+        image = "http://image.auction.co.kr/itemimage/fixture.jpg"
+        item = product("스텐 줄자 3m", detail)
+        hits = [hit(item.title, detail.replace("B1234567", "B2345678"), image),
+                hit("스텐 줄자 5m", detail, image), hit(item.title, detail, image)]
+        client = SearXNGClient(Settings())
+        images = ProductImages(client)
+        with (patch.object(client, "image_hits", return_value=(hits, [], False)),
+              patch.object(images._assets, "verify", return_value=("robots_disallowed", None, None)) as verify):
+            (result,), checks = await images.enrich([item], request, 1, 5)
+        verify.assert_awaited_once_with(image.replace("http:", "https:"), detail)
+        self.assertIsNone(result.image_url)
+        self.assertEqual((checks["robots_disallowed"], checks["different_listing"], checks["option_mismatch"]), (1, 1, 1))
+
     async def test_image_engines_follow_the_instance_configuration(self):
         settings = Settings.model_validate({"SEARXNG_BASE_URL": "http://searx.test"})
         client = SearXNGClient(settings)

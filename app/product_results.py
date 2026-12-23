@@ -67,6 +67,7 @@ _URL_TRACKERS = frozenset({"fbclid", "gclid", "dclid", "msclkid", "msockid", "sr
                            "igshid", "ttclid", "twclid", "yclid", "mc_cid", "mc_eid"})
 _URL_SESSION_PARAMS = frozenset({"token", "access_token", "session", "sessionid", "auth", "authorization",
                                  "signature", "x-amz-signature", "csrf_token", "sso_token"})
+_HTML_QUERY_SEPARATOR = re.compile(r"&(?:amp|#38|#x26);(?=[a-z0-9_.-]+=)", re.I)
 _MERCHANT_TRACKERS = {
     "coupang": {"sourcetype", "searchid", "searchrank", "rank", "q", "itemscount", "categoryid", "clickeventid"},
     "gmarket": {"jaehuid", "pos_class_cd", "pos_class_kind", "pos_shop_cd"},
@@ -125,8 +126,15 @@ _QUALIFIER_GROUPS = ("수성 유성", "원홀 투홀", "유선 무선", "천장�
 _COUPANG_CATEGORY = re.compile(r"\s+-\s+(?P<label>[^|]+?)\s*\|\s*쿠팡\s*$")
 
 
+def _query_separators(value: str) -> str:
+    # Some indexes return the HTML attribute verbatim. Decode separators
+    # before validating duplicate IDs; never unquote an encoded option value.
+    path, separator, query = value.partition("?")
+    return path + separator + _HTML_QUERY_SEPARATOR.sub("&", query)
+
+
 def product_url(value: object) -> str | None:
-    url = public_url(value)
+    url = public_url(_query_separators(value)) if isinstance(value, str) else None
     if not url or len(url) > 2_500:
         return None
     parts = urlsplit(url)
@@ -162,13 +170,13 @@ def product_gateway(value: object) -> bool:
 
 
 def normalized_purchase_url(url: str) -> str:
-    parts = urlsplit(url)
+    parts = urlsplit(_query_separators(url))
     merchant = merchant_for_host(parts.hostname or "")
     tracking = _URL_TRACKERS | _URL_SESSION_PARAMS | _MERCHANT_TRACKERS.get(merchant, set())
     kept = []
     for pair in parts.query.split("&"):
         key = unquote_plus(pair.partition("=")[0]).casefold()
-        if key and not key.startswith("utm_") and key not in tracking:
+        if key in _DETAIL_PARAMS or key in _VARIANT_KEYS or (key and not key.startswith("utm_") and key not in tracking):
             kept.append(pair)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(kept), parts.fragment))
 

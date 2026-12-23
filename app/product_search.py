@@ -66,6 +66,16 @@ def _enough_details(merchants: set[str]) -> bool:
     return len(merchants) >= 3 and len(merchants & set(MAIN_MARKETPLACES)) >= 2
 
 
+def _include_preview(details: list[ProductResult], visible: int) -> None:
+    """Keep one equally relevant illustrated listing inside the check/display limit."""
+    if len(details) <= visible or any(item.image_url for item in details[:visible]):
+        return
+    for index, item in enumerate(details[visible:], visible):
+        if item.image_url and item.specification_match != "unconfirmed":
+            details.insert(visible - 1, details.pop(index))
+            return
+
+
 class ProductProvider(Protocol):
     @property
     def enabled(self) -> bool: ...
@@ -116,7 +126,14 @@ class SearXNGProductProvider:
                 await lookup(probe)
                 if not attempts or _index_unavailable(attempts[-1]):
                     break
-                if any(item.product_url and item.specification_match != "unconfirmed" for item in results):
+                matched = [item for item in results if item.product_url and item.specification_match != "unconfirmed"]
+                if matched:
+                    # Some indexes provide titles only. One unused index may supply
+                    # a thumbnail together with its own, independently ranked listing.
+                    extra = tuple(engine for engine in _INDEX_ENGINES if engine not in probe.engines)
+                    if (extra and search_images and self._images and not any(item.image_url for item in matched)
+                            and index_deadline - monotonic() >= 4):
+                        await lookup(replace(probe, terms=request.terms, engines=extra))
                     break
             else:
                 # Some engines ignore path restrictions. Change the index or
@@ -150,6 +167,11 @@ class SearXNGProductProvider:
         image_checks: dict[str, int] = {}
         if stores_with_details:
             details = [item for item in ordered if item.product_url is not None]
+            visible = self._client.settings.product_search_max_results
+            promote_preview = (request.merchant and search_images and self._images and not request.price_order
+                               and request.minimum_price is None and request.maximum_price is None)
+            if promote_preview:
+                _include_preview(details, visible)
             if self._pages and (page_budget := min(3.5, deadline - monotonic() - min(.03, timeout / 5))) >= .25:
                 details, checked = await self._pages.enrich(
                     details, request, page_budget, self._client.settings.product_search_max_results,
@@ -163,6 +185,8 @@ class SearXNGProductProvider:
                 item for item in ordered if item.product_url is None
             ]
             if details and search_images and self._images:
+                if promote_preview:
+                    _include_preview(ordered, visible)
                 budget = min(5.0, deadline - monotonic() - min(.1, timeout / 4))
                 if budget >= .2:
                     ordered, image_checks = await self._images.enrich(
@@ -463,10 +487,20 @@ class ProductSearchService:
                 title = product_search_title(item.title)
                 terms = validate_public_query(title[:MAX_QUERY_LENGTH])
             except ApiError:
-                continue
+                # A private or malformed index title must never reach a search URL.
+                target = next((t for t in targets if item.id in ids.get(t.query, ())), None)
+                if target is None:
+                    continue
+                terms = title = target.request.terms
             url = merchant_search_url(item.merchant_id, terms)
             if url:
-                products[index] = item.model_copy(update={"fallback_search_url": url})
+                # A robots-only result says nothing about browser access. Keep that
+                # secondary action, but suppress a detail page known to reject requests.
+                hide = (item.link_status == "access_restricted" and item.link_evidence
+                        and item.link_evidence.reason in {"page_access_denied", "access_denied", "rate_limited", "host_backoff"})
+                products[index] = item.model_copy(update={
+                    "fallback_search_url": url, "product_url": None if hide else item.product_url,
+                })
                 links.setdefault(url, MerchantSearchLink(merchant_id=item.merchant_id, merchant=item.merchant,
                                                          url=url, product_id=item.id, product_title=title))
         checked: Counter[str] = Counter()
@@ -497,7 +531,7 @@ def purchase_answer(metadata: ProductSearchMetadata, *, cards: bool = False) -> 
               if restricted else "")
     if any(item.link_status in {"access_restricted", "unverified", "removed_or_discontinued"}
            and item.fallback_search_url for item in metadata.products):
-        notice = " ".join(filter(None, (notice, "해당 상품명으로 찾을 수 있는 판매처 공식 검색 링크를 제공했습니다.")))
+        notice = " ".join(filter(None, (notice, "상품명으로 검색하는 판매처 공식 검색 링크를 먼저 이용해 주세요.")))
     pricing = ""
     if metadata.product_price_order:
         pricing = ("비교할 수 있는 표시 가격을 낮은 순서로 정리했습니다. 배송비와 옵션별 가격은 판매처에서 확인해야 합니다."

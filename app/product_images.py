@@ -20,6 +20,7 @@ from app.search_results import clean_text, url_key
 from app.searxng import SearXNGClient
 
 _IMAGE_ENGINES = ("naver images", "bing images", "google cse images")
+_RESTRICTED = {"robots_access_denied", "robots_disallowed", "robots_unavailable", "asset_access_denied"}
 _PACK_SIZE = re.compile(r"(?<![\d.])(\d{1,4})\s*(개(?:입)?|장|본|박스|세트|ea\b|p\b)", re.I)
 _COLOR = re.compile(r"오프화이트|화이트|흰색|백색|아이보리|검정색?|블랙|그레이|회색|실버|은색|골드|금색|"
                     r"무광|유광|주광색|주백색|전구색", re.I)
@@ -95,9 +96,25 @@ class ImageMatch:
     evidence: ProductImageEvidence
 
 
-def _image_match(item: ProductResult, request: ProductCriteria, raw: object) -> ImageMatch | None:
+def _asset_candidate(value: object, source: str) -> str | None:
+    # An old index may contain an HTTP CDN URL. Only the same HTTPS host and
+    # path can enter the robots, DNS, MIME and raster checks. Never fetch HTTP.
+    if isinstance(value, str) and value.startswith("http://"):
+        if not product_url(value) or urlsplit(value).port is not None:
+            return None
+        value = "https://" + value[7:]
+    return approved_image_asset(value, source)
+
+
+def _image_match(
+    item: ProductResult, request: ProductCriteria, raw: object, checks: Counter[str] | None = None,
+) -> ImageMatch | None:
+    def reject(reason: str) -> None:
+        if checks is not None:
+            checks[reason] += 1
+
     if not isinstance(raw, dict):
-        return None
+        return reject("invalid_hit")
     source = None
     for field in ("source_url", "page_url", "context_url", "url", "source"):
         if url := product_url(raw.get(field)):
@@ -107,36 +124,41 @@ def _image_match(item: ProductResult, request: ProductCriteria, raw: object) -> 
                 source = url
                 break
     if not source:
-        return None
+        return reject("no_detail_source")
     host = urlsplit(source).hostname or ""
+    same_listing = product_detail_key(source) == product_detail_key(item.source_url)
+    brand = manufacturer_for_host(host)
+    if not same_listing and not brand:
+        return reject("different_listing")
     title = clean_text(raw.get("title"), 230)
-    if not matches_product(title, request) or _conflicting_options(item, title, request):
-        return None
-    candidate = next((image for field in ("img_src", "image_url", "image_src", "rawImageUrl", "image",
-                                           "thumbnail_src", "thumbnail_url", "thumbnail")
-                      if (image := approved_image_asset(raw.get(field), source))), None)
-    if not candidate or image_key(candidate) == url_key(source):
-        return None
+    if not matches_product(title, request):
+        return reject("product_mismatch")
+    if _conflicting_options(item, title, request):
+        return reject("option_mismatch")
 
     status: ProductImageStatus = "matched_search"
-    if product_detail_key(source) == product_detail_key(item.source_url):
+    if same_listing:
         expected, returned = product_variants(item.source_url), product_variants(source)
         if any(returned.get(key) != value for key, value in expected.items()):
-            return None
-        if (returned and not expected
+            return reject("variant_mismatch")
+        if (returned != expected
                 and product_search_title(item.title).casefold() != product_search_title(title).casefold()):
-            return None
+            return reject("variant_mismatch")
         basis = "same_product_url" if url_key(source) == url_key(item.source_url) else "same_listing_id"
     else:
-        brand = manufacturer_for_host(host)
         _, eligible, confirmed = matching_specs(_item_specs(item, request), title)
         if (not brand or not indexed_brand_matches(brand, f"{item.brand or ''} {item.title}")
                 or not (product_model_codes(item.title) & product_model_codes(title)) or not eligible or not confirmed
                 or _pack_sizes(item.title) != _pack_sizes(title)
                 or _colors(item.title) != _colors(title)):
-            return None
+            return reject("manufacturer_mismatch")
         basis = "official_brand_model"
         status = "manufacturer_official"
+    candidate = next((image for field in ("img_src", "image_url", "image_src", "rawImageUrl", "image",
+                                           "thumbnail_src", "thumbnail_url", "thumbnail")
+                      if (image := _asset_candidate(raw.get(field), source))), None)
+    if not candidate or image_key(candidate) == url_key(source):
+        return reject("ineligible_asset")
     return ImageMatch(candidate, status, ProductImageEvidence(
         source_url=_source_reference(source), match_basis=basis, engine=clean_text(raw.get("engine"), 80) or None,
     ))
@@ -175,20 +197,34 @@ class ProductImages:
         items = distinct_product_images(items)
         checks: Counter[str] = Counter()
         limit = self._client.settings.product_image_max_queries
-        selected = [i for i, item in enumerate(items[:visible])
-                    if item.link_type == "product_page" and not item.image_url
-                    and item.link_status != "removed_or_discontinued"
-                    and (not item.link_evidence or item.link_evidence.reason not in {"different_product", "missing_product_page"})][:limit]
+        selected = []
+        for i, item in enumerate(items[:visible]):
+            if (item.link_type != "product_page" or item.link_status == "removed_or_discontinued"
+                    or (item.link_evidence and item.link_evidence.reason in {"different_product", "missing_product_page"})):
+                continue
+            if item.image_url and not (item.image_evidence and item.image_evidence.match_basis == "indexed_listing"
+                                       and not item.image_evidence.checked_at):
+                continue
+            selected.append(i)
+            if len(selected) == limit:
+                break
         if not selected:
             return items, {}
         started = monotonic()
         deadline = started + budget
-        try:
-            async with asyncio.timeout(min(.5, budget / 2)):
-                engines = await self._client.enabled_image_engines(_IMAGE_ENGINES)
-        except TimeoutError:
-            engines = ()
+        engines = ()
+        if any(not items[i].image_url for i in selected):
+            try:
+                async with asyncio.timeout(min(.5, budget / 2)):
+                    engines = await self._client.enabled_image_engines(_IMAGE_ENGINES)
+            except TimeoutError:
+                pass
         tasks = {asyncio.create_task(self._find(items[index], request, deadline, checks, engines)): index for index in selected}
+        for index in selected:
+            if items[index].image_url:
+                items[index] = items[index].model_copy(update={
+                    "image_url": None, "image_status": "unverified", "image_evidence": None,
+                })
         try:
             done, pending = await asyncio.wait(tasks, timeout=max(0, deadline - monotonic()))
             if pending:
@@ -219,7 +255,8 @@ class ProductImages:
         except ApiError:
             checks["invalid_public_query"] += 1
             return None, None
-        key = (product_detail_key(item.source_url), tuple(sorted(product_variants(item.source_url).items())), query)
+        key = (product_detail_key(item.source_url), tuple(sorted(product_variants(item.source_url).items())),
+               item.image_url, query)
         if (cached := self._cache.get(key)) and cached[0] > monotonic():
             self._cache.move_to_end(key)
             checks["cached"] += 1
@@ -232,6 +269,16 @@ class ProductImages:
                 self._cache.popitem(last=False)
             return match, digest
 
+        restricted_hosts = set()
+        if item.image_url and item.image_evidence:
+            code, direct, digest = await self._assets.verify(item.image_url, item.source_url)
+            if direct and digest:
+                checks["indexed_verified"] += 1
+                evidence = item.image_evidence.model_copy(update={"checked_at": datetime.now(timezone.utc)})
+                return remember(ImageMatch(direct, item.image_status, evidence), digest, 600)
+            checks[code] += 1
+            if code in _RESTRICTED and (origin := approved_image_asset(item.image_url, item.source_url)):
+                restricted_hosts.add(urlsplit(origin).hostname)
         remaining = deadline - monotonic()
         if remaining < .15:
             checks["budget_exhausted"] += 1
@@ -245,8 +292,9 @@ class ProductImages:
         if failed:
             checks["engine_failure"] += 1
         matches = {}
+        checks["image_hits"] += len(hits)
         for hit in hits:
-            if match := _image_match(item, request, hit):
+            if match := _image_match(item, request, hit, checks):
                 matches.setdefault(image_key(match.url), match)
         if not matches:
             checks["no_product_match"] += 1
@@ -254,7 +302,6 @@ class ProductImages:
         ordered = sorted(matches.values(), key=lambda match: (
             {"same_product_url": 0, "same_listing_id": 1, "official_brand_model": 2}[match.evidence.match_basis],
         ))
-        restricted_hosts = set()
         for match in ordered[:3]:
             host = urlsplit(match.url).hostname
             if host in restricted_hosts:
@@ -264,6 +311,6 @@ class ProductImages:
                 evidence = match.evidence.model_copy(update={"checked_at": datetime.now(timezone.utc)})
                 return remember(replace(match, url=url, evidence=evidence), digest, 600)
             checks[code] += 1
-            if code in {"robots_access_denied", "robots_disallowed", "robots_unavailable", "asset_access_denied"}:
+            if code in _RESTRICTED:
                 restricted_hosts.add(host)
         return remember(None, None, 60)

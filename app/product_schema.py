@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
 from app.tool_schema import SearchEngineFailure
 
@@ -58,6 +58,18 @@ class ProductResult(BaseModel):
     metadata_source_url: str | None = None
     metadata_checked_at: datetime | None = None
     link_type: Literal["product_page", "search_page", "comparison_page"]
+
+    @computed_field
+    @property
+    def preferred_url(self) -> str | None:
+        """The main card action. source_url is evidence, not a fallback purchase link."""
+        if self.link_type != "product_page":
+            return self.source_url
+        if self.link_status in {"access_restricted", "removed_or_discontinued"}:
+            return self.fallback_search_url
+        if self.link_status == "verified":
+            return self.product_url
+        return self.fallback_search_url or self.product_url
 
 
 class ProductGroup(BaseModel):

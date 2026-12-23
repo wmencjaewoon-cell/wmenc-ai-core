@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -483,7 +483,42 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["link_status"], "access_restricted")
         self.assertEqual(fallback["product_title"], "PVC 샤워기 호스 1.5m")
         self.assertEqual(item["fallback_search_url"], fallback["url"])
+        self.assertEqual(item["preferred_url"], fallback["url"])
         self.assertFalse(self.models)
+
+    async def test_robots_restriction_prefers_search_but_preserves_auction_browser_option(self):
+        url = "https://itempage3.auction.co.kr/DetailView.aspx?itemno=B1234567&optNo=81"
+        self.custom = [hit(url.replace("&", "&amp;") + "&amp;frm3=engine", "스텐 줄자 3m - 옥션")]
+        pages = PublicProductPages()
+        with (patch.object(app.state.settings, "product_search_timeout", 1.0),
+              patch.object(app.state.products._provider, "_pages", pages),
+              patch.object(pages, "_get", return_value=(403, None)) as fetch):
+            data = (await self.direct("옥션에서 줄자 3m 찾아줘")).raise_for_status().json()
+        item, = data["results"]
+        self.assertEqual(item["product_url"], url)
+        self.assertEqual(item["source_url"], url)
+        self.assertEqual(item["preferred_url"], item["fallback_search_url"])
+        self.assertTrue(item["preferred_url"].startswith("https://browse.auction.co.kr/search?"))
+        self.assertEqual(item["link_evidence"]["reason"], "robots_access_denied")
+        fetch.assert_awaited_once_with("https://itempage3.auction.co.kr/robots.txt", 65536)
+
+    async def test_illustrated_listing_uses_its_own_id_and_preserves_price_order(self):
+        base = "https://www.coupang.com/vp/products/"
+        asset = "https://thumbnail.coupangcdn.com/image/fixture.jpg"
+        self.custom = lambda query: [
+            hit(base + str(i), "스텐 줄자 3m", f"판매가 {i}원") for i in range(1000, 1005)
+        ] + [hit(base + "1005", "다른 스텐 줄자 3m", thumbnail=asset)]
+        provider = app.state.products._provider
+        with (patch.object(app.state.settings, "product_search_timeout", 6),
+              patch.object(provider, "_images") as images):
+            async def passthrough(items, *_):
+                return items, {}
+            images.enrich = AsyncMock(side_effect=passthrough)
+            normal = (await self.chat("쿠팡에서 줄자 3m 찾아줘")).json()["products"]
+            cheap = (await self.chat("쿠팡에서 저렴한 줄자 3m 찾아줘")).json()["products"]
+        pictured, = [p for p in normal if p["image_url"]]
+        self.assertEqual((pictured["product_url"], pictured["image_url"]), (base + "1005", asset))
+        self.assertEqual([p["price"] for p in cheap], list(range(1000, 1005)))
 
     async def test_detail_scopes_find_alphanumeric_and_mobile_offers_without_counting_store_links(self):
         def listings(query):

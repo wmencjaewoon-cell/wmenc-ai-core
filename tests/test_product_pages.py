@@ -144,6 +144,41 @@ class ProductPageTests(unittest.IsolatedAsyncioTestCase):
     def test_server_checks_the_cleaned_market_url_with_the_exact_option(self):
         clean = "https://www.coupang.com/vp/products/123456?itemId=5432&vendorItemId=8765&optionId=AA%2D27"
         self.assertEqual(_metadata_url(clean + "&utm_source=engine&token=stub"), clean)
+        escaped = clean.replace("&", "&amp;") + "&#38;sourceType=srp"
+        self.assertEqual(_metadata_url(escaped), clean)
+        self.assertIsNone(_metadata_url(escaped + "&amp;itemId=9999"))
+        self.assertIsNone(_metadata_url(escaped + "&amp;redirect=private"))
+
+    def test_denial_markup_overrides_stale_product_metadata_but_ignores_javascript(self):
+        valid = document(price=25000, priceCurrency="KRW")
+        for markup in (
+            "<p>요청하신 페<span>이지</span>의 사&#8203;용&nbsp;권한이 없습니<span>다.</span></p>",
+            '<meta property="og:title" content="이 페이지에 대한 접근 권한이 없습니다.">',
+            "<h2>해당 페이지에 접근할 수 없습니다.</h2>",
+            "<title>403 Forbidden</title>",
+        ):
+            self.assertEqual(_metadata(markup + valid, _URL, candidate(), self.criteria), ("access_denied", None))
+        js = "<script>var error='요청하신 페이지의 사용권한이 없습니다.'</script>"
+        self.assertEqual(_metadata(js + valid, _URL, candidate(), self.criteria)[0], "verified")
+
+    def test_image_metadata_falls_back_only_on_the_matching_product(self):
+        html = (f'<meta property="og:url" content="{_URL}"><meta property="og:title" content="욕실 환풍기 C2">'
+                f'<meta property="og:type" content="product"><meta name="twitter:image" content="{_IMAGE}">')
+        _, item = _metadata(html, _URL, candidate(), self.criteria)
+        self.assertEqual(item.image_url, _IMAGE)
+        self.assertIsNone(_metadata(html.replace("/88/", "/89/"), _URL, candidate(), self.criteria)[1])
+        fallback = document().replace('"/assets/fan.jpg"', '{"contentUrl":"javascript:bad","url":"/assets/fan.jpg"}')
+        self.assertEqual(_metadata(fallback, _URL, candidate(), self.criteria)[1].image_url, _IMAGE)
+
+    async def test_direct_http_denial_removes_detail_action_and_preserves_evidence(self):
+        for status in (401, 403, 429):
+            pages = PublicProductPages()
+            with patch.object(pages, "_get", new=AsyncMock(side_effect=[(200, _RULES), (status, None)])):
+                (item,), _ = await pages.enrich([candidate()], self.criteria, 1, 5)
+            self.assertEqual((item.link_status, item.link_evidence.http_status), ("access_restricted", status))
+            self.assertEqual(item.source_url, _URL)
+            self.assertIsNone(item.product_url)
+            self.assertIsNone(item.preferred_url)
 
     async def test_http_200_access_denial_is_not_reported_as_a_product_page(self):
         html = ("<html><title>쇼핑몰</title><body><p>요청하신 페이지의 사용권한이 없습니다.</p>"

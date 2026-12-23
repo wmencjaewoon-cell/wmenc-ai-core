@@ -30,12 +30,17 @@ _PAGE_HOSTS = frozenset().union(*MARKET_DETAIL_HOSTS.values(), {
     "himpelshop.com", "www.himpelshop.com", "www.chulmin.co.kr", "www.tile.or.kr", "m.mall.iroyalbath.com",
 })
 _PREVIEW_DENIED = re.compile(r"\b(?:nosnippet|noai|noimageindex)\b", re.I)
-_CHALLENGE = re.compile(r"(?:verify (?:that )?you are human|access denied|captcha(?: verification)?|attention required)", re.I)
+_CHALLENGE = re.compile(r"(?:verify (?:that )?you are human|(?:access|permission) denied|captcha(?: verification)?|"
+                        r"attention required|\b403\s+forbidden\b|접근\s*(?:제한|거부)|권한\s*(?:오류|이\s*없))", re.I)
 _DENIAL_MESSAGE = re.compile(
-    r"(?:요청하신|요청한|해당|이)\s*페이지(?:에|의)?\s*(?:접근할|접속할|사용할|접근|접속|사용)?\s*권한이\s*없"
+    r"(?:요청하신|요청한|해당|이)\s*페이지(?:에(?:\s*대한)?|의)?\s*"
+    r"(?:(?:(?:접근|접속|사용|이용)(?:할)?\s*)?권한(?:이|은)?\s*없|(?:접근|접속|사용|이용)할\s*수\s*없)"
+    r"|(?:접근|접속|사용|이용)\s*권한이\s*없습니다|(?:접근|접속)이\s*(?:제한|차단)되었"
     r"|(?:보안\s*문자|자동\s*입력\s*방지)\s*(?:확인|인증)"
     r"|\baccess denied\b|you (?:do not|don't) have permission to access|verify (?:that )?you are human", re.I,
 )
+
+
 _ENDED = re.compile(
     r"(?:판매가?\s*(?:종료|중지)된|삭제된|존재하지\s*않는|등록되지\s*않은)\s*상품(?:입니다|입니다\.)"
     r"|해당\s*상품(?:은|이)\s*(?:판매\s*(?:종료|중지)|삭제)\s*(?:되었|됐|된)", re.I,
@@ -92,6 +97,14 @@ class _ProductHTML(HTMLParser):
             self._ignored -= 1
 
 
+def _access_denied(page: _ProductHTML) -> bool:
+    heading = " ".join([*page.title, page.meta.get("og:title", ""), page.meta.get("twitter:title", "")])
+    shown = " ".join([heading, *page.visible])
+    # Inline tags, non-breaking spaces and zero-width characters can split Korean words.
+    compact = re.sub(r"[\s\u200b-\u200d\ufeff]+", "", shown)
+    return bool(_CHALLENGE.search(heading) or _DENIAL_MESSAGE.search(shown) or _DENIAL_MESSAGE.search(compact))
+
+
 def _entities(value: object, depth: int = 0) -> list[dict]:
     if depth >= 5:
         return []
@@ -136,12 +149,15 @@ def _discontinued(offers: object) -> bool:
 
 def _page_image(product: dict, og: dict[str, str], url: str) -> str | None:
     images = product.get("image")
-    candidates = [*(images[:8] if isinstance(images, list) else [images]), og.get("og:image:secure_url"), og.get("og:image")]
+    candidates = [*(images[:8] if isinstance(images, list) else [images]),
+                  og.get("og:image:secure_url"), og.get("og:image"), og.get("og:image:url")]
+    if _og_identifies_product(og, url) and (not og.get("twitter:title") or og["twitter:title"] == og.get("og:title")):
+        candidates.extend((og.get("twitter:image"), og.get("twitter:image:src")))
     for value in candidates:
-        if isinstance(value, dict):
-            value = value.get("contentUrl") or value.get("url") or value.get("@id")
-        if isinstance(value, str) and (image := product_image(urljoin(url, value))):
-            return image
+        fields = (value.get("contentUrl"), value.get("url"), value.get("@id")) if isinstance(value, dict) else (value,)
+        for field in fields:
+            if isinstance(field, str) and (image := product_image(urljoin(url, field))):
+                return image
     return None
 
 
@@ -176,9 +192,10 @@ def _metadata(
 ) -> tuple[str, ProductResult | None]:
     parser = _ProductHTML()
     parser.feed(html)
+    parser.close()
     page_title = " ".join(parser.title)
     shown = " ".join(parser.visible)
-    if _CHALLENGE.search(page_title) or _DENIAL_MESSAGE.search(shown):
+    if _access_denied(parser):
         return "access_denied", None
     if _PREVIEW_DENIED.search(parser.meta.get("robots", "")):
         return "preview_denied", None
@@ -365,7 +382,7 @@ class PublicProductPages:
                 }.get(status, "redirect" if 300 <= status < 400 else "metadata_http_error")
                 if reason in {"access_denied", "rate_limited"}:
                     self._backoff[host] = (monotonic() + 600, reason)
-                    return reason, _with_link_evidence(item, "access_restricted", reason, http=status)
+                    return reason, _with_link_evidence(item, "access_restricted", reason, http=status, hide_detail=True)
                 if status in {404, 410}:
                     link_status = "removed_or_discontinued" if status == 410 else "unverified"
                     return reason, _with_link_evidence(item, link_status, reason, http=status, hide_detail=True)
