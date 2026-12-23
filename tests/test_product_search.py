@@ -484,7 +484,25 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback["product_title"], "PVC 샤워기 호스 1.5m")
         self.assertEqual(item["fallback_search_url"], fallback["url"])
         self.assertEqual(item["preferred_url"], fallback["url"])
+        self.assertIn("공식 검색 링크도 열리지 않으면", done["display_answer"])
+        self.assertIn("`샤워기 호스`", done["display_answer"])
         self.assertFalse(self.models)
+
+    async def test_restricted_links_offer_one_copyable_search_with_the_users_specification(self):
+        self.custom = [hit(f"https://www.coupang.com/vp/products/{number}", title)
+                       for number, title in ((123450, "스텐 샤워호스 200cm"), (123451, "PVC 샤워기 호스 2m"))]
+        pages = PublicProductPages()
+        with (patch.object(app.state.settings, "product_search_timeout", 1.0),
+              patch.object(app.state.products._provider, "_pages", pages),
+              patch.object(pages, "_get", return_value=(403, None)) as fetch):
+            data = (await self.chat("쿠팡에서 샤워기 호스 2m 찾아줘")).json()
+        self.assertEqual(len(data["products"]), 2)
+        for field in ("answer", "display_answer"):
+            guidance = data[field].split("공식 상품 검색 페이지")[0]
+            self.assertEqual(guidance.count("`샤워기 호스 2m`"), 1)
+            self.assertNotIn("먼저 이용", guidance)
+            self.assertNotIn("200cm", guidance)
+        fetch.assert_awaited_once_with("https://www.coupang.com/robots.txt", 65536)
 
     async def test_robots_restriction_prefers_search_but_preserves_auction_browser_option(self):
         url = "https://itempage3.auction.co.kr/DetailView.aspx?itemno=B1234567&optNo=81"

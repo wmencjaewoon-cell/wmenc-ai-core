@@ -526,12 +526,20 @@ def purchase_answer(metadata: ProductSearchMetadata, *, cards: bool = False) -> 
         label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
         links.append(f"- [{label}]({link.url})")
     fallback = "\n\n공식 상품 검색 페이지\n" + "\n".join(links) if links else ""
-    restricted = list(dict.fromkeys(item.merchant for item in metadata.products if item.link_status == "access_restricted"))
-    notice = (f"{', '.join(restricted)}의 상세 페이지는 판매처 접근 정책으로 Core에서 확인이 제한됐습니다."
-              if restricted else "")
-    if any(item.link_status in {"access_restricted", "unverified", "removed_or_discontinued"}
-           and item.fallback_search_url for item in metadata.products):
-        notice = " ".join(filter(None, (notice, "상품명으로 검색하는 판매처 공식 검색 링크를 먼저 이용해 주세요.")))
+    restricted = {item.id: item.merchant for item in metadata.products if item.link_status == "access_restricted"}
+    notice = ""
+    if restricted:
+        stores = ", ".join(dict.fromkeys(restricted.values()))
+        # Use the validated shopping terms, never the index title, URL or raw chat message.
+        terms = dict.fromkeys(group.query.removesuffix(" 구매") for group in metadata.product_groups
+                              if any(pid in restricted for pid in group.product_ids))
+        keywords = ", ".join(f"`{term}`" for term in terms if term and "`" not in term) or "카드의 상품명"
+        notice = (f"Core에서 {stores} 상세 페이지를 확인하지 못했습니다. "
+                  "공식 검색 링크도 열리지 않으면 아래 검색어를 복사해 판매처 앱이나 홈페이지에서 직접 검색해 보세요."
+                  f"\n\n{keywords}")
+    elif any(item.link_status in {"unverified", "removed_or_discontinued"} and item.fallback_search_url
+             for item in metadata.products):
+        notice = "상품명으로 검색하는 판매처 공식 검색 링크를 이용할 수 있습니다."
     pricing = ""
     if metadata.product_price_order:
         pricing = ("비교할 수 있는 표시 가격을 낮은 순서로 정리했습니다. 배송비와 옵션별 가격은 판매처에서 확인해야 합니다."
