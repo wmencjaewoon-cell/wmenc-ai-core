@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -17,7 +18,7 @@ from app.errors import ApiError
 from app.ollama import OllamaClient
 from app.product_catalog import part_purchase_condition, product_kind
 from app.repair_followup import SelectedOption, issue_clarification
-from app.repair_prompt import REPAIR_SYSTEM_PROMPT
+from app.repair_prompt import ASSESSMENT_SYSTEM_PROMPT, REPAIR_SYSTEM_PROMPT
 from app.repair_safety import (
     HAZARD_NOTICES, WATER_REPLACEMENT_STOP, compact, contradictory_location, detect_hazards, eligible_scope,
     guide_validation_error, mentions_local_scope, protect_water_steps, public_text, unsafe_electrical_instruction,
@@ -125,6 +126,16 @@ class RepairContext:
         return bool(_CABINET_HINGE.search(self.latest_report) and "교체" in self.latest_report
                     and not _HINGE_IDENTIFIED.search(" ".join(self.user_turns[-3:])))
 
+    @property
+    def request_guide(self) -> bool:
+        if self.hazards or self.needs_hinge_details:
+            return False
+        if self.selection is None:
+            return self.question.intent == "repair"
+        # A choice is evidence, not permission to work on an arbitrary target.
+        known = " ".join(self.observations or [self.latest_report])
+        return self.selection.value != "unknown" and mentions_local_scope(known)
+
 
 @dataclass(slots=True)
 class RepairCompletion:
@@ -201,14 +212,31 @@ async def complete_repair(
         if result.professional_checks:
             result.service_search = diagnosis_service_terms(context.latest_report, None, []) or ["조명 수리"]
         return RepairCompletion(model, "observed_symptom", result, _render_answer(result, "", {}))
+    deadline = asyncio.get_running_loop().time() + ollama.settings.ollama_chat_timeout
     reason = "error"
     try:
         model, reason, draft = await _generate_draft(ollama, context, evidence)
         result = _validate_repair(draft, context, search, images, excerpts)
     except ApiError as error:
-        if not context.hazards:
+        if context.hazards:
+            result = _hazard_result(context, context.hazards, unavailable=True)
+        elif (error.detail.code in {"repair_analysis_invalid", "repair_analysis_truncated"}
+              and context.question.intent == "symptom" and context.selection is None
+              and insufficient(context.latest_report)):
+            # Never decode a partial draft or retry it as a repair procedure.
+            # Only an independently validated observation question can be used.
+            result = _validate_repair(
+                RepairDraft(issue_area="미확인", risk_level="unknown", difficulty="unknown",
+                            recommended_action="needs_more_info"),
+                context, search, images, excerpts,
+            )
+            if not result.clarification:
+                raise
+            result.analysis_status = "limited"
+            result.limitations = ["모델의 진단 결과를 확인하지 못해 이미 관찰한 증상만 추가로 확인합니다."]
+            reason = "observed_symptom"
+        else:
             raise
-        result = _hazard_result(context, context.hazards, unavailable=True)
         result.validation_failure_codes.append(error.detail.code)
     else:
         known = " ".join(context.observations or [context.latest_report])
@@ -216,12 +244,16 @@ async def complete_repair(
                 and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex" and not context.selection
                 and (eligible_scope(draft.guide, known) if draft.guide else mentions_local_scope(known))):
             try:
-                retry_model, retry_reason, corrected = await _generate_draft(ollama, context, evidence, correction=True)
+                # A correction shares the first request's deadline.
+                async with asyncio.timeout_at(deadline):
+                    retry_model, retry_reason, corrected = await _generate_draft(ollama, context, evidence, correction=True)
                 revised = _validate_repair(corrected, context, search, images, excerpts)
                 if revised.recommended_action == "self_repair" or revised.hazards:
                     model, reason, result = retry_model, retry_reason, revised
                 else:
                     result.validation_failure_codes = list(dict.fromkeys([*result.validation_failure_codes, *revised.validation_failure_codes]))
+            except TimeoutError:
+                result.validation_failure_codes.append("ollama_timeout")
             except ApiError as error:
                 result.validation_failure_codes.append(error.detail.code)
     if result.validation_failure_codes:
@@ -241,7 +273,9 @@ async def complete_repair(
 async def _generate_draft(
     ollama: OllamaClient, context: RepairContext, evidence: str, *, correction: bool = False,
 ) -> tuple[str, str | None, RepairDraft]:
-    prompt = REPAIR_SYSTEM_PROMPT
+    prompt = REPAIR_SYSTEM_PROMPT if context.request_guide else ASSESSMENT_SYSTEM_PROMPT
+    # A signed answer may enable a full guide even though the turn is a symptom.
+    num_predict = 850 if context.hazards else 1750 if context.request_guide else 1200
     if correction:
         prompt += (
             "\n검증 재시도입니다. 직접 수리 조건을 벗어나는 경우 complex입니다. "
@@ -255,14 +289,19 @@ async def _generate_draft(
     response = await ollama.structured(
         _repair_messages(context, evidence), system_prompt=prompt, temperature=0.15 if correction else 0.0,
         repeat_penalty=1.13, output_format=_RETRY_SCHEMA if correction else _response_schema(context),
-        num_predict=850 if context.hazards else 1750 if context.question.intent == "repair" else 1200,
-        system_context=context.system_context,
+        num_predict=num_predict, think=False, system_context=context.system_context,
     )
+    reason = response.done_reason if response.done_reason in {"stop", "length", "max_tokens"} else "other"
+    logger.info("chat_repair_model num_ctx=%d num_predict=%d input_tokens=%s output_tokens=%s done_reason=%s",
+                ollama.settings.ollama_num_ctx, num_predict, response.prompt_eval_count, response.eval_count, reason)
     if response.done_reason in {"length", "max_tokens"}:
         raise ApiError(502, "repair_analysis_truncated", "A/S 분석이 생성 상한에서 중단됐습니다.")
     try:
         return response.model, response.done_reason, RepairDraft.model_validate_json(response.message.content)
     except ValidationError as exc:
+        issue = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        field = next((key for key in issue["loc"] if key in RepairDraft.model_fields), None)
+        logger.info("chat_repair_rejected code=repair_analysis_invalid field=%s schema_issue=%s", field, issue["type"])
         raise ApiError(502, "repair_analysis_invalid", "A/S 분석 응답을 검증하지 못했습니다.") from exc
 
 
@@ -270,7 +309,7 @@ def _repair_messages(context: RepairContext, evidence: str) -> ChatRequest:
     facts = {
         "recent_user_reports": [normalize_query(turn)[:360] for turn in context.user_turns[-4:]],
         "latest_report": context.latest_report[:400],
-        "request": "repair_method" if context.question.intent == "repair" or context.selection else "symptom_assessment",
+        "request": "repair_method" if context.request_guide else "symptom_assessment",
         "hazards_detected_by_server": list(context.hazards),
         "location_already_reported": bool(_STATED_LOCATION.search(context.latest_report)),
         "timing_already_reported": bool(_STATED_TIME.search(context.latest_report)),
@@ -279,7 +318,7 @@ def _repair_messages(context: RepairContext, evidence: str) -> ChatRequest:
     hints = [hint for subject, hint in _DOMAIN_HINTS if subject.search(topic)]
     if hints:
         facts["diagnostic_distinctions"] = hints[:2]
-    if context.question.intent == "repair" and _WATER_REPLACEMENT.search(context.latest_report):
+    if context.request_guide and _WATER_REPLACEMENT.search(context.latest_report):
         facts["water_replacement_steps"] = (
             "서버가 급수 차단과 호환 확인, 재급수 후 누수 확인을 제공합니다. "
             "remove 또는 repair에 기존 부품을 어느 위치에서 어떻게 분리하고, 새 부품과 패킹을 어떻게 끼우는지 쓰세요. "
@@ -310,7 +349,7 @@ def _repair_messages(context: RepairContext, evidence: str) -> ChatRequest:
 def _response_schema(context: RepairContext) -> dict:
     if context.hazards:
         return _HAZARD_SCHEMA
-    return _DRAFT_SCHEMA if (context.question.intent == "repair" or context.selection) and not context.needs_hinge_details else _ASSESS_SCHEMA
+    return _DRAFT_SCHEMA if context.request_guide else _ASSESS_SCHEMA
 
 
 def _summary(context: RepairContext, area: str) -> str:
@@ -509,11 +548,10 @@ def _validate_repair(
         result.recommended_action = "complex"
     if (draft.recommended_action == "self_repair" and draft.risk_level == "low" and draft.guide
             and not (context.needs_hinge_details or unknown or invalid or unanswered)):
-        may_offer = context.question.intent == "repair" or context.selection is not None
         known = " ".join(context.observations or [context.latest_report])
         guide = protect_water_steps(draft.guide)
         stop_conditions = [WATER_REPLACEMENT_STOP] if guide is not draft.guide else result.stop_conditions
-        failure = guide_validation_error(guide, known, stop_conditions) if may_offer else "procedure_scope_unconfirmed"
+        failure = guide_validation_error(guide, known, stop_conditions) if context.request_guide else "procedure_scope_unconfirmed"
         if failure is None:
             result.recommended_action = "self_repair"
             result.procedure_status = "validated"

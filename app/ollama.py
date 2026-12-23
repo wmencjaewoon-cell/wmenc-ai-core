@@ -279,8 +279,11 @@ class OllamaClient:
             timeout = timeout or self.settings.ollama_chat_timeout
             if output_format is not None:
                 payload["format"] = output_format
-            if think is not None:
-                payload["think"] = think
+            # Reasoning consumes num_predict before the final message. Keep the
+            # entire budget for JSON, including short search-routing decisions.
+            if think is None:
+                think = self.settings.ollama_think if output_format is None else False
+            payload["think"] = think
             request = self._http.build_request("POST", "api/chat", json=payload)
             deadline = asyncio.get_running_loop().time() + timeout
             if usage is not None:

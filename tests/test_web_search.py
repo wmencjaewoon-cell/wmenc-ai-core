@@ -598,6 +598,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         data = (await self.chat("선택했어요.", history=[{"role": "user", "content": first}],
                                 clarification_answer=choice)).raise_for_status().json()
         self.assertIn("guide", self.ollama_requests[-1]["format"]["properties"])
+        self.assertEqual(self.ollama_requests[-1]["options"]["num_predict"], 1750)
         self.assertEqual(data["repair_result"]["procedure_status"], "validated")
         self.assertTrue(data["repair_result"]["service_search"])
         self.assertTrue(data["repair_result"]["repair_steps"][-1]["completion_check"])
@@ -668,6 +669,65 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("설비", report["clarification"]["question"])
         self.assertEqual(self.search_questions, [])
 
+    async def test_door_symptom_uses_assessment_budget_for_both_models(self):
+        question = "화장실 문이 바닥에 끌리는데 혼자 수리할 수 있어?"
+        for model, stream in (("qwen3.5:35b", True), ("qwen3-vl:8b-instruct", False)):
+            settings = Settings(OLLAMA_MODEL=model, OLLAMA_NUM_CTX=4096)
+            with self.subTest(model=model), patch.object(app.state.ollama, "settings", settings):
+                response = (await self.chat(question, stream=stream, web_search="off")).raise_for_status()
+                done = json.loads(response.text.splitlines()[-1])
+                report = done["repair_result"]
+                self.assertEqual(report["recommended_action"], "needs_more_info")
+                self.assertIn("모서리", report["clarification"]["question"])
+                self.assertFalse(report["repair_steps"])
+                request = self.ollama_requests[-1]
+                self.assertEqual(request["model"], model)
+                self.assertIs(request["think"], False)
+                self.assertFalse(request["stream"])
+                self.assertNotIn("guide", request["format"]["properties"])
+                self.assertEqual(request["options"]["num_ctx"], 4096)
+                self.assertEqual(request["options"]["num_predict"], 1200)
+                card = report["clarification"]
+                option = next(item for item in card["options"] if item["value"] == "handle_side")
+                selection = {"question_id": card["id"], "option_id": option["id"]}
+                reply = await self.chat(option["label"], history=[{"role": "user", "content": question}],
+                                        clarification_answer=selection, web_search="off")
+                self.assertFalse(reply.raise_for_status().json()["repair_result"]["repair_steps"])
+                followup = self.ollama_requests[-1]
+                self.assertNotIn("guide", followup["format"]["properties"])
+                facts = json.loads(followup["messages"][-1]["content"])
+                self.assertEqual(facts["answered_clarification"]["value"], option["value"])
+                self.assertEqual(facts["request"], "symptom_assessment")
+        self.assertEqual(len(self.ollama_requests), 4)
+
+    async def test_thinking_opt_in_only_applies_to_free_text(self):
+        settings = Settings(OLLAMA_MODEL="qwen3.5:35b", OLLAMA_THINK="true")
+        with patch.object(app.state.ollama, "settings", settings):
+            (await self.chat("iPhone 17 Pro Max에는 어떤 칩이 들어가나요?")).raise_for_status()
+            (await self.chat("방문이 바닥에 끌려요.", web_search="off")).raise_for_status()
+        planner, answer, repair = self.ollama_requests
+        self.assertEqual([planner["think"], answer["think"], repair["think"]], [False, True, False])
+
+    async def test_unusable_first_symptom_draft_can_only_produce_a_limited_question(self):
+        for reason, raw, code in (
+            ("length", "", "repair_analysis_truncated"),
+            ("stop", '{"issue_area": "비공개자료", "risk_level": "invalid"}', "repair_analysis_invalid"),
+        ):
+            self.repair_raw, self.repair_done_reason = raw, reason
+            with self.assertLogs("app.as_analysis.text", level="INFO") as logs:
+                reply = (await self.chat("방문이 바닥에 끌려요.", stream=True, web_search="off")).raise_for_status()
+            done = json.loads(reply.text.splitlines()[-1])
+            self.assertEqual(done["type"], "done")
+            report = done["repair_result"]
+            self.assertEqual(report["analysis_status"], "limited")
+            self.assertEqual(report["validation_failure_codes"], [code])
+            self.assertEqual(report["recommended_action"], "needs_more_info")
+            self.assertTrue(report["clarification"]["options"])
+            self.assertFalse(report["possible_causes"] or report["repair_steps"] or report["procedure_status"])
+            self.assertNotIn("비공개자료", reply.text + str(logs.output))
+            self.assertNotIn("방문이 바닥", str(logs.output))
+        self.assertEqual(len(self.ollama_requests), 2)
+
     async def test_invalid_and_truncated_repair_output_do_not_emit_a_delta(self):
         self.repair_raw = '{"recommended_action":"self_repair","unsafe":"분전반을 열어 배선을 연결하세요."'
         for reason, code in (("stop", "repair_analysis_invalid"), ("length", "repair_analysis_truncated")):
@@ -729,6 +789,23 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(done["answer"], "".join(delta["content"] for delta in deltas))
             self.assertEqual(len(self.ollama_requests), 2)
             self.assertNotIn("파이프 절단기", response.text)
+
+    async def test_repair_correction_shares_deadline_and_does_not_publish_unvalidated_steps(self):
+        self.repair_draft = repair_draft(risk_level="low", recommended_action="self_repair")
+        original = app.state.ollama.structured
+
+        async def slow_correction(*args, **kwargs):
+            if self.ollama_requests:
+                await asyncio.sleep(1)
+            return await original(*args, **kwargs)
+
+        with patch.object(app.state.ollama.settings, "ollama_chat_timeout", .05), \
+                patch.object(app.state.ollama, "structured", slow_correction):
+            response = await self.chat("샤워기 호스 교체 방법 알려줘.", web_search="off")
+        report = response.raise_for_status().json()["repair_result"]
+        self.assertIn("ollama_timeout", report["validation_failure_codes"])
+        self.assertEqual(report["procedure_status"], "validation_failed")
+        self.assertFalse(report["repair_steps"])
 
     async def test_regular_chat_and_design_have_null_repair_result(self):
         for question in ("안녕, 너는 누구야?", "모던한 거실 인테리어 사진 보여줘.", "파이썬 코드를 실행하면 안 돼요."):

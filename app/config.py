@@ -22,6 +22,7 @@ class Settings(BaseModel):
     ollama_model: str = Field(
         default="qwen3-vl:8b-instruct", validation_alias="OLLAMA_MODEL"
     )
+    ollama_think: bool = Field(default=False, validation_alias="OLLAMA_THINK")
     ollama_connect_timeout: float = Field(
         default=5.0,
         gt=0,
