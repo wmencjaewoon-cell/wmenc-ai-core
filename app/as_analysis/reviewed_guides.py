@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.as_analysis.analysis_schema import Operation, SelfRepairManual
+from app.as_analysis.repair_validation import ManualValidationError, contains_unsafe_work, validate_specifications
 from app.as_analysis.targets import TARGET_BY_ID, compact, mentions_target, target_identity
 from app.repair_schema import RepairPhase
 from app.search_results import public_url
@@ -137,3 +138,11 @@ class ReviewedGuides(BaseModel):
                        and any(mentions_target(clause, TARGET_BY_ID[guide.target_id]) for clause in clauses)
                        and all(any(compact(condition) in clause for clause in evidence) for condition in guide.applicability)),
                       key=lambda guide: _SOURCE_ORDER[guide.source])
+
+
+def validate_guide_notes(guide: ReviewedGuide) -> None:
+    notes = [*guide.applicability, *(note.precautions for note in guide.step_notes),
+             *(note.completion_check for note in guide.step_notes)]
+    if any(contains_unsafe_work(note) for note in notes):
+        raise ManualValidationError("가이드 조건이나 주의사항을 검증해 주세요.", code="unsafe_procedure_notes")
+    validate_specifications("\n".join(notes), "")

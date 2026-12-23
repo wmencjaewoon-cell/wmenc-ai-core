@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
+from app.as_analysis.clarification import standalone_report
 from app.as_analysis.lighting import lighting_facts, resume_reviewed_lighting
 from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
 from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
@@ -27,11 +28,11 @@ from app.followup_context import (
 from app.grounded_answer import GroundedAnswer
 from app.image_search import prepare_image_search
 from app.model_usage import measure_model
-from app.nearby import NearbySearchRequest, nearby_answer, requests_home
+from app.nearby import NearbySearch, NearbySearchRequest, nearby_answer, requests_home, trade_lookup_only
 from app.news import news_answer, news_notice
 from app.ollama import OllamaChat, OllamaClient
 from app.product_catalog import (
-    ProductCriteria, online_purchase_requested, product_recall, recall_field, repeat_lookup, wants_purchase,
+    ProductCriteria, online_purchase_requested, product_kind, product_recall, recall_field, repeat_lookup, retail_trades,
 )
 from app.product_schema import ProductSearchMetadata, ProductSearchResponse
 from app.product_search import ProductSearchService, purchase_answer
@@ -185,6 +186,9 @@ class PreparedRepair(PreparedResponse):
     products: ProductSearchService
     search_client: SearXNGClient
     execution: ToolExecution
+    nearby_search: NearbySearch = field(kw_only=True)
+    user: SupabaseSession | None = field(kw_only=True, repr=False)
+    auto_nearby: bool = field(default=False, init=False)
     procedure: ReviewedProcedure | None = None
     nearby_text: str = ""
     followup_action: FollowupAction | None = None
@@ -202,13 +206,50 @@ class PreparedRepair(PreparedResponse):
         notices = [HAZARD_NOTICES[hazard] for hazard in self.context.hazards if HAZARD_NOTICES[hazard] not in stops]
         return safety_prefix(" ".join(notices)).strip()
 
+    @property
+    def allow_auto_search(self) -> bool:
+        return not any(local_only(turn) for turn in self.context.user_turns)
+
     async def complete(self) -> RepairCompletion:
+        completion = await self._diagnose()
+        report = completion.result
+        body = self.context.body
+        if (self.tools is None or self.tools.nearby or self.followup_action or body.product_search == "off"
+                or not self.allow_auto_search or report.procedure_status not in {"reviewed", "validated"}
+                or report.recommended_action != "self_repair" or report.risk_level != "low"
+                or report.hazards or not report.repair_steps):
+            return completion
+
+        # Only catalog terms are eligible. Never infer an address from the fault description.
+        item = next((kind.name for part in report.parts if not part.purchase_condition
+                     and (kind := product_kind(part.name, report.issue_area)) and retail_trades(kind.name)), None)
+        if not item:
+            return completion
+        request = NearbySearchRequest(query=item, location=body.location, home_id=body.home_id, radius_m=body.nearby_radius_m)
+        try:
+            nearby = await self.execution.run("nearby", lambda: self.nearby_search.search(request, self.user),
+                                              lambda result: result.status)
+        except ApiError as error:
+            if error.status_code == 401:
+                nearby = NearbyResult(status="location_required", kind="product_store", location_source="home",
+                                      errors=["auth_required"], notice="등록한 집 주변 구매처를 보려면 로그인해 주세요.")
+            else:
+                nearby = NearbyResult(status="unavailable", kind="product_store", errors=[error.detail.code])
+        if nearby.status == "location_required" and not nearby.notice and nearby.location_source != "home":
+            nearby.notice = f"{item} 판매점을 찾으려면 검색 위치를 선택한 뒤 이 답변에서 ‘다시 질문하기’를 눌러 주세요."
+        self.tools.nearby = nearby
+        self.tools.section_order = ["repair", "nearby"]
+        self.auto_nearby = True
+        self.nearby_text = nearby.notice if nearby.status == "location_required" and nearby.notice else nearby_answer(nearby)
+        return completion
+
+    async def _diagnose(self) -> RepairCompletion:
         if self.procedure is not None:
             body = self.context.body
             completion = await self.execution.run("repair_procedure", lambda: complete_procedure(
                 self.procedure, self.analysis.guides, self.search_client,
                 include_images=(self.followup_action not in {"tools", "purchase", "alternative"}
-                                and (body.image_search == "on" or (body.image_search == "auto" and self.context.question.visual))),
+                                and (body.image_search == "on" or (body.image_search == "auto" and self.allow_auto_search))),
             ), lambda _: "reviewed")
             self.images = completion.guide_images or self.images
             if self.followup_action == "photos" and not self.images.images:
@@ -231,13 +272,12 @@ class PreparedRepair(PreparedResponse):
                 self.context.body.product_search, self.context.user_turns[-1], history=self.context.user_turns,
                 report=report.model_copy(update={"tools": []}), search_images=self.context.body.image_search != "off",
             ), lambda result: result.product_search_status)
-        if self.procedure and self.procedure.guide.required_confirmation and (
-            self.context.body.product_search == "auto" and not wants_purchase(self.context.question.text)
-        ):
+        if self.context.body.product_search == "auto" and not self.allow_auto_search:
             return ProductSearchMetadata()
         return await self.execution.run("product_search", lambda: self.products.for_chat(
             self.context.body.product_search, self.context.question.text, history=self.context.user_turns, report=report,
-            nearby=bool(self.tools and self.tools.nearby), search_images=self.context.body.image_search != "off",
+            nearby=bool(self.tools and self.tools.nearby and not self.auto_nearby),
+            search_images=self.context.body.image_search != "off",
         ), lambda result: result.product_search_status)
 
     def _focus(self, completion: RepairCompletion) -> None:
@@ -470,6 +510,10 @@ async def _prepare_chat(
     if body.clarification_answer is not None:
         previous = [message for message in body.messages[:-1] if message.role == "user"]
         selection = read_selection(body.clarification_answer, [message.content for message in previous], scope=choice_scope)
+        # An old button cannot confirm conditions for a newly typed fault.
+        if question.text != normalize_query(selection.label) and standalone_report(question.text):
+            selection = None
+    if selection is not None:
         prior = analyze_question(previous)
         question = replace(
             question, intent="repair" if question.intent == "repair" else "symptom",
@@ -511,6 +555,10 @@ async def _prepare_chat(
     if restricted:
         clear_review_state(body.conversation_id, user_id)
     plan = plan_tools(question, system_context, repair=bool(repair), restricted=restricted)
+    # A trade name can itself contain a risk keyword. Only route exact directory requests here.
+    if selection is None and not followup and trade_lookup_only(question.text):
+        plan = replace(plan, nearby=True)
+        repair = None
     online = online_purchase_requested(question.text) and body.product_search != "off" and not local_only(question.text)
     private_answer = await context_answer(
         question.text, body.location, user, allow_local=plan.nearby and not repair and not plan.weather
@@ -649,7 +697,8 @@ async def _prepare_chat(
                                        fixture=facts.fixture, scope=facts.scope, flicker=facts.flicker, previous=review_state)
         yield PreparedRepair(body.stream, metadata, images, analysis, repair, evidence, excerpts, products, search,
                              execution, procedure, nearby_text, followup.action if followup and followup.target else None,
-                             tools=execution.results, supplement=supplement, repair_context_token=token)
+                             nearby_search=tools.nearby, user=user, tools=execution.results,
+                             supplement=supplement, repair_context_token=token)
         return
     if followup and followup.product and followup.action == "photos":
         answer = (f"{followup.product.kind.name} 참고 이미지입니다." if images.images

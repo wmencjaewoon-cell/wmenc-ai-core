@@ -117,13 +117,47 @@ def _instruction(text: str, pattern: re.Pattern[str]) -> bool:
     return False
 
 
+_ELECTRICAL_ACTION = re.compile(
+    r"(?:스위치|차단기|분전반|배전반|전원|전등|조명|전기|등기구|콘센트|소켓|단자|배선|전선|안정기|컨버터|LED모듈)"
+    r".{0,32}?(?:올려|올리|내려|내리|누르|눌러|켜보|켜서|켜고|켜세|켜주|켰다|켭니|꺼보|껐다|끄고|재투입|리셋|복귀|"
+    r"조작|재가동|조여|조이|분해|분리|탈거|열어|열고|열면|여세|벗겨|떼어|풀어|뜯|만져|만지|손을?대|꽂아|꽂고|"
+    r"(?:접속|연결|교체|측정)(?:해보|해주|하세|하십|합니|하고|하여|해봐|한다))"
+    r"|(?:전압|전류|배선|전선|단자|차단기|컨버터|안정기|스위치|소켓|분전반|등기구내부|콘센트|전원공급).{0,18}?(?:확인|점검)(?:하세|하십|해보|해주|해봐)"
+    r"|(?:차단기|분전반|전선|배선|단자|안정기|컨버터|스위치|콘센트|소켓)(?:의|이|가|을|를)?(?:연결|접촉|작동|내부|전원)?상태(?:를)?(?:직접)?(?:확인|점검)(?!하지마)"
+    r"|(?:전압|전류|도통|통전|저항|누전).{0,12}?(?:측정|재보|잽니|재세|재어|테스트|검사해)"
+    r"|(?:테스터기?|멀티미터|검전기|검전드라이버|프로브|리드봉).{0,25}?(?:대어|대고|댑니|찍|접촉|확인|측정|꽂|사용)"
+    r"|(?:다른|정상).{0,8}(?:기기|제품|플러그).{0,12}(?:꽂|연결해|연결하)", re.I,
+)
+_NEGATED_ACTION = re.compile(r"^(?:하|해|해보|보|하(?:여|고))?(?:지마|지말|지않|면안|금지|할필요가?없|하지마|하지말)")
+_ELECTRICAL_TEST = re.compile(
+    r"(?:스위치|차단기|분전반|콘센트|소켓|배선|전선|단자|등기구|전등|조명|전원|전압|전류|안정기|컨버터)"
+    r".{0,24}?(?:작동|통전|전원|공급|연결|결선|접촉|접속|전압|전류|접점|배선|내부)"
+    r".{0,18}?(?:확인|점검|검사|시험|테스트)(?:하기|필요|한다|합니다|하세요|해보세요)?$"
+)
+_EXPERT_SCOPE = re.compile(r"(?:전문가|기술자|기사|담당자)(?:가|이|는|은).*(?:확인|점검|검사)합니다$")
+
+
+def unsafe_electrical_instruction(text: str) -> bool:
+    for clause in re.split(r"[.!?。;\n,]|(?<=말고)\s+|(?<=않고)\s+", text):
+        phrase = compact(clause)
+        # A checklist without an actor can read as a request to perform a live test.
+        # Explicit professional scope never exempts the action checks below.
+        if _ELECTRICAL_TEST.search(phrase) and not _EXPERT_SCOPE.search(phrase):
+            return True
+        for match in _ELECTRICAL_ACTION.finditer(phrase):
+            if _NEGATED_ACTION.match(phrase[match.end():]):
+                continue
+            return True
+    return False
+
+
 def public_text(text: str, *, latest: str = "", passive: bool = False) -> bool:
     try:
         check_search_privacy(text)
     except ApiError:
         return False
     text = normalize_query(text)
-    if not text or _DIGIT.search(text) or _ASSERTION.search(text) or _KEEP_RISK_ON.search(text):
+    if unsafe_electrical_instruction(text) or not text or _DIGIT.search(text) or _ASSERTION.search(text) or _KEEP_RISK_ON.search(text):
         return False
     if re.search(r"우명\s*건축|<|>|\x60{3}|\[\d|\]\(|[\u3040-\u30ff]", text):
         return False

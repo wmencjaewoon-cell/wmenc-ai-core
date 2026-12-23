@@ -571,6 +571,37 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("02-1234-5678", data["answer"])
         self.assertEqual(data["search_status"], "skipped")
 
+    async def test_chat_short_fault_and_unsafe_checks(self):
+        for title in ("주방 LED 전등 고장", "주방 LED 전등이 나갔어요"):
+            response = (await self.chat(title)).raise_for_status().json()
+            result = response["repair_result"]
+            self.assertEqual(result["recommended_action"], "needs_more_info")
+            self.assertTrue(result["possible_causes"] and result["clarification"])
+            self.assertFalse(result["repair_steps"] or result["procedure_status"])
+            self.assertIn("자가 수리", response["answer"])
+        self.repair_draft = repair_draft(safe_checks=["테스터기로 전압을 측정하세요."])
+        response = (await self.chat("가구 손잡이 고장")).raise_for_status().json()
+        self.assertEqual(response["repair_result"]["recommended_action"], "needs_more_info")
+        self.assertNotIn("측정", response["answer"])
+        self.assertNotEqual(response["repair_result"]["procedure_status"], "validated")
+
+    async def test_chat_signed_answer_can_reach_a_validated_guide(self):
+        self.repair_draft = repair_draft(clarification={
+            "question": "이미 보신 손상은 어디인가요?",
+            "options": [{"value": "hose", "label": "샤워기 호스 몸통 중간"},
+                        {"value": "head", "label": "샤워기 헤드 쪽"}]})
+        first = "샤워기 호스가 고장났어요."
+        result = (await self.chat(first)).raise_for_status().json()["repair_result"]
+        card = result["clarification"]
+        self.repair_draft = shower_guide()
+        choice = {"question_id": card["id"], "option_id": card["options"][0]["id"]}
+        data = (await self.chat("선택했어요.", history=[{"role": "user", "content": first}],
+                                clarification_answer=choice)).raise_for_status().json()
+        self.assertIn("guide", self.ollama_requests[-1]["format"]["properties"])
+        self.assertEqual(data["repair_result"]["procedure_status"], "validated")
+        self.assertTrue(data["repair_result"]["service_search"])
+        self.assertTrue(data["repair_result"]["repair_steps"][-1]["completion_check"])
+
     async def test_repair_question_ids_are_unique_and_bound_to_the_previous_turn(self):
         first = "변기에서 물이 새요."
         self.repair_draft = toilet_clarification()
@@ -598,6 +629,17 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                                   clarification_answer={**payload, "option_id": "fake.signature"})
         self.assertEqual(altered.json()["error"]["code"], "invalid_clarification_answer")
         self.assertEqual(len(self.ollama_requests), 2)
+
+    async def test_new_repair_does_not_reuse_previous_location_or_suppress_its_question(self):
+        self.repair_draft = toilet_clarification()
+        question = self.repair_draft["clarification"]["question"]
+        history = [{"role": "user", "content": "안방 변기 앞쪽에서 물이 새요."},
+                   {"role": "assistant", "content": question}]
+        current = "거실 변기에서 물이 새요."
+        data = (await self.chat(current, history=history)).raise_for_status().json()
+        payload = json.loads(self.ollama_requests[-1]["messages"][-1]["content"])
+        self.assertEqual(payload["recent_user_reports"], [current])
+        self.assertEqual(data["repair_result"]["clarification"]["question"], question)
 
     async def test_repair_correction_overrides_old_position_and_question(self):
         self.repair_draft = toilet_clarification()

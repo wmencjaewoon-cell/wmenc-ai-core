@@ -11,7 +11,7 @@ from app.as_analysis.analysis_schema import (
     SelfRepairManual,
 )
 from app.as_analysis.targets import Target, approved_targets, compact, mentions_target, target_identity, target_reference
-from app.repair_safety import valid_supply_sequence
+from app.repair_safety import unsafe_electrical_instruction, valid_supply_sequence
 from app.work_guidance import safety_risk, unsafe_guidance
 
 
@@ -38,7 +38,7 @@ PASSIVE_OBSERVATION_CHECK = "이미 확인한 증상의 위치와 발생 상황�
 
 
 HAZARDOUS_TARGET = re.compile(
-    r"분전반|배전반|분전함|배전함|활선|누전|전선|전기선|접지선|배선|감전|"
+    r"LED\s*모듈|컨버터|안정기|멀티미터|검전기|분전반|배전반|분전함|배전함|활선|누전|전선|전기선|접지선|배선|감전|"
     r"(?:차단기|콘센트|스위치)(?:의)?\s*(?:고정\s*)?(?:내부|단자|나사|덮개|커버)|"
     r"(?:조명|등기구|전기)(?:의)?\s*(?:내부|단자|전원부)|"
     r"가스\s*(?:배관|밸브|호스|설비|연결부)|보일러\s*(?:내부|연소|가스)|"
@@ -111,6 +111,8 @@ REVERSE_TIGHTENING = re.compile(r"반시계(?:\s*방향)?으로\s*(?:(?:약간|�
 
 
 def contains_unsafe_work(text: str) -> bool:
+    if unsafe_electrical_instruction(text):
+        return True
     # 경고에 쓰이는 설비명은 허용하고, 같은 문장에 실행 지시가 있는 경우를 차단한다.
     for clause in re.split(r"[.!?。;\n]|(?<=말고)\s+|(?<=않고)\s+", text):
         risk = safety_risk(clause)
@@ -323,6 +325,10 @@ def validate_professional_advice(manual: RestrictedExpertManual) -> dict:
     """검증된 전문가 안내와 표시 가능한 보조 항목을 반환한다."""
     data = manual.model_dump(exclude={"status"})
     checks_and_overview = [*manual.professional_checks, *data.get("repair_overview", [])]
+    instructions = [*data.get("safe_checks", []), *data.get("professional_tools", []), *checks_and_overview]
+    if any(unsafe_electrical_instruction(item) for item in instructions):
+        raise ManualValidationError("전기 조작이나 측정 지시를 빼고 전문가가 판단할 범위와 근거를 명시하세요.",
+                                    code="unsafe_procedure")
     for item in checks_and_overview:
         if re.search(r"하세요|해\s*주세요|하십시오|시계\s*방향|좌우로\s*돌려|리드를\s*대|나사를\s*풀", item):
             raise ManualValidationError("전문가 안내에는 점검 항목과 개요만 적고 실행 지시를 넣지 마세요.",

@@ -6,11 +6,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.lighting import lighting_assessment
-from app.as_analysis.repair_validation import ManualValidationError, contains_unsafe_work, validate_specifications
+from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.report import complete_diagnosis_report
-from app.as_analysis.reviewed_guides import ReviewedGuide, ReviewedGuides
+from app.as_analysis.reviewed_guides import ReviewedGuide, ReviewedGuides, validate_guide_notes
 from app.as_analysis.targets import TARGETS, TARGET_BY_ID, mentions_target
-from app.as_analysis.text import RepairCompletion, RepairContext
+from app.as_analysis.text import RepairCompletion, RepairContext, assessment_summary
 from app.as_analysis.visuals import build_visuals
 from app.chat_intent import reports_symptom
 from app.product_catalog import part_purchase_condition
@@ -63,11 +63,7 @@ def select_procedure(
         trace = AnalysisTrace(model=model, diagnosis_type="procedure_request", difficulty="easy", manual_status="reviewed_guide",
                               guide_id=guide.id, target_ids=[target.id], target_operations={target.id: [guide.operation]})
         try:
-            notes = [*guide.applicability, *(note.precautions for note in guide.step_notes),
-                     *(note.completion_check for note in guide.step_notes)]
-            if any(contains_unsafe_work(note) for note in notes):
-                raise ManualValidationError("가이드 조건이나 주의사항을 검증해 주세요.", code="unsafe_procedure_notes")
-            validate_specifications("\n".join(notes), "")
+            validate_guide_notes(guide)
             report = complete_diagnosis_report({
                 "report": {"issue_area": target.name, "problem_summary": f"{target.name} 일반 교체 방법",
                            "recommended_action": "self_repair", "risk_level": "low", "safety_uncertain": False,
@@ -100,7 +96,7 @@ async def complete_procedure(
     result = RepairResult(
         issue_area=target.name, problem_summary=f"{target.name}의 일반적인 교체 절차입니다.",
         risk_level="low", difficulty="easy", recommended_action="self_repair", procedure_status="reviewed",
-        applicability=guide.applicability, tools=visuals.tools, parts=visuals.parts, repair_steps=steps,
+        service_search=report["service_search"], applicability=guide.applicability, tools=visuals.tools, parts=visuals.parts, repair_steps=steps,
         sources=sources, stop_conditions=report["stop_conditions"], limitations=guide.manual.limitations,
         possible_causes=procedure.assessment.possible_causes if procedure.assessment else [],
         observations=procedure.assessment.observations if procedure.assessment else [],
@@ -134,7 +130,7 @@ async def complete_procedure(
         image_groups=[ImageGroup(type="repair_step", title=step.title, related_step_id=step.step_id, image_ids=step.image_ids)
                       for step in steps if step.image_ids],
     )
-    sections = [f"### {target.name} 교체 방법", "다음 조건에 해당할 때 적용할 수 있습니다.\n"
+    sections = [f"### {target.name} 교체 방법", assessment_summary(result), "다음 조건에 해당할 때 적용할 수 있습니다.\n"
                 + "\n".join(f"- {condition}" for condition in result.applicability)]
     if result.possible_causes:
         sections.append("### 가능한 원인\n" + "\n".join(f"- {cause.name} — {cause.reason}" for cause in result.possible_causes))
@@ -143,7 +139,7 @@ async def complete_procedure(
             sections.append(f"**{label}** · " + ", ".join(
                 f"{item.name} ({item.purchase_condition})" if item.purchase_condition else item.name for item in items
             ))
-    sections.append("\n".join(f"{index}. **{step.title}** · {step.description}" for index, step in enumerate(steps, 1)))
+    sections.append("\n".join(f"{index}. **{step.title}** · {step.description}\n   주의: {step.precautions}\n   완료 확인: {step.completion_check}" for index, step in enumerate(steps, 1)))
     sections.append("### 작업 중단 조건\n" + "\n".join(f"- {condition}" for condition in result.stop_conditions))
     sections.extend(result.limitations)
     if sources:

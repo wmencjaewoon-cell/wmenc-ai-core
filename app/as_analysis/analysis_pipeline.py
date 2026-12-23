@@ -12,12 +12,13 @@ from app.as_analysis.prompts import (
 )
 from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError
 from app.as_analysis.report import build_repair_referral_report, complete_diagnosis_report, normalize_report, process_diagnosis
-from app.as_analysis.reviewed_guides import ReviewedGuides
+from app.as_analysis.reviewed_guides import ReviewedGuides, validate_guide_notes
 from app.as_analysis.rules import diagnosis_service_terms, observed_safety
 from app.as_analysis.targets import approved_targets, target_identity
 from app.as_analysis.text import RepairCompletion, RepairContext, complete_repair
 from app.errors import ApiError
 from app.ollama import OllamaClient
+from app.repair_followup import SelectedOption
 from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMetadata
 from app.system_context import SystemContext
 
@@ -102,10 +103,13 @@ class AnalysisPipeline:
         self, description: str, images: tuple[str, ...] = (), *, clarification_answer: dict[str, str] | None = None,
         source_image_count: int = 0, video_frame_counts: list[int] | None = None, queued: bool = False,
         analysis_id: UUID | None = None, manual_deadline: float | None = None,
-        trace: AnalysisTrace | None = None,
+        trace: AnalysisTrace | None = None, selection: SelectedOption | None = None,
     ) -> dict:
         diagnosis_started = monotonic()
         system_context = SystemContext.capture(self.ollama.settings.system_timezone)
+        if selection and selection.flow == "repair":
+            for label in selection.prior_values[1::2]:
+                description += f"\n이전 선택: {label}"
         safety = observed_safety(f"{description} {(clarification_answer or {}).get('label', '')}")
         if safety is not None:
             if trace is not None:
@@ -132,10 +136,12 @@ class AnalysisPipeline:
                 trace.validation_failure_codes.append(error.code)
             _log_validation_failure(analysis_id, "diagnosis", 1, error)
             raise AnalysisGenerationError("1차 진단 결과를 확인할 수 없습니다.") from error
-        diagnosis = process_diagnosis(raw_diagnosis, description, has_image, clarification_answer=clarification_answer)
+        diagnosis = process_diagnosis(raw_diagnosis, description, has_image, clarification_answer=clarification_answer,
+                                      selection=selection)
         report = diagnosis["report"]
         targets = approved_targets(diagnosis["allowed_scope"])
         if trace is not None:
+            trace.lighting_flow = diagnosis["lighting_flow"]
             trace.diagnosis_type = diagnosis["assessment"]
             trace.model_assessment = diagnosis["model_assessment"]
             trace.target_ids = list(targets)
@@ -148,6 +154,8 @@ class AnalysisPipeline:
                 trace.difficulty = "easy"
             elif report["recommended_action"] == "complex":
                 trace.difficulty = "moderate"
+            elif report["recommended_action"] == "expert_required":
+                trace.difficulty = "hard"
         logger.info(
             "A/S diagnosis_done analysis_id=%s source=model clarification_received=%s model_assessment=%s "
             "assessment=%s action=%s manual_required=%s elapsed_seconds=%.3f",
@@ -160,8 +168,15 @@ class AnalysisPipeline:
         kind = get_manual_kind(report)
         validated_steps = trace.steps if trace is not None else None
         if kind in {"self_repair", "self_replace"}:
-            for guide in self.guides.applicable(diagnosis["allowed_scope"], description, clarification_answer):
+            candidates = self.guides.applicable(diagnosis["allowed_scope"], description, clarification_answer)
+            if diagnosis["reviewed_only"]:
+                candidates = [guide for guide in self.guides.guides if guide.required_confirmation == "lighting_bulb"
+                              and guide.target_id in targets and guide.general_procedure and guide.operation == "replace"]
+            for guide in candidates:
                 try:
+                    if diagnosis["reviewed_only"]:
+                        validate_guide_notes(guide)
+                        diagnosis["preconditions"] = guide.applicability
                     completed = complete_diagnosis_report(
                         diagnosis, guide.manual.model_dump_json(), description, has_image,
                         clarification_answer=clarification_answer, steps=validated_steps,
@@ -176,6 +191,11 @@ class AnalysisPipeline:
                     trace.guide_id = guide.id
                 logger.info("A/S reviewed_guide analysis_id=%s guide_id=%s", analysis_id, guide.id)
                 return completed
+        if diagnosis["reviewed_only"]:
+            if trace is not None:
+                trace.manual_status = "unavailable"
+                trace.difficulty = "unknown"
+            return build_repair_referral_report(diagnosis, diagnosis_service_terms(description, clarification_answer, []))
         schema = manual_response_schema(kind, diagnosis["allowed_scope"])
         tokens = _MANUAL_TOKENS[kind]
         feedback = None

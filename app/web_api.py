@@ -22,7 +22,7 @@ from app.as_analysis.visuals import RepairVisuals, build_visuals
 from app.config import Settings
 from app.errors import ApiError
 from app.repair_followup import read_selection, sign_choices
-from app.repair_schema import ClarificationSelection, RiskLevel
+from app.repair_schema import ClarificationSelection, Difficulty, RiskLevel
 from app.schemas import ChatResponse, ErrorDetail, ErrorResponse
 from app.supabase import SupabaseSession
 from app.user_api import AUTH_RESPONSES, require_session, user_context
@@ -92,6 +92,8 @@ class SpecialistReport(BaseModel):
     hazards: list[str]
     safety_uncertain: bool
     risk_level: RiskLevel
+    difficulty: Difficulty
+    can_self_repair: bool | None
     recommended_action: Literal["self_repair", "complex", "expert_required", "needs_more_info", "emergency"]
     repairability: Literal["repair_possible", "replacement_possible", "unknown"]
     reason: str
@@ -137,14 +139,14 @@ async def _analyze(
     context = ["web-specialist", str(session.user_id), description,
                *("photo:" + sha256(photo).hexdigest() for photo in photos),
                *("video:" + sha256(video).hexdigest() for video in videos)]
-    answer = None
+    answer = selected = None
     if payload.clarification_answer:
         selected = read_selection(payload.clarification_answer, context)
         answer = {"question": selected.question, "value": selected.value, "label": selected.label}
     trace = AnalysisTrace(model=analysis.ollama.settings.ollama_model)
     try:
         outcome = await analyze_media(analysis, description, photos, videos, clarification_answer=answer,
-                                      analysis_id=test_id, trace=trace)
+                                      analysis_id=test_id, trace=trace, selection=selected)
     except (ApiError, AnalysisGenerationError) as error:
         failure = error if isinstance(error, ApiError) else ApiError(502, "diagnosis_unusable", str(error))
         response.status_code = failure.status_code
@@ -156,7 +158,13 @@ async def _analyze(
     card = None
     if report["clarification"]:
         question = report["clarification"]["question"]
-        question_id, choices = sign_choices(question, report["clarification"]["options"], context)
+        flow = "lighting" if trace.lighting_flow else "repair"
+        prior = ()
+        if selected and selected.flow == flow:
+            entry = (selected.value,) if flow == "lighting" else (selected.question[:80], selected.label[:80])
+            prior = (*selected.prior_values, *entry)
+        question_id, choices = sign_choices(question, report["clarification"]["options"], context,
+                                            prior_values=prior, flow=flow)
         card = WebClarification(id=question_id, question=question, options=[WebChoice(**choice) for choice in choices])
     status = "completed"
     if report["recommended_action"] == "emergency":
@@ -165,6 +173,8 @@ async def _analyze(
         status = "needs_more_info"
     elif trace.manual_status == "unavailable":
         status = "limited"
+    report["difficulty"] = "unknown" if trace.manual_status == "unavailable" else trace.difficulty
+    report["can_self_repair"] = None if card else report["recommended_action"] == "self_repair"
     return WebAnalysisResult(test_id=test_id, status=status, elapsed_seconds=monotonic() - started,
                              report=SpecialistReport.model_validate(report), clarification=card,
                              diagnostics=trace, **visuals.model_dump())

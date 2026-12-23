@@ -33,6 +33,7 @@ class AnalysisTrace(BaseModel):
     difficulty: Difficulty = "unknown"
     manual_status: Literal["not_requested", "validated", "reviewed_guide", "unavailable"] = "not_requested"
     guide_id: str | None = None
+    lighting_flow: bool = Field(default=False, exclude=True)
     attempts: list[ModelAttempt] = Field(default_factory=list)
     validation_failure_codes: list[str] = Field(default_factory=list)
     steps: list[ValidatedStep] = Field(default_factory=list, exclude=True)

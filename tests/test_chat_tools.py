@@ -469,6 +469,68 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(data["answer"].index("주변 업체"), data["answer"].index("샤워기 호스 교체 방법"))
         self.assertFalse(self.kakao)
 
+    async def test_colloquial_light_failure_uses_existing_lighting_flow(self):
+        for text in ("주방에서 사용하는 led 전등이 나간거 같은데 어떻게 해야해?", "방 조명이 나간 것 같아요", "현관 전구가 나가서요"):
+            with self.subTest(text=text):
+                report = (await self.chat(text)).raise_for_status().json()["repair_result"]
+                self.assertEqual(report["recommended_action"], "needs_more_info")
+                self.assertIn("single_light_failure", [o["value"] for o in report["clarification"]["options"]])
+                self.assertFalse(report["repair_steps"] or report["professional_checks"])
+        multiple = (await self.chat("다른 방 전등도 함께 나간 것 같아요")).raise_for_status().json()["repair_result"]
+        self.assertFalse(multiple["clarification"] or multiple["repair_steps"])
+        self.assertIn("공통 전원", multiple["possible_causes"][0]["name"])
+        self.assertFalse(self.model_calls)
+
+    async def test_new_fault_in_same_chat_starts_fresh_and_accepts_new_choices(self):
+        messages = []
+
+        async def submit(text, previous=None):
+            options = {}
+            if previous:
+                card = previous["clarification"]
+                choice = next(o for o in card["options"] if o["value"] == text)
+                options["clarification_answer"] = {"question_id": card["id"], "option_id": choice["id"]}
+                text = choice["label"]
+            messages.append({"role": "user", "content": text})
+            reply = await self.http.post("/api/v1/chat", json={"messages": messages, "stream": False, **options})
+            data = reply.raise_for_status().json()
+            messages.append({"role": "assistant", "content": data["answer"]})
+            return data["repair_result"]
+
+        kitchen = await submit("주방에서 사용하는 led 전등이 나간거 같은데 어떻게 해야해?")
+        flicker = await submit("previous_flicker", kitchen)
+        fixed = await submit("integrated_led", flicker)
+        self.assertIn("일체형", fixed["professional_checks"][0])
+        self.assertIn("깜빡", fixed["possible_causes"][0]["reason"])
+        for prompt in ("화장실 전등이 안들어와요", "화장실 전등이 안켜지는데"):
+            bathroom = await submit(prompt)
+            self.assertEqual(bathroom["observations"], [prompt])
+            self.assertEqual(bathroom["recommended_action"], "needs_more_info")
+            self.assertEqual(bathroom["clarification"]["question"], kitchen["clarification"]["question"])
+            self.assertFalse(bathroom["professional_checks"] or bathroom["repair_steps"])
+        scope = await submit("single_light_failure", bathroom)
+        bulb = await submit("screw_bulb", scope)
+        self.assertIn("전원 차단", bulb["clarification"]["question"])
+        self.assertFalse(bulb["repair_steps"])
+        confirmed = await submit("bulb_conditions_confirmed", bulb)
+        self.assertTrue(confirmed["repair_steps"])
+        next_report = await submit("서재 전등이 나갔어요")
+        self.assertEqual(next_report["recommended_action"], "needs_more_info")
+        self.assertFalse(next_report["repair_steps"])
+        self.assertFalse(self.model_calls)
+
+    async def test_followup_preserves_warning_but_separate_fault_does_not_inherit_it(self):
+        messages = [{"role": "user", "content": "거실 전등이 안 켜지고 탄 냄새가 나요"}]
+        for text, risk in (("아까 그 전등은 여전히 안 켜져요", "high"),
+                           ("창고 조명이 안 들어와요", "unknown"),
+                           ("마당 전등이 안 켜지고 스파크가 보여요", "high")):
+            messages.append({"role": "user", "content": text})
+            reply = await self.http.post("/api/v1/chat", json={"messages": messages, "stream": False})
+            report = reply.raise_for_status().json()["repair_result"]
+            self.assertEqual(report["risk_level"], risk)
+            self.assertFalse(report["repair_steps"])
+            self.assertEqual(bool(report["clarification"]), risk == "unknown")
+
     async def test_light_failure_asks_about_passive_observations_and_uses_signed_selection(self):
         question = "주방 전등이 안 켜져. 탄 냄새나 스파크는 없어요."
         initial = (await self.chat(question)).raise_for_status().json()
@@ -518,6 +580,10 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bulb["repair_steps"])
         self.assertIn("전원 차단", bulb["clarification"]["question"])
         before_confirmation = len(messages)
+        unrelated = await submit("베란다 조명이 안 켜져요", bulb["clarification"], "bulb_conditions_confirmed")
+        self.assertEqual(unrelated["recommended_action"], "needs_more_info")
+        self.assertFalse(unrelated["repair_steps"])
+        del messages[before_confirmation:]
         approved = await submit("", bulb["clarification"], "bulb_conditions_confirmed", receipt=True, stream=True)
         self.assertEqual((approved["risk_level"], approved["difficulty"], approved["cause_certainty"], approved["procedure_status"]),
                          ("low", "easy", "possible", "reviewed"))
@@ -561,6 +627,86 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         })).raise_for_status().json()["repair_result"]
         self.assertFalse(response["repair_steps"])
         self.assertIn("전원 차단", response["clarification"]["question"])
+
+    async def test_confirmed_repair_includes_step_image_online_matches_and_local_stores(self):
+        self.settings.product_search_enabled = True
+        self.settings.product_page_metadata_enabled = False
+        self.news_hits = [{"title": "교체형 전구 제품", "content": "전구 판매가 5,000원", "engine": "mock",
+                           "url": "https://www.coupang.com/vp/products/1234567"}]
+        messages = []
+        card = None
+        for answer in ("주방에서 사용하는 led 전등이 나간거 같은데 어떻게 해야해?",
+                       "single_light_failure", "screw_bulb", "bulb_conditions_confirmed"):
+            payload = {}
+            if card:
+                option = next(o for o in card["options"] if o["value"] == answer)
+                payload["clarification_answer"] = {"question_id": card["id"], "option_id": option["id"]}
+                answer = option["label"]
+            messages.append({"role": "user", "content": answer})
+            request = {"messages": messages, **payload}
+            response = await self.http.post("/api/v1/web/chat", headers=self.auth, json=request)
+            data = response.raise_for_status().json()
+            card = data["repair_result"]["clarification"]
+            if card:
+                self.assertFalse(data["images"] or data["products"] or data["tools"]["nearby"])
+                self.assertFalse(self.kakao or self.news_queries)
+        self.assertEqual(data["tools"]["nearby"]["status"], "location_required")
+        self.assertFalse(self.kakao or self.home_queries)
+        self.assertIn("전구", data["tools"]["nearby"]["notice"])
+        self.assertTrue(data["images"])
+        self.assertEqual(data["images"][0]["origin"], "reviewed_guide")
+        self.assertIn(data["images"][0]["id"], data["repair_result"]["repair_steps"][1]["image_ids"])
+        self.assertEqual(data["product_groups"][0]["compatibility_status"], "unverified")
+        self.assertTrue(data["repair_result"]["parts"][0]["product_ids"])
+        location = {"source": "current", "latitude": 35.22, "longitude": 129.22, "consent": True}
+        reply = await self.http.post("/api/v1/web/chat", headers=self.auth,
+                                     json={**request, "location": location, "stream": True})
+        *chunks, done = [json.loads(line) for line in reply.raise_for_status().text.splitlines()]
+        self.assertEqual(done["answer"], "".join(chunk["content"] for chunk in chunks))
+        self.assertIn("조명 매장", done["tools"]["nearby"]["queries"])
+        self.assertTrue(done["tools"]["nearby"]["places"] and done["products"] and done["images"])
+        self.assertEqual(done["tools"]["section_order"], ["repair", "nearby"])
+        self.assertNotIn("주방", str(self.news_queries))
+        self.assertNotIn("129.22", str(self.news_queries))
+        self.assertFalse(self.model_calls)
+
+    async def test_auto_repair_respects_search_modes_and_location_consent(self):
+        self.settings.product_search_enabled = True
+        prompt = "샤워기 호스 교체 방법 알려줘"
+        location = {"source": "current", "latitude": 35.22, "longitude": 129.22, "consent": False}
+        for text, modes in ((prompt, {"image_search": "off", "product_search": "off"}), ("검색 없이 " + prompt, {})):
+            data = (await self.chat(text, location=location, **modes)).raise_for_status().json()
+            self.assertTrue(data["repair_result"]["repair_steps"])
+            self.assertFalse(data["images"] or data["products"] or data["merchant_search_links"] or data["tools"]["nearby"])
+        data = (await self.chat(prompt, location=location)).raise_for_status().json()
+        self.assertEqual(data["tools"]["nearby"]["status"], "location_required")
+        self.assertFalse(self.kakao or self.home_queries or data["products"])
+        self.assertTrue(data["images"] and data["merchant_search_links"])
+        self.assertTrue(all(link["link_type"] == "search_page" for link in data["merchant_search_links"]))
+
+    async def test_repair_without_product_provider_keeps_only_store_search_links(self):
+        prompt = "샤워기 호스 교체 방법 알려줘"
+        with patch.object(app.state.searxng, "_http", None):
+            disabled = (await self.chat(prompt)).raise_for_status().json()
+            self.assertFalse(disabled["products"] or disabled["merchant_search_links"])
+            self.settings.product_search_enabled = True
+            data = (await self.chat(prompt)).raise_for_status().json()
+        self.assertEqual(data["product_search_status"], "unavailable")
+        self.assertFalse(data["products"] or data["product_search_used"] or self.news_queries)
+        self.assertTrue(data["merchant_search_links"])
+        self.assertEqual({link["product_title"] for link in data["merchant_search_links"]}, {"샤워기 호스"})
+
+    async def test_repair_service_label_can_be_used_for_explicit_nearby_lookup(self):
+        report = (await self.chat("일체형 LED 전등이 안 켜져요")).raise_for_status().json()["repair_result"]
+        trade = report["service_search"][0]
+        location = {"source": "current", "latitude": 35.22, "longitude": 129.22, "consent": True}
+        data = (await self.chat(f"주변 {trade}업체 찾아줘", location=location)).raise_for_status().json()
+        self.assertEqual(data["tools"]["nearby"]["kind"], "repair_service")
+        self.assertEqual(data["tools"]["nearby"]["queries"], [trade])
+        self.assertFalse(data["products"] or self.model_calls)
+        danger = (await self.chat(f"전등에서 탄 냄새가 나요. 주변 {trade}업체 찾아줘", location=location)).raise_for_status().json()
+        self.assertEqual(danger["repair_result"]["risk_level"], "high")
+        self.assertFalse(danger["products"] or danger["repair_result"]["repair_steps"])
 
     async def test_reviewed_light_photo_followup_filters_metadata_and_revokes_on_new_warning(self):
         self.settings.image_search_enabled = True

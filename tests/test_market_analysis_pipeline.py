@@ -220,6 +220,33 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["service_search"], [])
         self.assertEqual(set(report), REPORT_FIELDS)
 
+    async def test_distinct_observation_options_and_fallback_across_domains(self):
+        card = {"question": "어디에 문제가 있나요?", "options": [
+            {"value": "left", "label": "왼쪽 연결부 주변"},
+            {"value": "same", "label": "왼쪽 연결부 부분이에요"},
+            {"value": "right", "label": "오른쪽 연결부 주변"},
+            {"value": "unsure", "label": "잘 모르겠어요"}]}
+        for description in ("샤워기 고장", "서랍 손잡이가 고장났어요", "창문 고장"):
+            for proposed in (card, None):
+                raw = diagnosis(assessment="complex", clarification=proposed, allowed_scope=[], preconditions=[])
+                report = process_diagnosis(json.dumps(raw), description, False)["report"]
+                self.assertEqual(report["recommended_action"], "needs_more_info")
+                self.assertFalse(report["repair_steps"])
+                if proposed:
+                    self.assertEqual([option["value"] for option in report["clarification"]["options"]],
+                                     ["left", "right", "unknown"])
+
+    async def test_electrical_directives_are_rejected_across_fields(self):
+        from app.as_analysis.repair_validation import contains_unsafe_work
+        from app.repair_safety import public_text
+        for instruction in ("차단기를 올려 보세요", "스위치를 껐다 켜 보세요", "전압을 측정해 주세요",
+                            "테스터기 리드봉을 대고 확인합니다", "등기구 커버를 열어 살펴봅니다",
+                            "콘센트에 다른 기기를 꽂아 확인합니다", "배선을 직접 확인해 보세요"):
+            with self.subTest(instruction=instruction):
+                self.assertTrue(contains_unsafe_work(instruction))
+                self.assertFalse(public_text(instruction, passive=True))
+        self.assertFalse(contains_unsafe_work("전압을 측정하지 마세요. 전기 전문가에게 문의하세요."))
+
     async def test_lighting_question_uses_distinct_scope_options(self):
         overlapping_question = {
             "question": "어떤 증상이 있나요?",
@@ -253,8 +280,13 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         for description in ("복도 전등만 불이 안 들어와요.", "주방 전등이 안 켜지고 다른 방 전등도 안 켜져요."):
             with self.subTest(description=description):
                 report = process_diagnosis(json.dumps(diagnosed), description, False)["report"]
-                self.assertEqual(report["recommended_action"], "complex")
-                self.assertIsNone(report["clarification"])
+                self.assertNotEqual(report["clarification"], LIGHT_SCOPE_QUESTION)
+                if "다른 방" in description:
+                    self.assertEqual(report["recommended_action"], "expert_required")
+                    self.assertIn("공통 전원", report["possible_causes"][0])
+                else:
+                    self.assertEqual(report["recommended_action"], "needs_more_info")
+                    self.assertIn("조명 종류", report["clarification"]["question"])
 
     async def test_lighting_safety_takes_precedence_over_scope(self):
         safety_question = {**QUESTION, "question": "전등 주변에서 탄 냄새를 느꼈나요?"}
@@ -274,7 +306,7 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(report["clarification"])
                 self.assertTrue(report["safety_uncertain"])
 
-    async def test_lighting_scope_answer_informs_final_diagnosis(self):
+    async def test_lighting_scope_answer_narrows_to_fixture(self):
         answer = {"question": LIGHT_SCOPE_QUESTION["question"], **LIGHT_SCOPE_QUESTION["options"][0]}
         prompt = build_diagnosis_prompt(LIGHT_DESCRIPTION, False, answer)
         self.assertIn("해당 전등에만 증상이 있다는 답변", prompt)
@@ -284,7 +316,7 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
             "preconditions": [], "clarification": LIGHT_SCOPE_QUESTION,
         }
         report = process_diagnosis(json.dumps(diagnosed), LIGHT_DESCRIPTION, False, clarification_answer=answer)["report"]
-        self.assertIsNone(report["clarification"])
+        self.assertIn("조명 종류", report["clarification"]["question"])
         self.assertEqual(report["repairability"], "unknown")
 
     async def test_answer_suppresses_another_question_and_preserves_guide(self):
@@ -587,14 +619,14 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(calls[2].kwargs["json"]["options"]["num_predict"], calls[1].kwargs["json"]["options"]["num_predict"])
         self.assertGreater(calls[2].kwargs["json"]["options"]["temperature"], calls[1].kwargs["json"]["options"]["temperature"])
 
-    async def test_reseating_the_approved_target_counts_as_repair(self):
+    async def test_reseating_cannot_skip_fixture_confirmation(self):
         detail = "전구가 느슨하고 외관에 손상이 없는지 확인한 뒤, 그 부품을 소켓에 맞춰 손으로 다시 끼워 주세요."
         outputs = [ollama_response(light_repair_diagnosis()), ollama_response(light_repair_manual(detail))]
         with self.model_replies(side_effect=outputs) as post:
             report = await self.pipeline.for_market("주방 전등이 안켜져요.", [])
-        self.assertEqual(post.call_count, 2)
-        self.assertEqual(report["recommended_action"], "self_repair")
-        self.assertTrue(any(detail in step for step in report["repair_steps"]))
+        post.assert_called_once()
+        self.assertEqual(report["recommended_action"], "needs_more_info")
+        self.assertFalse(report["repair_steps"])
         self.assertEqual(report["parts"], [])
 
     async def test_replacement_scope_selects_replacement_manual_even_if_assessment_says_repair(self):
@@ -613,10 +645,10 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         outputs = [ollama_response(light_repair_diagnosis()), ollama_response(manual), ollama_response({"status": "cannot_generate"})]
         with self.model_replies(side_effect=outputs) as post:
             report = await self.pipeline.for_market("주방 전등이 켜지지 않아요.", [])
-        self.assertEqual(post.call_count, 3)
-        self.assertEqual(report["recommended_action"], "expert_required")
+        post.assert_called_once()
+        self.assertEqual(report["recommended_action"], "needs_more_info")
         self.assertEqual(report["repair_steps"], [])
-        self.assertEqual(report["service_search"], ["조명 수리"])
+        self.assertFalse(report["purchase_search"] or report["service_search"])
 
     async def test_unsafe_manual_is_omitted_even_if_other_attempt_only_checks(self):
         check = "서랍 손잡이가 흔들리는지 눈으로 보고 손상된 곳이 있는지 확인합니다."
@@ -709,19 +741,17 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(report["safe_checks"])
         self.assertFalse(report["repair_steps"])
 
-    async def test_light_followup_refers_when_two_manuals_contain_only_checks(self):
+    async def test_unsigned_bulb_type_cannot_authorize_work(self):
         answer = {"question": "전구가 교체형인가요?", "value": "replaceable_bulb", "label": "교체형입니다."}
         first = light_repair_manual("전구에 손을 대지 않고 느슨해 보이는지 외부에서 확인한 뒤 기록합니다.")
         second = light_repair_manual("전구를 기존 위치에 다시 장착해 보았는지 확인하고 점등하지 않는 증상을 기록합니다.")
         outputs = [ollama_response(light_repair_diagnosis()), ollama_response(first), ollama_response(second)]
         with self.model_replies(side_effect=outputs) as post:
             report = await self.pipeline.for_market("주방 전등이 안 켜져요.", clarification_answer=answer)
-        self.assertEqual(post.call_count, 3)
-        self.assertEqual(report["recommended_action"], "expert_required")
-        self.assertEqual(report["service_search"], ["조명 수리"])
-        self.assertIsNone(report["clarification"])
-        self.assertFalse(report["repair_steps"])
-        self.assertFalse(report["purchase_search"])
+        post.assert_called_once()
+        self.assertEqual(report["recommended_action"], "needs_more_info")
+        self.assertNotEqual(report["clarification"]["question"], answer["question"])
+        self.assertFalse(report["repair_steps"] or report["purchase_search"])
 
     async def test_unverified_media_manual_retains_diagnosis_and_removes_procedure(self):
         invalid = self_manual()

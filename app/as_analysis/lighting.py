@@ -2,7 +2,8 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from app.as_analysis.rules import detect_domain, light_failure, lighting_subject, observed_electrical_danger
+from app.as_analysis.clarification import active_repair_turns
+from app.as_analysis.rules import LIGHT_OUTAGE, detect_domain, light_failure, lighting_subject, observed_electrical_danger
 from app.product_catalog import wants_purchase
 from app.repair_followup import ReviewedState, SelectedOption, issue_clarification
 from app.repair_safety import public_text
@@ -10,18 +11,18 @@ from app.repair_schema import ChoiceDraft, ClarificationDraft, PossibleCause, Re
 
 Fixture = Literal["screw_bulb", "user_replaceable", "integrated_led", "other_light", "fixture_unknown"]
 _SCOPES = (
-    ("single_light_failure", "해당 전등만 안 켜져요"),
-    ("multiple_power_failure", "다른 조명도 안 켜져요"),
+    ("single_light_failure", "이전 변화나 교체 없이 해당 전등만 안 켜져요"),
+    ("multiple_power_failure", "다른 조명도 함께 안 켜져요"),
     ("previous_flicker", "이전에 깜빡이거나 밝기가 달라졌어요"),
-    ("recent_replacement", "최근에 전등을 교체했어요"),
+    ("recent_replacement", "전구를 바꾼 뒤에도 안 켜져요"),
     ("electrical_warning", "탄 냄새, 스파크, 과열, 누수 중 하나를 이미 확인했어요"),
     ("unknown", "정확히 모르겠어요"),
 )
 _FIXTURES: tuple[tuple[Fixture, str], ...] = (
     ("screw_bulb", "돌려 끼우는 일반 교체형 전구예요"),
-    ("user_replaceable", "설명서에서 사용자가 교체할 수 있는 광원이라고 확인했어요"),
+    ("user_replaceable", "설명서에서 사용자 교체가 가능한 다른 방식의 광원이라고 확인했어요"),
     ("integrated_led", "천장에 고정된 일체형 LED 등기구예요"),
-    ("other_light", "형광등이나 다른 종류의 조명이에요"),
+    ("other_light", "위 유형에 해당하지 않는 다른 종류의 조명이에요"),
     ("fixture_unknown", "조명 종류를 정확히 모르겠어요"),
 )
 _SAFETY = (
@@ -30,6 +31,7 @@ _SAFETY = (
     ("bulb_access_blocked", "안전한 접근이나 전원 차단을 확인할 수 없어요"),
     ("bulb_conditions_unknown", "제품 설명서나 안전 조건을 아직 확인하지 못했어요"),
 )
+LIGHTING_LABELS = frozenset(label for _, label in (*_SCOPES, *_FIXTURES, *_SAFETY))
 _CONDITIONS_QUESTION = (
     "다음 조건을 이미 확인하셨나요? 제조사 설명서가 광원 교체를 허용하고, 탄 냄새·스파크·과열·물기·파손이나 노출된 배선이 없으며, "
     "안전하게 전원 차단을 확인한 상태에서 무리 없이 접근할 수 있어야 합니다."
@@ -41,9 +43,13 @@ _FIXTURE_MATCHES: tuple[tuple[Fixture, re.Pattern[str]], ...] = (
     ("user_replaceable", re.compile(r"(?:제조사|설명서|사용자).{0,24}교체.{0,14}(?:허용|가능|수\s*있)|사용자\s*교체형\s*광원")),
     ("fixture_unknown", re.compile(r"(?:등|조명|전구)\s*(?:종류|유형|모델).{0,14}(?:모르|미확인)")),
 )
-_ONE = re.compile(r"(?:전등|등기구|조명|전구)\s*(?:한\s*개)?\s*만\s*(?:안|켜지지|나갔)|한\s*(?:곳|개|등)만")
+_ONE = re.compile(
+    rf"(?:전등|등기구|조명|전구)\s*(?:한\s*개)?\s*만\s*(?:불이\s*)?(?:안|켜지지|{LIGHT_OUTAGE}|고장)"
+    r"|한\s*(?:곳|개|등)만|(?:다른|나머지)\s*(?:방\s*)?(?:전등|조명|전구).{0,8}(?:정상|잘\s*켜)"
+)
 _MANY = re.compile(
-    r"(?:다른|여러|모든)\s*(?:방\s*(?:의|에\s*있는)?\s*)?(?:전등|조명|방|곳).{0,12}(?:안\s*켜|켜지지\s*않|꺼졌|정전)"
+    r"(?:다른|여러|모든)\s*(?:방\s*(?:의|에\s*있는)?\s*)?(?:전등|조명|방|곳).{0,12}"
+    rf"(?:안\s*(?:켜|들어)|켜지지\s*않|작동하지\s*않|{LIGHT_OUTAGE}|정전)"
 )
 _REPLACED = re.compile(r"(?:전구|광원).{0,16}(?:교체|갈았|바꿨).{0,18}(?:안\s*켜|켜지지|같은\s*증상)|교체(?:했는데|\s*후에도)\s*(?:여전히\s*)?안\s*켜")
 _FLICKER = re.compile(r"깜빡|점멸|밝기가?\s*달라|밝기\s*변화")
@@ -83,7 +89,7 @@ class LightingFacts:
     @property
     def can_replace(self) -> bool:
         return (self.fixture in {"screw_bulb", "user_replaceable"} and self.conditions_confirmed
-                and self.scope != "multiple_power_failure"
+                and self.scope not in {"multiple_power_failure", "unknown"}
                 and not (self.bulb_replaced or self.warning or self.access_blocked or self.conditions_unknown))
 
 
@@ -111,22 +117,23 @@ def lighting_facts(turns: list[str], selection: SelectedOption | None, *, contin
     facts = [latest]
     if selection is not None:
         facts = [*(labels[key] for key in selected_values if key != value), selection.label, latest]
+    turns = active_repair_turns(turns, selection, LIGHTING_LABELS)
     for turn in reversed(turns[-8:-1]):
         if _RECEIPT.fullmatch(turn):
             continue
-        if not (_related(turn) or turn in labels.values() or detect_domain(turn) in {"light", "general"}
+        if not (_related(turn) or turn in LIGHTING_LABELS or detect_domain(turn) in {"light", "general"}
                 and observed_electrical_danger("전등 " + turn)):
             break
         facts.insert(0, turn)
     previous_lighting = any(_related(turn) for turn in facts[:-1])
-    relevant = _related(latest) or (previous_lighting and (continuing or latest in labels.values() or bool(selected_values)
+    relevant = _related(latest) or (previous_lighting and (continuing or latest in LIGHTING_LABELS or bool(selected_values)
                 or observed_electrical_danger("전등 " + latest) or _UNSAFE_ACCESS.search(latest)
                 or _POWER_OFF_CONFIRMED.search(latest) or _NO_DANGER.search(latest)
                 or _CONDITIONS_UNCONFIRMED.search(latest)))
     if not relevant:
         return None
     fixture = next((item for turn in reversed(facts) if (item := _fixture(turn)) is not None), None)
-    if _fixture(latest) is None:
+    if _fixture(latest) is None or latest in LIGHTING_LABELS:
         fixture = next((item for item, _ in _FIXTURES if value == item), fixture)
     multiple = any(_MANY.search(turn) for turn in facts) or "multiple_power_failure" in selected_values
     single = any(_ONE.search(turn) for turn in facts) or "single_light_failure" in selected_values
@@ -140,7 +147,8 @@ def lighting_facts(turns: list[str], selection: SelectedOption | None, *, contin
     if value == "bulb_conditions_confirmed" and selection.question == _CONDITIONS_QUESTION:
         conditions = True
     return LightingFacts(
-        scope, fixture, any(_REPLACED.search(turn) for turn in facts), any(_FLICKER.search(turn) for turn in facts), warning,
+        scope, fixture, "recent_replacement" in selected_values or any(_REPLACED.search(turn) for turn in facts),
+        any(_FLICKER.search(turn) for turn in facts), warning,
         value == "bulb_access_blocked" or any(_UNSAFE_ACCESS.search(turn) for turn in facts),
         conditions, value == "bulb_conditions_unknown" or bool(_CONDITIONS_UNCONFIRMED.search(latest)),
         symptoms, tuple(dict.fromkeys(facts)), selected_values,
@@ -167,14 +175,16 @@ def _causes(facts: LightingFacts) -> list[PossibleCause]:
                   ("소켓·스위치 또는 해당 조명의 전원 이상", "교체 후 같은 증상이면 광원 이외의 부분도 후보입니다.",
                    "설비 내부의 상태나 전원 공급 상태는 확인되지 않았습니다.")]
     elif facts.fixture == "integrated_led":
-        values = [("LED 모듈·컨버터 또는 등기구 이상", "광원과 구동부가 결합된 제품에서 안 켜지는 증상을 만들 수 있습니다.",
+        values = [("LED 모듈·컨버터 또는 등기구 이상",
+                   "꺼지기 전 깜빡임이나 밝기 변화는 일체형 조명의 구동부 이상으로도 나타날 수 있습니다." if facts.flicker
+                   else "광원과 구동부가 결합된 제품에서 안 켜지는 증상을 만들 수 있습니다.",
                    "LED 모듈과 컨버터 중 어느 쪽에 문제가 있는지 확인되지 않았습니다."),
                   ("스위치 또는 조명 전원 공급 이상", "다른 조명이 정상이어도 이 조명의 공급 경로에 문제가 있을 수 있습니다.",
                    "스위치와 공급 경로는 점검이 필요합니다.")]
     elif facts.fixture == "other_light":
         values = [("광원·안정기 또는 등기구 이상", "형광등 등 제품 유형에 따라 교체형 광원과 안정기 문제를 구분해야 합니다.",
                    "등기구의 모델과 광원 종류를 확인하지 못했습니다.")]
-    elif facts.observed_symptom and (facts.scope or facts.fixture):
+    elif facts.observed_symptom:
         values = [("전구 수명 종료 또는 교체형 광원 불량", "교체형 광원을 사용하는 조명 한 곳의 문제에서 가능한 원인입니다.",
                    "기존 광원의 상태와 제품 규격은 확인되지 않았습니다."),
                   ("LED 모듈·컨버터 또는 안정기 이상" if not facts.fixture else "등기구 또는 소켓 이상",
@@ -201,17 +211,19 @@ def lighting_assessment(
         limitations=["설명과 이미 관찰한 사실에 근거한 원인 후보입니다. 실제 원인은 확인되지 않았습니다."],
     )
     if facts.scope == "multiple_power_failure":
-        explanation = "이미 확인한 방과 공용 공간의 정전 범위를 기록해 관리 주체 또는 전기 전문가에게 점검을 요청하세요."
+        explanation = ("여러 곳이 동시에 꺼져 공통 전원 이상 가능성이 있습니다. "
+                       "관리 주체나 전기 전문가에게 건물 공급과 실내 회로의 영향 범위 확인을 요청하세요.")
     elif facts.bulb_replaced:
         explanation = "교체품의 포장과 등기구 설명서에 적힌 호환 규격을 비교해 주세요. 호환품으로 바꾼 뒤에도 같은 증상이면 소켓과 전원 경로의 점검을 요청하세요."
     elif facts.fixture == "integrated_led":
-        explanation = "고정형 LED 등기구의 모델명과 꺼진 시점을 기록해 제조사나 전기 전문가에게 모듈·컨버터와 전원 점검을 요청하세요."
+        explanation = ("일체형은 광원과 구동부가 결합돼 있어 증상만으로 고장 부위를 구분하기 어렵습니다. "
+                       "제조사나 전기 전문가에게 LED 모듈·컨버터와 전원 공급 경로 점검을 요청하세요.")
     elif facts.fixture == "other_light":
         explanation = "알려진 모델명으로 설명서에서 사용자가 교체할 수 있는 광원인지 확인해 주세요. 안정기나 내부 부품은 전기 점검 범위입니다."
     elif facts.access_blocked:
         explanation = "접근이 어렵거나 안전한 전원 차단을 확인하지 못하면 교체를 멈추고 전기 점검을 요청하세요."
-    elif facts.fixture == "fixture_unknown":
-        explanation = _PHOTO_NOTE
+    elif facts.fixture == "fixture_unknown" or facts.scope == "unknown":
+        explanation = _PHOTO_NOTE + " 광원의 교체 가능 여부와 공급 범위를 구분할 수 없어 전문가 확인이 필요합니다."
     elif facts.conditions_unknown or facts.can_replace:
         explanation = "제품 설명서에서 사용자 교체 가능 범위와 호환 규격을 확인해 주세요. 안전 조건을 확인할 수 없으면 전기 점검을 요청하세요."
     else:
@@ -222,7 +234,7 @@ def lighting_assessment(
             question = "이미 알고 계신 조명 종류는 무엇인가요? 외관이나 설명서로 알 수 있는 범위에서 골라 주세요."
             options, photo = _FIXTURES, True
         else:
-            question = "이미 관찰한 내용 중 어떤 상황이었나요? 위험 징후가 있었다면 그 항목을 먼저 선택해 주세요."
+            question = "이미 관찰한 상황 중 해당하는 항목은 무엇인가요? 위험 징후, 여러 조명 이상, 교체 이력 순으로 골라 주세요."
             options, photo = _SCOPES, False
         card = ClarificationDraft(question=question, options=[ChoiceDraft(value=key, label=label) for key, label in options],
                                   photo_requested=photo)
@@ -231,5 +243,7 @@ def lighting_assessment(
         return result
     result.analysis_status = "limited"
     result.recommended_action = "complex"
+    result.risk_level = "medium" if facts.fixture == "integrated_led" or facts.scope == "multiple_power_failure" else "unknown"
+    result.difficulty = "hard" if result.risk_level == "medium" else "unknown"
     result.professional_checks = [explanation]
     return result

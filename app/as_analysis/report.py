@@ -9,6 +9,8 @@ from pydantic import ValidationError
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
 )
+from app.as_analysis.clarification import distinct_options, insufficient, observation_card, repeated_question
+from app.as_analysis.lighting import LightingFacts, lighting_assessment, lighting_facts
 from app.as_analysis.diagnostics import ValidatedStep
 from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
 from app.as_analysis.repair_validation import (
@@ -16,9 +18,11 @@ from app.as_analysis.repair_validation import (
     RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
     validate_self_repair, validate_specifications, validate_store_types,
 )
-from app.as_analysis.rules import LIGHT_NOT_TURNING_ON, detect_domain
+from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import approved_targets, target_reference
 from app.product_catalog import verified_item_store_types
+from app.repair_followup import SelectedOption
+from app.repair_schema import RepairResult
 
 
 ALLOWED_HAZARDS = set(get_args(Hazard))
@@ -609,6 +613,7 @@ def normalize_clarification(
         })
 
     # 버튼은 최소 2개가 있어야 의미가 있습니다.
+    options = distinct_options(question, options, 4)
     if len(options) < 2:
         return None
 
@@ -938,20 +943,6 @@ DIAGNOSIS_ASSESSMENTS = {
 MANUAL_ACTIONS = {"self_repair", "complex", "expert_required"}
 
 
-LIGHT_SCOPE_REPORTED = re.compile(
-    r"(?:전등|조명|전구)(?:하나|한개|한곳)?만(?:불이)?(?:안켜|켜지지않|안들어|작동하지않)|"
-    r"(?:다른|나머지|주변)(?:전등|조명|전구|콘센트|기기|곳|방)[^.!?]{0,18}"
-    r"(?:정상|켜져|켜집|켜지|작동해|작동돼|작동합|작동하지|안켜|안들어|안돼|안되|모르)|"
-    r"(?:콘센트|기기)(?:도|까지)(?:같이|함께)?(?:안켜|안들어|안돼|안되|작동하지)|"
-    r"(?:여러|모든)(?:전등|조명|콘센트)[^.!?]{0,16}(?:안|않|불량)"
-)
-
-
-LIGHT_SCOPE_QUERY = re.compile(
-    r"어디까지|범위|(?:다른|나머지)(?:전등|조명|전구|콘센트|기기)|콘센트(?:가|도|는)?(?:작동하지|안돼|안되)"
-)
-
-
 ELECTRICAL_SAFETY_QUERY = re.compile(r"스파크|불꽃|연기|과열|탄냄새|타는냄새|반복차단")
 REPEATED_MODEL_WORD = re.compile(r"\b([가-힣A-Za-z]{2,})(?:\s+\1){4,}\b", re.IGNORECASE)
 
@@ -969,30 +960,29 @@ def _safe_clarification(raw: dict | None, *, safety_question: bool) -> dict | No
     return card
 
 
-def _initial_clarification(raw: dict | None, assessment: str, description: str, observations: list[str]) -> dict | None:
-    card = _safe_clarification(raw, safety_question=assessment in {"clarify_safety", "safety_uncertain"})
-    primary_description = compact(description.split("사용자 설명:", 1)[-1])
-    if (
-        assessment == "clarify_safety"
-        or detect_domain(description) != "light"
-        or not LIGHT_NOT_TURNING_ON.search(primary_description)
-    ):
-        return card
-
-    if card is not None:
-        options = card["options"]
-        question_texts = [card["question"], *(option["label"] for option in options)]
-        if any(HAZARDOUS_TARGET.search(text) or ELECTRICAL_SAFETY_QUERY.search(compact(text)) for text in question_texts):
-            return card
-
-    scope_reported = any(LIGHT_SCOPE_REPORTED.search(text) for text in [primary_description, *map(compact, observations)])
-    if not scope_reported and (card is not None or assessment == "clarify_diagnosis"):
-        return normalize_clarification(LIGHT_FAILURE_SCOPE_CARD)
-    if card is not None:
-        scope_question = any(option["value"] in {"single_light_failure", "multiple_power_failure"} for option in options)
-        if scope_question or any(LIGHT_SCOPE_QUERY.search(compact(text)) for text in question_texts):
-            return None
-    return card
+def _lighting_decision(
+    description: str, answer: dict | None, selection: SelectedOption | None,
+) -> tuple[LightingFacts | None, RepairResult | None, dict | None]:
+    # Only a signed, server-issued lighting question can attest to replacement conditions.
+    primary = description.split("사용자 설명:", 1)[-1]
+    turns = [primary]
+    if answer:
+        turns.append(answer["label"])
+        if selection is None:
+            selection = SelectedOption(answer.get("question", ""), answer.get("value", ""), answer["label"])
+    facts = lighting_facts(turns, selection, continuing=bool(answer))
+    if not facts:
+        return None, None, None
+    summary = "조명 증상에 대한 점검 요청" if contains_unsafe_work(primary) else primary
+    result = lighting_assessment(facts, summary, turns)
+    card = result.clarification
+    if not card:
+        return facts, result, None
+    if facts.scope is None and facts.fixture is None:
+        return facts, result, LIGHT_FAILURE_SCOPE_CARD
+    # The Market contract permits at most four options. Keep the uncertainty exit.
+    choices = [item.model_dump(exclude={"id"}) for item in card.options if item.value != "other_light"]
+    return facts, result, normalize_clarification({"question": card.question, "options": choices})
 
 
 def process_diagnosis(
@@ -1001,6 +991,7 @@ def process_diagnosis(
     has_image: bool,
     *,
     final_answer: bool = False,
+    selection: SelectedOption | None = None,
     clarification_answer: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     raw = parse_json(raw_text)
@@ -1049,10 +1040,35 @@ def process_diagnosis(
         INVASIVE_CHECK.search(condition) or contains_unsafe_work(condition) for condition in preconditions
     )
     clarification = None
-    if not final_answer and clarification_answer is None:
-        clarification = _initial_clarification(
-            seed.get("clarification"), assessment, description, seed.get("observations", []) if has_image else [],
-        )
+    lighting = None
+    lighting_result = None
+    lighting_flow = False
+    answer = clarification_answer or {}
+    prior = selection.prior_values if selection and selection.flow == "repair" else ()
+    # A verbatim symptom in safety_evidence can still leave the affected area unknown.
+    # Only allow an observation question here, never use this exception to approve work.
+    scope_only = (grounded_safety_evidence and not has_image and not answer
+                  and light_failure(description) and observed_safety(description) is None)
+    if output and not final_answer and not (hazards or emergency) and (not grounded_safety_evidence or scope_only):
+        card = _safe_clarification(seed.get("clarification"), safety_question=assessment in {"clarify_safety", "safety_uncertain"})
+        if card and any(repeated_question(card["question"], old) for old in (*prior[::2], answer.get("question", ""))):
+            card = None
+        if answer.get("value") != "unknown" and len(prior) < 4:
+            clarification = card
+            if (not card and not answer and (assessment == "clarify_diagnosis" or
+                    (not has_image and insufficient(description) and not grounded_safety_evidence))):
+                clarification = observation_card(description)
+        if lighting_subject(description) and not (card and (assessment == "clarify_safety"
+                or ELECTRICAL_SAFETY_QUERY.search(compact(card["question"])))):
+            lighting, lighting_result, next_card = _lighting_decision(description, clarification_answer, selection)
+            if lighting and lighting_result:
+                lighting_flow = True
+                clarification = next_card
+                if answer.get("value") == "unknown" or (next_card and repeated_question(next_card["question"], answer.get("question", ""))):
+                    clarification = None
+                seed["possible_causes"] = [cause.name + " — " + cause.reason for cause in lighting_result.possible_causes]
+                seed["problem_summary"] = lighting_result.problem_summary
+                seed["issue_area"] = lighting_result.issue_area
     if emergency:
         assessment = "emergency"
         reason = seed.get("reason", "") if output is not None else ""
@@ -1063,9 +1079,16 @@ def process_diagnosis(
     elif hazards:
         assessment = "safety_uncertain"
         seed["reason"] = "확인된 위험 징후가 있어 직접 작업을 중단하고 전문가에게 점검을 요청해 주세요."
-    elif unsafe_scope or unsafe_basis:
+    elif lighting and lighting.warning:
+        assessment = "safety_uncertain"
+        hazards = ["electrical"]
+        seed["reason"] = "위험 징후가 있어 조명 사용을 중단하고 전기 안전 점검을 요청하세요."
+    elif (unsafe_scope or unsafe_basis) and not (lighting and clarification):
         assessment = "safety_uncertain"
         seed["reason"] = "제안된 작업 범위의 안전을 확인하지 못했습니다. 전문가 점검을 권장합니다."
+    elif scope_only and lighting and clarification == LIGHT_FAILURE_SCOPE_CARD:
+        assessment = "clarify_safety"
+        seed["reason"] = "새로 조작하지 말고 이미 관찰한 범위만 알려 주세요."
     elif grounded_safety_evidence and assessment != "clarify_safety":
         assessment = "safety_uncertain"
         seed["reason"] = "안전하게 작업할 수 있는 조건을 확인하지 못했습니다. 전문가 점검을 권장합니다."
@@ -1078,11 +1101,20 @@ def process_diagnosis(
             seed["reason"] = "상태에 맞는 점검과 수리 방법을 안내하려면 한 가지 확인이 필요합니다."
         if clarification == LIGHT_FAILURE_SCOPE_CARD:
             seed["reason"] = "해당 전등에만 문제가 있는지 확인하면 점검 범위를 좁힐 수 있습니다."
+    elif lighting and lighting.can_replace and assessment not in {"safety_uncertain", "clarify_safety", "expert_required"}:
+        assessment = "self_replace"
+        allowed_scope = [{"target": "교체형 전구", "operation": "replace"}]
+        seed["reason"] = "확인된 조건에서 제조사가 허용한 외부 광원만 교체할 수 있습니다."
+    elif lighting and lighting_result:
+        assessment = "safety_uncertain"
+        seed["reason"] = (lighting_result.professional_checks or ["조명의 종류와 전원 차단 조건을 확인하지 못했습니다."])[0]
+        seed["professional_checks"] = [seed["reason"]]
+        seed["service_search"] = diagnosis_service_terms(description, clarification_answer, [])
     elif assessment in {"safety_uncertain", "clarify_safety"}:
         assessment = "safety_uncertain"
         seed["reason"] = "안전하게 작업할 수 있는 조건을 확인하지 못했습니다. 전문가 점검을 권장합니다."
     elif assessment == "clarify_diagnosis":
-        assessment = "complex"
+        assessment = "expert_required"
         seed["reason"] = "현재 정보로는 정확한 수리 방법을 정하기 어려워 외부 상태 확인과 전문가 점검을 권장합니다."
     elif assessment in {"self_repair", "self_replace"}:
         has_replacement_scope = any(item["operation"] == "replace" for item in allowed_scope)
@@ -1100,6 +1132,13 @@ def process_diagnosis(
             assessment = "self_replace"
 
     action, risk, uncertain, repairability = DIAGNOSIS_ASSESSMENTS[assessment]
+    if clarification and action == "needs_more_info":
+        risk = "unknown"
+    if lighting_result and action == "expert_required":
+        if not hazards:
+            risk = lighting_result.risk_level
+        seed.setdefault("service_search", diagnosis_service_terms(description, clarification_answer, hazards))
+        seed.setdefault("professional_checks", ["전기 전문가가 광원 교체 가능 여부와 공급 경로의 손상 범위를 확인합니다."])
     if action != "self_repair":
         allowed_scope = []
         preconditions = []
@@ -1122,7 +1161,9 @@ def process_diagnosis(
         "safety_basis": safety_basis,
         "allowed_scope": allowed_scope,
         "preconditions": preconditions,
-        "manual_required": action in MANUAL_ACTIONS,
+        "lighting_flow": lighting_flow,
+        "reviewed_only": bool(lighting and action == "self_repair"),
+        "manual_required": action in MANUAL_ACTIONS and not (lighting and action == "expert_required"),
         "report": report,
     }
 
@@ -1175,7 +1216,9 @@ def complete_diagnosis_report(
     manual_limits = fields.pop("limitations")
     instructions = list(manual_limits)
     for field, items in fields.items():
-        if field not in {"purchase_search", "repair_steps"}:
+        if field == "purchase_search":
+            instructions.extend(term for item in items for term in (item["item"], *item["store_types"]))
+        elif field != "repair_steps":
             instructions.extend(items)
     required_purchases = set()
     if isinstance(manual, SelfRepairManual):
@@ -1253,7 +1296,9 @@ def build_repair_referral_report(diagnosis: dict[str, Any], service_search: list
         "reason": report["reason"] if restricted else "상세 안내를 검증하지 못했습니다. 확인된 증상과 원인 후보를 바탕으로 전문가 점검을 권장합니다.",
         "limitations": [*report["limitations"], "상세 작업은 현장 확인이 필요합니다."],
         "safe_checks": [] if restricted else [PASSIVE_OBSERVATION_CHECK],
-        "professional_checks": ["전문가가 확인된 증상과 원인 후보를 대조하고 수리가 필요한 범위를 판단합니다."],
+        "professional_checks": [f"{report['issue_area']} 점검 시 {cause} 해당 여부와 손상 범위를 확인합니다."
+                                for cause in report["possible_causes"][:2]]
+                               or [f"{report['issue_area']}의 이상 발생 위치와 안전한 접근 가능 여부를 확인합니다."],
         "service_search": filter_service_search(normalize_search_terms(service_search)),
         "repair_steps": [], "stop_conditions": [], "repair_overview": [], "purchase_search": [],
         "tools": [], "parts": [], "likely_parts": [], "professional_tools": [],

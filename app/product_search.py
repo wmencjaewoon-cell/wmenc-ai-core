@@ -405,7 +405,7 @@ class ProductSearchService:
             return ProductSearchMetadata(product_search_status="blocked" if mode == "on" or wants_purchase(text) else "skipped")
         if mode == "auto" and report is None and criteria is None and not wants_purchase(text):
             return ProductSearchMetadata()
-        if not self.enabled:
+        if not self.enabled and (report is None or not self.settings.product_search_enabled):
             return ProductSearchMetadata(product_search_status="disabled")
         try:
             for turn in history:
@@ -422,8 +422,22 @@ class ProductSearchService:
             return ProductSearchMetadata(product_search_status="no_query")
         for target in targets:
             target.search_images = search_images
-        results = await self._batch(targets)
-        return self._collect(targets, results, self.settings.product_search_max_total)
+        if self.enabled:
+            results = await self._batch(targets)
+            metadata = self._collect(targets, results, self.settings.product_search_max_total)
+        else:
+            # The feature is enabled but no search provider is configured.
+            metadata = ProductSearchMetadata(product_search_status="unavailable")
+        # A store search link is not evidence of a compatible item or available stock.
+        if (report is not None and not metadata.products and not metadata.merchant_search_links
+                and metadata.product_search_status in {"no_results", "timeout", "error", "unavailable"}
+                and targets[0].category == "part" and not targets[0].request.merchant):
+            terms = targets[0].request.terms
+            metadata.merchant_search_links = [
+                MerchantSearchLink(merchant_id=key, merchant=MERCHANTS[key].name, url=url, product_title=terms)
+                for key in MAIN_MARKETPLACES[:2] if (url := merchant_search_url(key, terms))
+            ]
+        return metadata
 
     @staticmethod
     def _repair_targets(report: RepairResult, text: str, *, online: bool) -> list[ProductTarget]:

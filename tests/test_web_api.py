@@ -268,6 +268,105 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["type"], "done")
         self.assertEqual(self.auth_requests, [_USER_A])
 
+    async def test_colloquial_light_failure_asks_before_generating_expert_advice(self):
+        description = "주방에서 사용하는 led 전등이 나간거 같은데 어떻게 해야해?"
+        for evidence in ([], ["전등이 나간거 같은데"]):
+            with self.subTest(evidence=evidence):
+                self.responses = [ollama_response(diagnosis(
+                    issue_area="주방 LED 전등", problem_summary="LED 전등이 켜지지 않음",
+                    possible_causes=["전원 공급 문제", "전등 자체 고장", "스위치 또는 콘센트 문제", "전선 연결 불량"],
+                    assessment="safety_uncertain", safety_evidence=evidence, allowed_scope=[], preconditions=[],
+                    guide_key=None,
+                ))]
+                first = (await self.post_analysis(description=description)).raise_for_status().json()
+                self.assertEqual(first["status"], "needs_more_info")
+                self.assertEqual(first["diagnostics"]["manual_status"], "not_requested")
+                self.assertEqual(first["diagnostics"]["difficulty"], "unknown")
+                self.assertFalse(first["steps"] or first["report"]["professional_checks"])
+                self.assertFalse(first["report"]["service_search"])
+                self.assertIn("single_light_failure", [item["value"] for item in first["clarification"]["options"]])
+        warning = (await self.post_analysis(description=description + " 탄 냄새가 나요.")).raise_for_status().json()
+        self.assertEqual(warning["status"], "emergency")
+        self.assertIsNone(warning["clarification"])
+
+    async def test_ambiguous_electrical_checklists_never_show_as_validated(self):
+        from test_market_analysis_pipeline import expert_manual
+        for check in ("전등 스위치 작동 여부 확인", "콘센트에 전원이 공급되는지 확인",
+                      "전등 본체의 연결 상태 및 외관 이상 여부 확인"):
+            with self.subTest(check=check):
+                bad = expert_manual(professional_checks=[check])
+                self.responses = [ollama_response(diagnosis(assessment="safety_uncertain", allowed_scope=[],
+                                                            preconditions=[])),
+                                  ollama_response(bad), ollama_response(bad)]
+                result = (await self.post_analysis(description="첨부한 설비에 대한 분석 요청")).raise_for_status().json()
+                self.assertEqual(result["status"], "limited")
+                self.assertEqual(result["diagnostics"]["manual_status"], "unavailable")
+                self.assertEqual(result["diagnostics"]["validation_failure_codes"], ["unsafe_procedure"] * 2)
+                self.assertNotIn(check, str(result["report"]))
+
+    async def test_lighting_steps_use_signed_scope_and_reviewed_guide_only(self):
+        desc = "주방 LED 전등 고장"
+        self.responses = [ollama_response(diagnosis(assessment="complex", allowed_scope=[], preconditions=[]))
+                          for _ in range(6)]
+
+        async def submit(card=None, value=None):
+            selection = None
+            if card:
+                option = next(choice for choice in card["options"] if choice["value"] == value)
+                selection = {"question_id": card["id"], "option_id": option["id"]}
+            return (await self.post_analysis(description=desc, clarification_answer=selection,
+                                             include_images=False)).raise_for_status().json()
+
+        first = await submit()
+        self.assertEqual(first["status"], "needs_more_info")
+        self.assertIsNone(first["report"]["can_self_repair"])
+        self.assertEqual(first["diagnostics"]["manual_status"], "not_requested")
+        second = await submit(first["clarification"], "single_light_failure")
+        self.assertIn("조명 종류", second["clarification"]["question"])
+        integrated = await submit(second["clarification"], "integrated_led")
+        self.assertEqual(integrated["report"]["recommended_action"], "expert_required")
+        self.assertIn("컨버터", integrated["report"]["professional_checks"][0])
+        self.assertFalse(integrated["steps"] or integrated["report"]["can_self_repair"])
+        third = await submit(second["clarification"], "screw_bulb")
+        self.assertIn("전원 차단", third["clarification"]["question"])
+        blocked = await submit(third["clarification"], "bulb_access_blocked")
+        self.assertFalse(blocked["steps"] or blocked["report"]["can_self_repair"])
+        approved = await submit(third["clarification"], "bulb_conditions_confirmed")
+        self.assertEqual(approved["diagnostics"]["manual_status"], "reviewed_guide")
+        self.assertTrue(approved["report"]["can_self_repair"])
+        self.assertEqual(approved["steps"][-1]["phase"], "verify")
+        for field in ("service_search", "purchase_search", "possible_causes"):
+            self.assertTrue(approved["report"][field])
+        self.assertTrue(approved["tools"] and approved["parts"])
+
+    async def test_unsafe_electrical_checks_cannot_be_silently_pruned_and_validated(self):
+        from test_market_analysis_pipeline import complex_manual
+        bad = complex_manual(safe_checks=["차단기를 다시 올려 보세요."])
+        self.responses = [ollama_response(diagnosis(assessment="complex", allowed_scope=[], preconditions=[])),
+                          ollama_response(bad), ollama_response(bad)]
+        result = (await self.post_analysis(include_images=False)).raise_for_status().json()
+        self.assertEqual(result["status"], "limited")
+        self.assertEqual(result["diagnostics"]["manual_status"], "unavailable")
+        self.assertEqual(result["diagnostics"]["validation_failure_codes"], ["unsafe_procedure"] * 2)
+        self.assertFalse(result["steps"] or result["report"]["can_self_repair"])
+        self.assertNotIn("차단기", str(result["report"]))
+
+    async def test_non_lighting_history_is_bound_and_used_in_next_diagnosis(self):
+        new = {"question": "언제부터 흔들렸나요?", "options": [
+            {"value": "new", "label": "설치 직후부터"}, {"value": "old", "label": "한동안 사용한 후부터"}]}
+        self.responses = [ollama_response(diagnosis(clarification=QUESTION)),
+                          ollama_response(diagnosis(clarification=new)), ollama_response(diagnosis()),
+                          ollama_response(self_manual())]
+        data = (await self.post_analysis(include_images=False)).raise_for_status().json()
+        for question in (QUESTION, new):
+            card = data["clarification"]
+            self.assertEqual(card["question"], question["question"])
+            answer = {"question_id": card["id"], "option_id": card["options"][0]["id"]}
+            data = (await self.post_analysis(clarification_answer=answer, include_images=False)).raise_for_status().json()
+        self.assertIn("이전 선택: 네", self.model_requests[-2]["messages"][-1]["content"])
+        self.assertEqual(data["report"]["recommended_action"], "self_repair")
+        self.assertEqual(data["steps"][-1]["phase"], "verify")
+
     async def test_followup_choice_is_bound_to_user_and_input(self):
         self.responses = [ollama_response(diagnosis(clarification=QUESTION)), ollama_response(diagnosis()),
                           ollama_response(self_manual())]

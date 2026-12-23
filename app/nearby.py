@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.as_analysis.targets import TARGETS, mentions_target
+from app.as_analysis.targets import TARGETS, compact, mentions_target
 from app.errors import ApiError
 from app.kakao import KAKAO_MAX_RADIUS_M, KakaoLocalClient
 from app.ollama import OllamaClient
@@ -22,6 +22,11 @@ from app.user_schema import LocationInput
 _HOME = re.compile(r"(?:우리|내|저희)\s*집|(?:등록|선택|기본)(?:한|된)?\s*집")
 _CURRENT = re.compile(r"내\s*(?:주변|근처|인근)|현재\s*위치")
 _SERVICE = re.compile(r"수리\s*(?:업체|점|기사)|설비\s*업체|전문\s*업체")
+_TRADE_LOOKUP = re.compile(
+    r"(?:내|우리집|집)?(?:주변|근처|인근|가까운|근방|동네)(?:의|에)?(?:"
+    + "|".join(re.escape(compact(t.trade)) for t in TARGETS if t.trade and t.trade.endswith("수리"))
+    + r")(?:업체|기사|점)(?:를|을)?(?:(?:찾아|알려|보여|추천해|검색해)(?:줘|주세요)?)?[.?!]*"
+)
 _SERVICE_CATEGORIES = re.compile(r"설비|수리|보수|누수|열쇠|인테리어|시공")
 _NON_RETAIL = re.compile(r"음식점|카페|편의점|버스|철도역|주차장|통신사|병원|학교|아파트|공인중개사")
 _NON_RETAIL_CODES = {"CS2", "PS3", "SC4", "AC5", "PK6", "OL7", "SW8", "BK9", "AG2", "AD5", "FD6", "CE7", "HP8", "PM9"}
@@ -66,9 +71,17 @@ def requests_home(text: str) -> bool:
     return bool(_HOME.search(text))
 
 
+def trade_lookup_only(text: str) -> bool:
+    """Only a catalog service lookup, with no symptom or work instructions."""
+    return bool(_TRADE_LOOKUP.fullmatch(compact(text)))
+
+
 def _queries(text: str) -> _NearbyPlan:
     if _SERVICE.search(text):
-        trades = [target.trade for target in TARGETS if target.trade and mentions_target(text, target)]
+        # Accept the service label shown on the repair card as well as component names.
+        normalized = compact(text)
+        trades = [target.trade for target in TARGETS if target.trade and
+                  (mentions_target(text, target) or compact(target.trade) in normalized)]
         if not trades and re.search(r"수도|배관|수전|배수|욕실|누수|설비", text):
             trades = ["수도설비"]
         if not trades and re.search(r"열쇠|문손잡이|잠금", text):

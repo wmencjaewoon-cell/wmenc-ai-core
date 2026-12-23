@@ -24,8 +24,13 @@ _ELECTRICAL_DANGER = re.compile(
     r"소켓.{0,10}(?:파손|손상|깨졌|깨져)|"
     r"(?:조명|등기구|스위치|소켓|콘센트|LED\s*컨버터|안정기).{0,12}(?:분해|뜯|열어|벗기|탈거)|wiring|sparks?", re.I,
 )
-LIGHT_NOT_TURNING_ON = re.compile(r"안(?:켜|들어[와오옵옴])|(?:켜지지|들어오지|점등되지)않|점등(?:안됨|불량)")
-_LIGHT_SUBJECT = re.compile(r"전등|조명|전구|등기구|형광등|광원|일체형\s*LED", re.I)
+_LIGHT_SUBJECT = re.compile(r"전등|조명|전구|등기구|형광등|광원|(?:일체형\s*LED|LED\s*등(?!록))", re.I)
+LIGHT_OUTAGE = r"(?:나갔|나간(?!\s*(?:게|것이)\s*아니)|나감|나가(?:서|요|버|네|는데|고)|꺼졌|꺼진|먹통)"
+LIGHT_NOT_TURNING_ON = re.compile(
+    r"안(?:켜|들어[와오옵옴])|(?:켜지지|들어오지|점등되지)않|점등(?:안됨|불량)|고장|불이안와|작동(?:이)?안|작동하지않|안돼|안되"
+    rf"|(?:{_LIGHT_SUBJECT.pattern}|불|전원)(?:이|가|은|는|도|만)?"
+    rf"(?:갑자기|아예|완전히|자꾸|계속|또|다|전부|한꺼번에|같이|함께){{0,3}}{LIGHT_OUTAGE}", re.I,
+)
 _LIGHT_WATER = r"누수|물.{0,5}(?:닿|떨어|들어|새)|물기|젖었"
 _LIGHT_SIGN = (
     rf"(?:탄|타는)\s*냄새|스파크|불꽃|연기|과열|{_LIGHT_WATER}|감전"
@@ -99,7 +104,7 @@ def observed_safety(text: str) -> dict | None:
     flags = list(detect_hazards(text))
     electrical_danger = observed_electrical_danger(text)
     # A light that is already off can be clarified using observations only.
-    if "electrical" in flags and not electrical_danger:
+    if "electrical" in flags and lighting_subject(text) and not electrical_danger and not re.search(r"계속\s*(?:깜빡|점멸)", text):
         flags.remove("electrical")
     if electrical_danger and "electrical" not in flags:
         flags.append("electrical")
@@ -109,10 +114,14 @@ def observed_safety(text: str) -> dict | None:
     notices = [HAZARD_NOTICES[flag] for flag in flags]
     reason = ("즉시 안전한 곳으로 이동하고 긴급 대응을 요청해 주세요." if emergency
               else "직접 작업을 중단하고 전문가에게 안전 점검을 요청해 주세요.")
+    terms = diagnosis_service_terms(text, None, flags)
     return {
         "issue_area": "안전 점검", "problem_summary": "설명 또는 확인 내용에 안전상 주의가 필요한 징후가 있습니다.",
         "hazards": [flag for flag in flags if flag in _MARKET_HAZARDS],
         "risk_level": "high", "safety_uncertain": True,
         "recommended_action": "emergency" if emergency else "expert_required",
+        "service_search": terms,
+        "professional_checks": [f"{term} 담당자가 위험 징후의 발생 지점과 주변 설비의 손상 범위를 확인합니다."
+                                for term in terms],
         "reason": " ".join([reason, *notices]), "limitations": ["실제 위험 상태는 현장에서 확인해야 합니다."],
     }
