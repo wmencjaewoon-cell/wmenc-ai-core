@@ -235,7 +235,7 @@ class AnalysisPipeline:
                 failure_codes.append(error.code)
                 if trace is not None:
                     trace.validation_failure_codes.append(error.code)
-                if isinstance(error, RepairMethodError) and error.service_search:
+                if isinstance(error, RepairMethodError):
                     if error.code == "manual_unavailable" and kind in {"self_repair", "self_replace"}:
                         refusal = parse_json(raw_manual)
                         reason = refusal.get("reason")
@@ -291,7 +291,8 @@ class AnalysisPipeline:
                             )
 
                             return followup
-                        method_trades = error.service_search
+                        if error.service_search:
+                            method_trades = error.service_search
                 if isinstance(error, AnalysisOutputLimit):
                     tokens = min(6144, tokens * 3 // 2)
                     feedback = "필수 작업과 확인 방법을 유지하고 반복 설명을 줄여 길이 제한 안에서 작성하세요."
