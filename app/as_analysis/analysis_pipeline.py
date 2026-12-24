@@ -148,6 +148,15 @@ class AnalysisPipeline:
         diagnosis = process_diagnosis(raw_diagnosis, description, has_image, clarification_answer=clarification_answer,
                                       selection=selection)
         report = diagnosis["report"]
+
+        if clarification_answer is not None:
+            logger.info(
+                "A/S followup_check analysis_id=%s model_card=%s report_card=%s",
+                analysis_id,
+                bool(parse_json(raw_diagnosis).get("clarification")),
+                bool(report.get("clarification")),
+            )
+
         targets = approved_targets(diagnosis["allowed_scope"])
         if trace is not None:
             trace.lighting_flow = diagnosis["lighting_flow"]
