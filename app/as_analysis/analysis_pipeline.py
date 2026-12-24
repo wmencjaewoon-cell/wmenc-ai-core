@@ -1,9 +1,11 @@
 """The specialized A/S entry points share the Core model executor."""
 
 import asyncio
+import json
 import logging
 from time import monotonic
 from uuid import UUID
+
 
 from app.as_analysis.analysis_schema import MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema
 from app.as_analysis.diagnostics import AnalysisTrace, ModelAttempt
@@ -11,7 +13,13 @@ from app.as_analysis.prompts import (
     DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt, manual_retry_feedback,
 )
 from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError
-from app.as_analysis.report import build_repair_referral_report, complete_diagnosis_report, normalize_report, process_diagnosis
+from app.as_analysis.report import (
+    build_repair_referral_report,
+    complete_diagnosis_report,
+    normalize_report,
+    parse_json,
+    process_diagnosis,
+)
 from app.as_analysis.reviewed_guides import ReviewedGuides, validate_guide_notes
 from app.as_analysis.rules import diagnosis_service_terms, observed_safety
 from app.as_analysis.targets import approved_targets, target_identity
@@ -228,7 +236,62 @@ class AnalysisPipeline:
                 if trace is not None:
                     trace.validation_failure_codes.append(error.code)
                 if isinstance(error, RepairMethodError) and error.service_search:
-                    method_trades = error.service_search
+                    if error.code == "manual_unavailable" and kind in {"self_repair", "self_replace"}:
+                        refusal = parse_json(raw_manual)
+                        reason = refusal.get("reason")
+
+                        logger.info(
+                            "A/S manual_reason analysis_id=%s reason=%s",
+                            analysis_id,
+                            reason,
+                        )
+
+                        if reason == "safety":
+                            report.update(
+                                risk_level="unknown",
+                                safety_uncertain=True,
+                                reason="안전한 작업 조건을 확인할 수 없어 직접 작업을 보류하고 전문가 점검을 권장합니다.",
+                            )
+                            break
+
+                        if reason == "missing_information":
+                            card = refusal.get("clarification")
+
+                            if not card or diagnosis["lighting_flow"]:
+                                break
+
+                            original = parse_json(raw_diagnosis)
+                            original["clarification"] = card
+
+                            followup = process_diagnosis(
+                                json.dumps(original, ensure_ascii=False),
+                                description,
+                                has_image,
+                                clarification_answer=clarification_answer,
+                                selection=selection,
+                            )["report"]
+
+                            accepted = followup.get("clarification")
+
+                            if (
+                                followup["recommended_action"] != "needs_more_info"
+                                or not accepted
+                                or accepted["question"] != card["question"]
+                            ):
+                                break
+
+                            if trace is not None:
+                                trace.diagnosis_type = "clarify_diagnosis"
+                                trace.difficulty = "unknown"
+                                trace.manual_status = "unavailable"
+
+                            logger.info(
+                                "A/S manual_clarification analysis_id=%s",
+                                analysis_id,
+                            )
+
+                            return followup
+                        method_trades = error.service_search
                 if isinstance(error, AnalysisOutputLimit):
                     tokens = min(6144, tokens * 3 // 2)
                     feedback = "필수 작업과 확인 방법을 유지하고 반복 설명을 줄여 길이 제한 안에서 작성하세요."
