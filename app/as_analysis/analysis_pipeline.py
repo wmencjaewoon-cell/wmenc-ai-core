@@ -291,8 +291,8 @@ class AnalysisPipeline:
                             )
 
                             return followup
-                        if error.service_search:
-                            method_trades = error.service_search
+                    if error.service_search:
+                        method_trades = error.service_search
                 if isinstance(error, AnalysisOutputLimit):
                     tokens = min(6144, tokens * 3 // 2)
                     feedback = "필수 작업과 확인 방법을 유지하고 반복 설명을 줄여 길이 제한 안에서 작성하세요."
