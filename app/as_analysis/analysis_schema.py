@@ -64,7 +64,27 @@ class RepairPermission(StructuredOutput):
     operation: Operation
 
 
-class DiagnosisOutput(StructuredOutput):
+class AssessmentFields(StructuredOutput):
+    """Internal judgments shared by the chat and specialist decoders, never API inputs."""
+    purpose: Literal["diagnose", "replace", "install", "clean", "maintain", "use", "recommend", "inquiry"] | None = None
+    information: Literal["sufficient", "missing"] | None = None
+    risk_level: Literal["low", "medium", "high", "unknown"] | None = None
+    difficulty: Literal["easy", "moderate", "hard", "unknown"] | None = None
+
+    @classmethod
+    def generation_schema(cls) -> dict:
+        # Request independent judgments on new generations, still read older JSON without them.
+        schema = cls.model_json_schema()
+        for name in AssessmentFields.model_fields:
+            prop = schema["properties"][name]
+            if "anyOf" in prop:
+                schema["properties"][name] = next(choice for choice in prop["anyOf"] if choice["type"] != "null")
+            if name not in schema["required"]:
+                schema["required"].append(name)
+        return schema
+
+
+class DiagnosisOutput(AssessmentFields):
     _clean_lists = field_validator(
         "observations", "possible_causes", "preconditions", "limitations", mode="before",
     )(unique_text_entries)
@@ -99,6 +119,8 @@ class PurchaseSearch(StructuredOutput):
 
 class ManualUnavailable(StructuredOutput):
     status: Literal["cannot_generate"]
+    reason: Literal["missing_information", "safety", "generation_error"] | None = None
+    clarification: Clarification | None = None
 
 
 class ManualOutput(StructuredOutput):
@@ -167,6 +189,14 @@ def manual_response_schema(kind: ManualKind, allowed_scope: list[dict]) -> dict:
     if kind not in {"self_repair", "self_replace"}:
         return MANUAL_MODELS[kind].model_json_schema()
     schema = MANUAL_ADAPTERS[kind].json_schema()
+    refusal = schema["$defs"]["ManualUnavailable"]
+    refusal["required"] = ["status", "reason", "clarification"]
+    refusal["properties"]["reason"] = {"type": "string", "enum": ["missing_information", "safety", "generation_error"]}
+    # Generate the actual action before the optional search metadata.
+    manual = schema["$defs"][MANUAL_MODELS[kind].__name__]
+    for group in ("limitations", "service_search", "purchase_search"):
+        manual["properties"][group] = manual["properties"].pop(group)
+    manual["required"] = list(manual["properties"])
     targets = list(dict.fromkeys(permission["target"] for permission in allowed_scope))
     step_properties = schema["$defs"]["RepairStep"]["properties"]
     step_properties["target"] = {"enum": [None, *targets, *approved_targets(allowed_scope)]}
