@@ -2,6 +2,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from app.as_analysis.clarification import Observations
 from app.chat_intent import Question
 from app.citations import CitationFilter
 from app.errors import ApiError
@@ -37,7 +38,7 @@ def _safe_source(source: SearchSource) -> bool:
 
 async def prepare_web_search(
     body: ChatRequest, question: Question, search: SearXNGClient, ollama: OllamaClient,
-    *, system_context: SystemContext, freshness: FreshSearch | None = None,
+    *, system_context: SystemContext, freshness: FreshSearch | None = None, repair: Observations | None = None,
 ) -> tuple[SearchMetadata, NewsResult | None]:
     if body.web_search == "off" or (freshness is not None and local_only(question.text)):
         return SearchMetadata(), None
@@ -86,7 +87,7 @@ async def prepare_web_search(
         ), None
     sources = []
     for source in result.results:
-        if not _safe_source(source):
+        if not _safe_source(source) or (repair and not repair.accepts_source(f"{source.title} {source.content}")):
             continue
         sources.append(source.model_copy(update={"id": len(sources) + 1}))
     return SearchMetadata(

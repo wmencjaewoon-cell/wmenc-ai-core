@@ -2,6 +2,8 @@
 
 import json
 
+from app.as_analysis.clarification import Observations
+from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.rules import detect_domain
 from app.as_analysis.targets import target_identity
 
@@ -26,6 +28,10 @@ safety_uncertain은 차단 불가, 접근 시 위험, 위험 설비와의 접촉
 원인·위치를 구분하면 clarify_diagnosis, 위험 여부를 이미 관찰한 사실로 안전하게 구분하면 clarify_safety다.
 질문으로 구분 가능한 상태를 safety_uncertain으로 확정하지 않는다.
 아직 알려주지 않은 관찰 사실을 묻는다. 고장 원인을 추측하게 하거나 분해·조작·재현을 요구하지 않는다.
+이전 질문은 답변의 맥락일 뿐 관찰 사실이 아니다. 선택한 내용만 누적하고 이후 정정을 우선한다.
+미확인 부품이나 구조를 전제로 질문하지 않는다. 이미 알려진 사실과 모순되는 선택지는 제외한다.
+답변 횟수로 난이도를 정하지 않는다. 확인한 범위로 해결이 가능하면 불필요한 질문을 생략한다.
+전문가가 필요하면 관찰한 증상과 연결해 직접 해결하기 어려운 이유와 점검할 범위를 구체적으로 설명한다.
 clarification에는 관찰 사실 한 가지를 묻는 질문과 서로 겹치지 않는 선택지 2~4개를 작성한다.
 value는 snake_case이며 모름은 unknown이다. 질문이 없으면 null이다.
 
@@ -59,8 +65,7 @@ DIAGNOSIS_DOMAIN_GUIDANCE = {
 않는다. 무거운 문·유리문·방화문이나 고정부 손상에는 단순 조정을 가정하지 않는다.
 """,
     "washbasin": """
-급수와 배수의 실제 누수 위치, 사용 중에만 새는지를 구분한다. 외부에서 확인되지 않은 하부 구조와 밸브를
-가정하지 않는다.
+급수, 배수 지연, 외부 누수를 구분한다. 배수구의 형태와 마개 유무는 제품마다 다르다. 하부 구조를 추정하지 않는다.
 """,
     "faucet": "수전 출수구의 지속 낙수와 손잡이·몸통·외부 연결부 누수를 구분한다. 특정 내부 부품은 단정하지 않는다.",
     "toilet": """
@@ -84,30 +89,11 @@ LIGHT_FAILURE_SCOPE_CARD = {
 }
 
 
-DIAGNOSIS_OPTION_GUIDANCE = {
-    "shower": "nozzle_spray(분사구), head_side_leak(헤드 몸체의 틈), hose_connection(호스와 그 이음부), shower_head(잠근 뒤 출수구 낙수), mixer_body(수전 몸통), unknown",
-    "door": "hinge_screw_loose, door_sagging, frame_or_floor_contact, unknown",
-    "washbasin": "faucet_outlet(수전 출수구), faucet_body(수전 몸통), under_sink(세면대 아래), unknown",
-}
-
-
 DIAGNOSIS_BRANCH_GUIDANCE = {
     "single_light_failure": "해당 전등에만 증상이 있다는 답변이다. 광원 교체 가능 여부와 접근 안전은 따로 판단한다.",
     "replaceable_bulb": "사용자 교체형이라는 답변이다. 실제 고장·호환성과 안전한 접근은 따로 판단한다.",
     "integrated_light": "일체형 답변이다. 실제 label을 우선하고, 배선 방식과 제품 전체 교체 가능 여부는 단정하지 않는다.",
     "multiple_power_failure": "다른 조명이나 기기도 함께 작동하지 않는다는 답변이다. 공통 전원 공급과 안전 상태를 먼저 평가한다.",
-    "shower_head": "물을 잠근 뒤 헤드 출수구 낙수다. 잔수와 지속 공급을 구분한다.",
-    "hose_connection": "누수 위치는 노출 호스 또는 그 이음부다. 물 차단과 사용자 탈착 구조를 외관·설명서로 확인할 수 있는지 판단한다. 풀림, 밀폐 불량, 호스 손상은 서로 구분한다.",
-    "head_side_leak": "헤드 옆면이나 틈에서 샌다는 답변이다. 호스 누수와 구분한다.",
-    "nozzle_spray": "정상 출수구에서 비정상 분사하는 분기다. 외부 표면 이물질이나 손상을 고려한다.",
-    "mixer_body": "수전 몸통·손잡이·벽 연결부 쪽이라는 답변이다. 다른 위치의 문제를 임의로 추가하지 않는다.",
-    "faucet_outlet": "수전 출수구 문제다. 근거 없이 하부 급배수 문제를 섞지 않는다.",
-    "faucet_body": "수전 몸통·손잡이 문제다. 근거 없이 트랩·배수구 문제를 섞지 않는다.",
-    "under_sink": "세면대 하부의 급수 연결부와 배수 연결부를 구분한다.",
-    "hinge_screw_loose": "외부 경첩 나사 풀림을 관찰했다는 답변이다. 작업 가능 조건은 따로 판단한다.",
-    "door_sagging": "문짝 처짐을 관찰했다는 답변이다. 나사 풀림을 확정하지 않는다.",
-    "frame_or_floor_contact": "문틀·바닥 간섭 위치에 대한 답변이다. 원인은 따로 판단한다.",
-    "friction_issue": "바닥 마찰 증상에 대한 답변이다. 안전하게 개선할 수 있는 원인이 있는지 판단한다.",
     "unknown": "상태를 모른다는 답변이다. 다른 입력에서 작업 부위와 안전 조건을 확인할 근거가 충분한지 평가한다. "
                "위치나 구조가 불확실하면 직접 수리 범위를 추정하지 않는다.",
 }
@@ -125,8 +111,9 @@ def build_diagnosis_prompt(
     clarification_answer: dict[str, str] | None = None,
     source_image_count: int = 0,
     video_frame_counts: list[int] | None = None,
+    *, prior_answers: tuple[str, ...] = (),
 ) -> str:
-    domain = detect_domain(description, clarification_answer)
+    domain = detect_domain(description, {"label": (clarification_answer or {}).get("label", "")})
     media = []
     if has_image:
         media.extend(f"사진 {index}" for index in range(1, source_image_count + 1))
@@ -141,7 +128,11 @@ def build_diagnosis_prompt(
         "visual_media_order": media,
         "clarification_answer": _clarification_observation(clarification_answer),
     }
-    instructions = []
+    if prior_answers:
+        data["previous_clarifications"] = [{"question": q, "label": label}
+                                           for q, label in zip(prior_answers[::2], prior_answers[1::2])]
+    facts = Observations(description + "\n" + (clarification_answer or {}).get("label", ""))
+    instructions = [facts.guidance] if facts.guidance else []
     if has_image:
         instructions.append("첨부 순서대로 확인한다. 같은 영상의 프레임은 시간순으로 비교한다.")
     else:
@@ -149,7 +140,7 @@ def build_diagnosis_prompt(
     if clarification_answer is not None:
         instructions.append("답변한 내용은 다시 묻지 않는다. 판단에 꼭 필요한 새 관찰이 없으면 clarification=null로 반환한다.")
         branch = DIAGNOSIS_BRANCH_GUIDANCE.get(clarification_answer.get("value", ""))
-        if branch:
+        if branch and (domain == "light" or clarification_answer.get("value") == "unknown"):
             instructions.append(branch)
     if domain in DIAGNOSIS_DOMAIN_GUIDANCE:
         instructions.append(DIAGNOSIS_DOMAIN_GUIDANCE[domain].strip())
@@ -162,8 +153,6 @@ def build_diagnosis_prompt(
                 + "\n범위가 이미 알려졌고 조명 형태를 물어야 한다면 사용자 교체형(replaceable_bulb), "
                 "일체형(integrated_light), 모름(unknown)으로 형태만 묻는다."
             )
-        elif domain in DIAGNOSIS_OPTION_GUIDANCE:
-            instructions.append("질문을 하는 경우 같은 뜻의 기존 선택값을 사용한다. " + DIAGNOSIS_OPTION_GUIDANCE[domain])
     return "\n".join([json.dumps(data, ensure_ascii=False), *instructions])
 
 
@@ -174,12 +163,11 @@ MANUAL_COMMON = """
 limitations에는 1차에 없는 중요한 한계나 구매·작업 조건만 추가한다. 새 항목이 없으면 빈 배열이다.
 전기 조작, 분해, 재현, 통전 시험이나 측정은 어느 필드에도 지시하지 않는다. 전문가 확인 범위와 근거만 설명한다.
 한 단계에 한두 문장만 작성하고 단계 및 중단 조건의 문구를 반복하지 않는다.
+사용자가 말하지 않은 증상이나 확인되지 않은 부품·구조에 대한 작업, 구매, 점검 안내를 추가하지 않는다.
 
-service_search에는 해당 증상을 점검·수리할 수 있는 구체적인 국내 수리 업종을 1~4개 넣는다.
-검색어는 해당 기술·설비 분야와 수리나 점검을 함께 적는다. 예를 들어 가구 손잡이 수리 또는 수전 점검처럼 작성한다.
-purchase_search를 작성하는 경우 item은 허용 물품 목록의 이름과 정확히 일치시킨다.
-물품의 용도와 국내 유통 경로에 맞춰 개별 판매 업종을 고른다. 철물점, 전문 자재점, 다이소, 생활용품점,
-편의점, 마트 등 실제 취급 가능성이 높은 유형만 쓴다. 이미 있는 준비물의 구매를 요구하지 않는다.
+service_search에는 설비 분야와 수리·점검을 함께 적은 국내 수리 업종을 최대 4개 넣는다.
+purchase_search가 허용되면 item은 물품 목록에서 그대로 복사하고 store_types에는 적합한 판매 업종만 넣는다.
+확실한 업종이 없으면 해당 검색 목록은 []로 둔다. 검색어가 없어도 진단과 안내는 작성한다. 빈 문자열과 중복은 쓰지 않는다.
 검색어는 짧은 업종 또는 판매점 유형이다. 지점명, 주소, 거리, 가격, 재고·수리 가능 여부는 작성하지 않는다.
 """
 
@@ -187,7 +175,7 @@ purchase_search를 작성하는 경우 item은 허용 물품 목록의 이름과
 SELF_REPAIR_GUIDANCE = """
 허용 범위에서 안전한 실제 해결 안내를 작성할 수 없다면 {"status":"cannot_generate"}를 반환한다.
 처음 하는 사람이 따라 할 수 있도록 준비부터 정상 작동 확인까지 작업에 맞게 보통 4~7단계로 작성한다.
-각 단계에는 짧은 title과 구체적인 detail을 넣는다. 단계 번호는 쓰지 않는다.
+각 단계에는 짧은 title과 24자 이상의 구체적인 detail을 넣는다. 단계 번호는 쓰지 않는다.
 prepare로 시작해 실제 조치를 repair에 쓰고 verify로 마친다. 일반적인 외부 상태 확인은 prepare에 적는다.
 prepare와 verify의 target은 null이다. 나머지 단계의 target은 allowed_scope의 target_id를 사용한다.
 detail의 조치 문장에는 그 ID의 대상 전체 이름 또는 제공된 동의어와 실제 조치 동사를 함께 쓴다.
@@ -203,7 +191,7 @@ verify에는 시험 방법과 정상일 때의 상태를 모두 쓴다. 같은 �
 주의 사항과 stop_conditions에는 고착·파손, 안전 조건 불충족, 증상 악화·재발 등 구체적인 중단 조건과 대응을 쓴다.
 
 repair_steps를 작성한 뒤 사용한 공구·준비물의 통용 명칭만 tools에 넣는다. 손으로만 하면 공구를 만들지 않는다.
-parts에는 실제 단계에서 쓰는 수리 자재를 기재하고 각각 purchase_search에 연결한다.
+parts에는 repair의 detail에서 실제로 쓰는 자재만 같은 이름으로 적는다. 공구와 부품을 중복 기재하지 않는다.
 단순 확인·차단·물기 닦기는 해결 행동이 아니다. 배선·전기 내부, 가스·보일러 내부, 매립 배관·구조체 등 위험 작업은 금지한다.
 """
 
@@ -237,7 +225,9 @@ MANUAL_SYSTEM_PROMPTS = {
 교체할 대상마다 compatibility를 먼저 작성한다. 확인 가능한 모델 표기나 연결부, 구성품의 호환 확인을 쓴다.
 사용자가 확인한 제품 표기와 실제 연결 형식을 대조한다. 사용자가 보고하지 않은 일반 규격 예시도 쓰지 않는다.
 remove에는 기존 부품 분리, repair에는 새 교체품 장착과 고정을 적는다.
-교체품은 허용 대상명을 포함해 parts와 purchase_search에 기재한다.
+repair의 detail 한 문장 안에 '새'와 대상 전체 이름, 맞추는 위치와 실제 장착 동작을 함께 쓴다.
+예를 들어 구조에 맞는 경우 '새 [대상 전체 이름]을 …에 맞춰 장착합니다'처럼 쓴다.
+제목이나 parts에만 새 제품을 쓰거나 기존 부품을 조이는 것으로 끝내지 않는다. 교체품은 parts에 필수다.
 """,
     "complex": MANUAL_COMMON + PROFESSIONAL_GUIDANCE + PASSIVE_CHECK_GUIDANCE + """
 repair_overview는 전문가의 원인 확인, 조건부 보수·교체, 복구·작동 확인 순으로 큰 흐름을 작성한다.
@@ -252,6 +242,28 @@ purchase_search는 전문가가 호환성을 확인한 후 참고할 likely_part
 직접 확인·조작이나 구매를 안내하지 않는다. 전문가가 확인할 항목, 근거 있는 예상 교체품과 전문 업종만 안내한다.
 """,
 }
+
+
+def manual_retry_feedback(error: ManualValidationError, kind: str) -> str:
+    """Only return validator-owned instructions, never echo the rejected model output."""
+    if error.code in {"manual_json_invalid", "empty_model_output"}:
+        return "설명이나 코드 블록 없이 닫는 괄호까지 완전한 JSON 객체 하나를 작성한다."
+    if error.code == "manual_unavailable":
+        return ("허용 범위와 작업 전제만으로 실제 조치가 가능한지 다시 판단한다. 구매처는 생략해도 된다. "
+                "구조나 안전 조건을 추측해야 하면 계속 cannot_generate로 답한다.")
+    feedback = str(error)
+    if error.field:
+        feedback += f" 확인할 필드: {error.field} ({error.schema_issue or error.code})."
+    if error.code in {"procedure_repair_missing", "procedure_operation_missing", "scope_replacement_target_missing",
+                      "procedure_compatibility_missing", "procedure_phase_order", "parts_replacement_missing"} or (
+        error.field in {"repair_steps", "parts"}
+    ):
+        if kind == "self_replace":
+            feedback += (" 같은 교체 대상 ID로 compatibility 후 repair를 쓴다. repair의 detail에 새 교체품의 전체 이름과 "
+                         "구체적인 장착 방법을 한 문장에 쓰고 parts에 같은 이름을 넣는다. 마지막은 verify다.")
+        elif kind == "self_repair":
+            feedback += " repair의 detail에 허용 대상 전체 이름과 해당 operation의 실제 조치를 함께 쓴다. 새 부품 교체는 금지한다."
+    return feedback
 
 
 def build_manual_prompt(

@@ -692,13 +692,55 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 selection = {"question_id": card["id"], "option_id": option["id"]}
                 reply = await self.chat(option["label"], history=[{"role": "user", "content": question}],
                                         clarification_answer=selection, web_search="off")
-                self.assertFalse(reply.raise_for_status().json()["repair_result"]["repair_steps"])
+                second = reply.raise_for_status().json()["repair_result"]
+                self.assertFalse(second["repair_steps"])
+                self.assertEqual(second["recommended_action"], "needs_more_info")
+                self.assertNotEqual(second["clarification"]["question"], card["question"])
                 followup = self.ollama_requests[-1]
                 self.assertNotIn("guide", followup["format"]["properties"])
                 facts = json.loads(followup["messages"][-1]["content"])
                 self.assertEqual(facts["answered_clarification"]["value"], option["value"])
                 self.assertEqual(facts["request"], "symptom_assessment")
         self.assertEqual(len(self.ollama_requests), 4)
+
+    async def test_drainage_followup_uses_reported_facts_and_only_relevant_sources(self):
+        self.search_payload["results"] = [
+            result("https://example.com/a", title="세면대 급수 누수", content="수전 누수 안내"),
+            result("https://example.com/b", title="세면대 배수 속도", content="물이 천천히 빠지는 증상"),
+            result("https://example.com/c", title="싱크대 배수", content="싱크대 물 빠짐"),
+        ]
+        self.repair_draft = repair_draft(
+            issue_area="세면대", recommended_action="needs_more_info",
+            clarification={"question": "거름망을 제거한 후 배수구에서 물이 새나요?", "options": [
+                {"value": "leak", "label": "누수가 있어요"}, {"value": "normal", "label": "정상적으로 빠져요"},
+            ]},
+        )
+        history, selection = [], None
+        question = "세면대 배수 불량이에요."
+        for choice in ("slow_flow", "clear_inlet", "one_fixture"):
+            data = (await self.chat(question, history=history, web_search="on", image_search="off",
+                                    clarification_answer=selection)).raise_for_status().json()
+            if not history:
+                self.assertEqual([item["url"] for item in data["sources"]], ["https://example.com/b"])
+            self.assertNotIn("누수", data["answer"])
+            self.assertNotIn("거름망", data["answer"])
+            card = data["repair_result"]["clarification"]
+            option = next(item for item in card["options"] if item["value"] == choice)
+            history.append({"role": "user", "content": question})
+            selection = {"question_id": card["id"], "option_id": option["id"]}
+            question = option["label"]
+        self.assertIn("천천히", self.ollama_requests[-1]["messages"][-1]["content"])
+
+    async def test_guide_ignores_empty_or_duplicate_supplies_without_retry(self):
+        self.repair_draft = shower_guide()
+        self.repair_draft["guide"]["tools"] += ["", " 몽키스패너 "]
+        self.repair_draft["guide"]["parts"] += ["고무 패킹", " "]
+        self.repair_draft["stop_conditions"] *= 2
+        report = (await self.chat("샤워기 호스 교체 방법 알려줘.", web_search="off")).raise_for_status().json()["repair_result"]
+        self.assertEqual(report["procedure_status"], "validated")
+        self.assertEqual(len(self.ollama_requests), 1)
+        self.assertEqual([tool["name"] for tool in report["tools"]], ["몽키스패너"])
+        self.assertEqual(len(report["parts"]), 2)
 
     async def test_thinking_opt_in_only_applies_to_free_text(self):
         settings = Settings(OLLAMA_MODEL="qwen3.5:35b", OLLAMA_THINK="true")
@@ -805,6 +847,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         report = response.raise_for_status().json()["repair_result"]
         self.assertIn("ollama_timeout", report["validation_failure_codes"])
         self.assertEqual(report["procedure_status"], "validation_failed")
+        self.assertIn("판단 보류", response.json()["answer"])
         self.assertFalse(report["repair_steps"])
 
     async def test_regular_chat_and_design_have_null_repair_result(self):

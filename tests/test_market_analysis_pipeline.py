@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import httpx
 
 from app.as_analysis.analysis_pipeline import AnalysisGenerationError, AnalysisPipeline
+from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.prompts import build_diagnosis_prompt
 from app.as_analysis.report import process_diagnosis
 from app.config import Settings
@@ -688,9 +689,6 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         for bad in (
             self_manual(safety_uncertain=False), out_of_scope, only_checks, repeated, vague_repair, different_object, dangerous, live_contact,
             unsafe_stop, invented_spec, self_manual(tools=["십자드라이버", "플라이어"]),
-            self_manual(service_search=["인테리어 업체"]), self_manual(service_search=["철물점"]),
-            self_manual(purchase_search=[{"item": "경첩", "store_types": ["철물점"]}]),
-            self_manual(purchase_search=[{"item": "십자드라이버", "store_types": ["가나철물 강남점 3층"]}]),
         ):
             with self.subTest(manual=bad):
                 outputs = [ollama_response(diagnosis()), ollama_response(bad), ollama_response(self_manual())]
@@ -699,6 +697,114 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(post.call_count, 3)
                 self.assertEqual(report["possible_causes"], diagnosis()["possible_causes"])
                 self.assertNotIn("분전반", " ".join(report["repair_steps"]))
+
+    async def test_invalid_search_metadata_cannot_expand_scope_or_trigger_regeneration(self):
+        for manual in (
+            self_manual(service_search=["인테리어 업체"]), self_manual(service_search=["철물점"]),
+            self_manual(purchase_search=[{"item": "경첩", "store_types": ["철물점"]}]),
+            self_manual(purchase_search=[{"item": "십자드라이버", "store_types": ["가나철물 강남점 3층"]}]),
+            self_manual(purchase_search=[None, {}, {"item": ["bad"]}], service_search=None),
+            self_manual(purchase_search=123, service_search={"untrusted": "지점"}),
+            self_manual(purchase_search=[], service_search=["콘센트를 분해합니다 수리"]),
+        ):
+            with self.subTest(manual=manual), self.model_replies(
+                side_effect=[ollama_response(diagnosis()), ollama_response(manual)],
+            ) as post:
+                report = await self.pipeline.for_market(DESCRIPTION)
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual(report["recommended_action"], "self_repair")
+                self.assertEqual(len(report["repair_steps"]), 4)
+                self.assertEqual(report["service_search"], ["가구 손잡이 수리"])
+                self.assertEqual([item["item"] for item in report["purchase_search"]], ["십자드라이버"])
+                self.assertNotIn("강남점", str(report))
+
+    async def test_aliases_merge_valid_stores_and_remove_empty_list_entries(self):
+        manual = replacement_manual(
+            parts=["배수 거름망", "", " 배수 거름망 ", None], tools=["", "손"],
+            service_search=["", "철물점", "싱크대 배수 설비", "싱크대 배수 설비"],
+            purchase_search=[
+                {"item": "배수구거름망", "store_types": ["주방용품점", "비공개지점", "주방용품점"]},
+                {"item": "배수  거름망", "store_types": ["생활용품점", None]},
+                {"item": "배수 거름망 손잡이", "store_types": ["잡화점"]},
+                {"item": "배수 거름망 10mm", "store_types": ["전문점"]},
+            ],
+        )
+        manual["stop_conditions"] *= 2
+        trace = AnalysisTrace(model="fixture")
+        with self.model_replies(side_effect=[ollama_response(replacement_diagnosis()), ollama_response(manual)]) as post, \
+                self.assertLogs("app.as_analysis", level="INFO") as logs:
+            report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", trace=trace)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(trace.validation_failure_codes, [])
+        self.assertEqual(trace.manual_status, "validated")
+        self.assertEqual(report["purchase_search"], replacement_manual()["purchase_search"])
+        self.assertEqual(report["stop_conditions"], replacement_manual()["stop_conditions"])
+        self.assertEqual(report["parts"], ["배수 거름망"])
+        self.assertEqual(len(trace.steps), len(report["repair_steps"]))
+        self.assertIn("unmapped=2", str(logs.output))
+        self.assertNotIn("비공개지점", str(logs.output))
+        self.assertNotIn("배수 거름망", str(logs.output))
+
+    async def test_professional_advice_keeps_only_matched_parts(self):
+        diagnosed = diagnosis(assessment="complex", allowed_scope=[], preconditions=[])
+        manual = complex_manual(purchase_search=[
+            {"item": "레일", "store_types": ["철물점"]},
+            {"item": "서랍레일", "store_types": ["가구 부속 전문점", "가정집"]},
+            {"item": "수평계", "store_types": ["공구점"]},
+        ])
+        with self.model_replies(side_effect=[ollama_response(diagnosed), ollama_response(manual)]) as post:
+            report = await self.pipeline.for_market("서랍 레일이 휘었고 서랍이 들어가지 않아요.")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(report["recommended_action"], "complex")
+        self.assertEqual(report["purchase_search"], complex_manual()["purchase_search"])
+
+    async def test_ambiguous_aliases_and_other_components_do_not_match(self):
+        from app.as_analysis.repair_validation import purchase_item
+
+        allowed = ["가구 경첩", "가구 경첩 고정 나사", "방문 경첩"]
+        self.assertEqual(purchase_item("가구 힌지", allowed), "가구 경첩")
+        self.assertEqual(purchase_item("수납장경첩나사", allowed), "가구 경첩 고정 나사")
+        self.assertIsNone(purchase_item("경첩", allowed))
+        self.assertIsNone(purchase_item("방문 경첩 나사", allowed))
+        self.assertIsNone(purchase_item("싱크대 힌지", [*allowed, "수납장 경첩"]))
+        self.assertIsNone(purchase_item("규격 10mm", ["규격 12mm"]))
+
+    async def test_replacement_requires_installation_and_retries_with_original_scope(self):
+        manual = replacement_manual()
+        manual["repair_steps"][3]["detail"] = "배수 거름망을 제품 설명서에 따라 새 제품으로 교체합니다."
+        outputs = [ollama_response(replacement_diagnosis()), ollama_response(manual), ollama_response(replacement_manual())]
+        trace = AnalysisTrace(model="fixture")
+        with self.model_replies(side_effect=outputs) as post:
+            report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", trace=trace)
+        self.assertEqual(trace.validation_failure_codes, ["procedure_repair_missing"])
+        self.assertEqual(trace.manual_status, "validated")
+        self.assertEqual(report["recommended_action"], "self_repair")
+        first, retry = [call.kwargs["json"] for call in post.call_args_list[1:]]
+        self.assertEqual(first["format"], retry["format"])
+        self.assertIn("장착 방법", retry["messages"][-1]["content"])
+        self.assertNotIn(manual["repair_steps"][3]["detail"], str(report))
+
+    async def test_insufficient_authorization_prompts_for_observation_before_manual(self):
+        incomplete = diagnosis(allowed_scope=[], preconditions=[])
+        with self.model_replies(return_value=ollama_response(incomplete)) as post:
+            report = await self.pipeline.for_market(DESCRIPTION)
+        post.assert_called_once()
+        self.assertEqual(report["recommended_action"], "needs_more_info")
+        self.assertTrue(report["clarification"]["options"])
+        self.assertFalse(report["repair_steps"])
+
+    async def test_optional_metadata_does_not_hide_missing_safety_or_unsafe_steps(self):
+        unsafe = replacement_manual(service_search=[], purchase_search=[{}])
+        unsafe["repair_steps"][3]["detail"] += " 콘센트를 분해하고 배선을 연결합니다."
+        for manual in (unsafe, replacement_manual(stop_conditions=["", " "]), replacement_manual(parts=[" "])):
+            with self.subTest(manual=manual), self.model_replies(side_effect=[
+                ollama_response(replacement_diagnosis()), ollama_response(manual), ollama_response(manual),
+            ]) as post:
+                report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.")
+                self.assertEqual(post.call_count, 3)
+                self.assertEqual(report["recommended_action"], "expert_required")
+                self.assertFalse(report["repair_steps"] or report["purchase_search"])
+                self.assertNotIn("배선", str(report))
 
     async def test_danger_found_in_professional_advice_is_rejected(self):
         diagnosed = diagnosis(assessment="expert_required", hazards=["electrical"], allowed_scope=[], preconditions=[])
@@ -717,12 +823,38 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.call_count, 2)
         self.assertEqual(report["stop_conditions"], [warning])
 
-    async def test_two_invalid_manuals_preserve_replacement_diagnosis_for_referral(self):
+    async def test_empty_purchase_list_does_not_invalidate_corrected_replacement(self):
         outputs = [ollama_response(replacement_diagnosis()), ollama_response(replacement_manual(parts=[])),
                    ollama_response(replacement_manual(purchase_search=[]))]
-        with self.model_replies(side_effect=outputs) as post:
+        with self.model_replies(side_effect=outputs) as post, patch(
+            "app.as_analysis.report.verified_item_store_types", return_value=(),
+        ):
             report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", [])
         self.assertEqual(post.call_count, 3)
+        self.assertEqual(report["recommended_action"], "self_repair")
+        self.assertIn("확인할 필드: parts", post.call_args.kwargs["json"]["messages"][-1]["content"])
+        self.assertEqual(report["parts"], ["배수 거름망"])
+        self.assertTrue(report["repair_steps"])
+        self.assertEqual(report["purchase_search"], [])
+
+    async def test_two_invalid_manuals_preserve_replacement_diagnosis_for_referral(self):
+        manual = replacement_manual()
+        manual["repair_steps"][3]["detail"] = "배수 거름망을 손으로 잡고 기존 위치에 맞춰 천천히 장착합니다."
+        outputs = [ollama_response({**replacement_diagnosis(), "assessment": "self_repair"}),
+                   ollama_response(manual), ollama_response({"status": "cannot_generate"})]
+        trace = AnalysisTrace(model="fixture")
+        answer = {"question": "어느 부분이 갈라졌나요?", "value": "strainer", "label": "배수 거름망이에요"}
+        with self.model_replies(side_effect=outputs) as post, self.assertLogs("app.as_analysis", level="INFO") as logs:
+            report = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", clarification_answer=answer, trace=trace)
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(trace.validation_failure_codes, ["procedure_repair_missing", "manual_unavailable"])
+        self.assertEqual(trace.manual_status, "unavailable")
+        self.assertFalse(trace.steps)
+        self.assertIn("codes=procedure_repair_missing,manual_unavailable", str(logs.output))
+        retry = post.call_args.kwargs["json"]["messages"][-1]["content"]
+        self.assertIn("새 교체품", retry)
+        self.assertIn("compatibility", retry)
+        self.assertIn("검증하지 못했습니다", report["reason"])
         self.assertEqual(report["recommended_action"], "expert_required")
         self.assertEqual(report["possible_causes"], replacement_diagnosis()["possible_causes"])
         self.assertFalse(report["parts"])
@@ -738,6 +870,8 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["hazards"], ["electrical"])
         self.assertEqual(report["risk_level"], "high")
         self.assertTrue(report["safety_uncertain"])
+        self.assertIn("위험", report["reason"])
+        self.assertNotIn("검증하지 못했습니다", report["reason"])
         self.assertFalse(report["safe_checks"])
         self.assertFalse(report["repair_steps"])
 

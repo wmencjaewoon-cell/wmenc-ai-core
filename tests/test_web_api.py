@@ -367,6 +367,30 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["report"]["recommended_action"], "self_repair")
         self.assertEqual(data["steps"][-1]["phase"], "verify")
 
+    async def test_observations_precede_unconfirmed_replacement_across_turns(self):
+        description = "세면대 배수 불량이에요."
+        assumed = diagnosis(issue_area="세면대", assessment="self_replace",
+                            problem_summary="거름망을 제거한 후 물이 새고 있어요.",
+                            allowed_scope=[{"target": "배수 거름망", "operation": "replace"}],
+                            preconditions=["거름망이 손으로 분리되는지 확인합니다."],
+                            possible_causes=["배수 거름망 손상 때문에 누수가 생겼습니다."])
+        self.responses = [ollama_response(assumed)] * 3
+        selection = None
+        for choice in ("slow_flow", "clear_inlet", "one_fixture"):
+            result = (await self.post_analysis(description=description, include_images=False,
+                                               clarification_answer=selection)).raise_for_status().json()
+            self.assertEqual(result["status"], "needs_more_info")
+            self.assertEqual(result["diagnostics"]["manual_status"], "not_requested")
+            self.assertNotIn("거름망", str(result["report"]))
+            self.assertNotIn("누수", str(result["report"]))
+            card = result["clarification"]
+            option = next(item for item in card["options"] if item["value"] == choice)
+            selection = {"question_id": card["id"], "option_id": option["id"]}
+        self.assertEqual(len(self.model_requests), 3)
+        data = json.loads(self.model_requests[-1]["messages"][-1]["content"].splitlines()[0])
+        self.assertIn("천천히", data["previous_clarifications"][0]["label"])
+        self.assertIn("없었어요", data["clarification_answer"]["label"])
+
     async def test_followup_choice_is_bound_to_user_and_input(self):
         self.responses = [ollama_response(diagnosis(clarification=QUESTION)), ollama_response(diagnosis()),
                           ollama_response(self_manual())]
@@ -452,6 +476,8 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["diagnostics"]["validation_failure_codes"], ["scope_unapproved_target"] * 2)
         self.assertEqual(result["report"]["recommended_action"], "expert_required")
         self.assertIn("가구 손잡이 수리", result["report"]["service_search"])
+        self.assertIsNone(result["report"]["can_self_repair"])
+        self.assertIn("검증하지 못했습니다", result["report"]["reason"])
         self.assertTrue(result["report"]["possible_causes"])
         self.assertFalse(result["steps"] or result["images"] or self.search_queries)
 

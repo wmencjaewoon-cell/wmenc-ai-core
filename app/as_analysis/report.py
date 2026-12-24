@@ -1,28 +1,33 @@
 """Validate model output and build the Market result contract."""
 
 import json
+import logging
 import re
 from typing import Any, get_args
+from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
 )
-from app.as_analysis.clarification import distinct_options, insufficient, observation_card, repeated_question
+from app.as_analysis.clarification import Observations, distinct_options, insufficient, repeated_question
 from app.as_analysis.lighting import LightingFacts, lighting_assessment, lighting_facts
 from app.as_analysis.diagnostics import ValidatedStep
 from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
 from app.as_analysis.repair_validation import (
     BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, PASSIVE_OBSERVATION_CHECK, REPAIR_ACTIONS, ManualValidationError,
     RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
-    validate_self_repair, validate_specifications, validate_store_types,
+    purchase_item, valid_store_type, validate_self_repair, validate_specifications,
 )
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import approved_targets, target_reference
 from app.product_catalog import verified_item_store_types
 from app.repair_followup import SelectedOption
 from app.repair_schema import RepairResult
+
+logger = logging.getLogger(__name__)
+_MANUAL_JSON = TypeAdapter(Any)
 
 
 ALLOWED_HAZARDS = set(get_args(Hazard))
@@ -1045,19 +1050,43 @@ def process_diagnosis(
     lighting_flow = False
     answer = clarification_answer or {}
     prior = selection.prior_values if selection and selection.flow == "repair" else ()
+    facts = Observations("\n".join([description, *prior[1::2], answer.get("label", ""),
+                                    *(seed.get("observations", []) if has_image else [])]),
+                         (*prior[::2], answer["question"]) if answer.get("question") else ())
+    unconfirmed = any(not facts.compatible(item["target"]) for item in allowed_scope) or any(
+        not facts.supports_parts(condition) for condition in preconditions
+    )
+    if output and not (emergency or hazards):
+        for field in ("possible_causes", "limitations"):
+            seed[field] = [item for item in seed[field] if facts.supports_inspection(item)]
+        for field in ("issue_area", "problem_summary", "reason"):
+            if not facts.supports_inspection(seed.get(field, "")):
+                seed.pop(field, None)
+    has_replacement_scope = any(item["operation"] == "replace" for item in allowed_scope)
+    incomplete_scope = assessment in {"self_repair", "self_replace"} and (
+        not allowed_scope or not preconditions or not seed.get("possible_causes")
+        or any(re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", item["target"]) for item in allowed_scope)
+        or (assessment == "self_replace" and not has_replacement_scope)
+    )
     # A verbatim symptom in safety_evidence can still leave the affected area unknown.
     # Only allow an observation question here, never use this exception to approve work.
     scope_only = (grounded_safety_evidence and not has_image and not answer
                   and light_failure(description) and observed_safety(description) is None)
     if output and not final_answer and not (hazards or emergency) and (not grounded_safety_evidence or scope_only):
         card = _safe_clarification(seed.get("clarification"), safety_question=assessment in {"clarify_safety", "safety_uncertain"})
-        if card and any(repeated_question(card["question"], old) for old in (*prior[::2], answer.get("question", ""))):
-            card = None
+        if card:
+            choices = [item for item in card["options"] if facts.accepts_option(item["label"])]
+            card = normalize_clarification({**card, "options": choices}) if facts.accepts_question(card["question"]) else None
         if answer.get("value") != "unknown" and len(prior) < 4:
             clarification = card
-            if (not card and not answer and (assessment == "clarify_diagnosis" or
-                    (not has_image and insufficient(description) and not grounded_safety_evidence))):
-                clarification = observation_card(description)
+            if assessment not in {"clarify_safety", "safety_uncertain"} and not grounded_safety_evidence:
+                needs_detail = assessment in {"complex", "expert_required"}
+                missing = unconfirmed or incomplete_scope or assessment == "clarify_diagnosis"
+                sparse = not has_image and insufficient(description)
+                if needs_detail or missing or (not answer and sparse):
+                    fallback = facts.next_card(general=missing or sparse)
+                    if not card or (not answer and (facts.contact or facts.drainage)):
+                        clarification = fallback or card
         if lighting_subject(description) and not (card and (assessment == "clarify_safety"
                 or ELECTRICAL_SAFETY_QUERY.search(compact(card["question"])))):
             lighting, lighting_result, next_card = _lighting_decision(description, clarification_answer, selection)
@@ -1116,22 +1145,22 @@ def process_diagnosis(
     elif assessment == "clarify_diagnosis":
         assessment = "expert_required"
         seed["reason"] = "현재 정보로는 정확한 수리 방법을 정하기 어려워 외부 상태 확인과 전문가 점검을 권장합니다."
+    elif unconfirmed and assessment in {"self_repair", "self_replace"}:
+        assessment = "expert_required"
+        seed["reason"] = "대상 부품의 유무와 고정 방식을 확인할 수 없어 직접 분리하는 방법은 안내하기 어렵습니다."
     elif assessment in {"self_repair", "self_replace"}:
-        has_replacement_scope = any(item["operation"] == "replace" for item in allowed_scope)
-        uses_choice_code = any(re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", item["target"]) for item in allowed_scope)
         if not has_image and (clarification_answer or {}).get("value") == "unknown":
             assessment = "expert_required"
             seed["reason"] = "추가 확인에서 작업 조건을 확정하기 어려워 전문가 점검을 권장합니다."
-        elif (
-            not allowed_scope or not preconditions or not seed["possible_causes"] or uses_choice_code
-            or (assessment == "self_replace" and not has_replacement_scope)
-        ):
+        elif incomplete_scope:
             assessment = "complex"
             seed["reason"] = "현재 확인된 내용으로는 직접 해결할 수 있는 작업을 정하기 어려워 전문가 점검을 권장합니다."
         elif has_replacement_scope:
             assessment = "self_replace"
 
     action, risk, uncertain, repairability = DIAGNOSIS_ASSESSMENTS[assessment]
+    if action in {"expert_required", "complex"} and not uncertain and (advice := facts.expert_context()):
+        seed.setdefault("reason", advice[0])
     if clarification and action == "needs_more_info":
         risk = "unknown"
     if lighting_result and action == "expert_required":
@@ -1168,6 +1197,60 @@ def process_diagnosis(
     }
 
 
+def _search_terms(value: Any) -> list[str]:
+    terms = [value] if isinstance(value, str) else value
+    return [term for term in normalize_search_terms(terms, max_items=32) if len(term) >= 2]
+
+
+def _service_suggestions(
+    raw: Any, scope: list[dict], hazards: list[str], description: str, answer: dict | None, facts: Observations,
+) -> list[str]:
+    terms = [term for term in filter_service_search(_search_terms(raw)) if hazards or facts.compatible(term)]
+    if terms:
+        return terms[:4]
+    targets = approved_targets(scope)
+    trades = [target.trade for target in targets.values() if target.trade]
+    return filter_service_search(_search_terms(trades or diagnosis_service_terms(description, answer, hazards)))[:4]
+
+
+def _purchase_suggestions(
+    raw: Any, report: dict, analysis_id: UUID | None,
+) -> list[dict[str, Any]]:
+    """Use only validated items. A failed lookup cannot authorize a new item or invalidate work."""
+    direct = report["recommended_action"] == "self_repair"
+    allowed = report["parts"] + report["tools"] if direct else report["likely_parts"]
+    stores: dict[str, list[str]] = {}
+    unmatched = invalid_stores = mapped = supplemented = 0
+    entries = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+    for entry in entries[:32]:
+        name = entry.get("item") if isinstance(entry, dict) else None
+        item = purchase_item(name, allowed) if isinstance(name, str) and 0 < len(name.strip()) <= 80 else None
+        if item is None:
+            unmatched += 1
+            continue
+        mapped += item != name
+        original = entry.get("store_types")
+        terms = [term for term in _search_terms(original) if valid_store_type(term)]
+        invalid_stores += (len(original) if isinstance(original, list) else 1) - len(terms)
+        if terms:
+            stores.setdefault(item, []).extend(terms)
+    if direct:
+        for item in allowed:
+            if item not in stores:
+                known = [term for term in _search_terms(list(verified_item_store_types(item))) if valid_store_type(term)]
+                if known:
+                    stores[item] = known
+                    supplemented += 1
+    # Give actual parts priority over optional tools when the API's six slots fill up.
+    suggestions = normalize_purchase_search([
+        {"item": item, "store_types": stores[item]} for item in allowed if item in stores
+    ])
+    if raw != suggestions:
+        logger.info("A/S purchase_metadata analysis_id=%s unmapped=%d mapped=%d filtered_stores=%d catalog=%d kept=%d",
+                    analysis_id, unmatched, mapped, invalid_stores, supplemented, len(suggestions))
+    return suggestions
+
+
 def complete_diagnosis_report(
     diagnosis: dict[str, Any],
     raw_manual_text: str | None,
@@ -1176,6 +1259,7 @@ def complete_diagnosis_report(
     *,
     clarification_answer: dict[str, str] | None = None,
     steps: list[ValidatedStep] | None = None,
+    analysis_id: UUID | None = None,
 ) -> dict[str, Any]:
     """검증된 안내만 기존 report에 합친다. 실패하면 호출자가 한 번 재생성할 수 있다."""
     report = normalize_report(diagnosis["report"])
@@ -1189,8 +1273,25 @@ def complete_diagnosis_report(
         raise ManualValidationError("1차 진단에서 안전한 직접 수리 범위를 확인해야 합니다.", code="unsafe_self_repair_scope")
 
     kind = get_manual_kind(report)
+    evidence = "\n".join([description, (clarification_answer or {}).get("label", ""), *report["observations"]])
+    facts = Observations(evidence)
+    purchases = None
     try:
-        manual = MANUAL_ADAPTERS[kind].validate_json(raw_manual_text or "")
+        payload = _MANUAL_JSON.validate_json(raw_manual_text or "")
+        if isinstance(payload, dict) and payload.get("status") == "ok":
+            # Only detach auxiliary fields permitted by this schema. Restricted experts
+            # still reject any purchase field, and unknown fields remain forbidden.
+            if "purchase_search" in MANUAL_MODELS[kind].model_fields:
+                purchases = payload.get("purchase_search", [])
+                payload["purchase_search"] = []
+            raw_service = payload.get("service_search")
+            service = _service_suggestions(
+                raw_service, diagnosis["allowed_scope"], report["hazards"], description, clarification_answer, facts,
+            )
+            payload["service_search"] = service
+            if raw_service != service:
+                logger.info("A/S service_metadata analysis_id=%s kept=%d", analysis_id, len(service))
+        manual = MANUAL_ADAPTERS[kind].validate_python(payload)
     except ValidationError as error:
         issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
         schema_issue = issue["type"]
@@ -1216,23 +1317,23 @@ def complete_diagnosis_report(
     manual_limits = fields.pop("limitations")
     instructions = list(manual_limits)
     for field, items in fields.items():
-        if field == "purchase_search":
-            instructions.extend(term for item in items for term in (item["item"], *item["store_types"]))
-        elif field != "repair_steps":
+        if field not in {"repair_steps", "purchase_search", "service_search"}:
             instructions.extend(items)
-    required_purchases = set()
     if isinstance(manual, SelfRepairManual):
         instructions += [f"{step.title}. {step.detail}" for step in manual.repair_steps]
     if any(contains_unsafe_work(item) for item in instructions):
         raise ManualValidationError("사용자에게 위험 설비의 조작·분해·수리 방법을 제공하지 마세요.", code="unsafe_procedure")
-    validate_specifications(
-        "\n".join(instructions),
-        "\n".join([description, (clarification_answer or {}).get("label", ""), *report["observations"]]),
-    )
+    contextual_fields = ("professional_checks", "likely_parts", "repair_overview", "parts")
+    if not report["hazards"] and (
+        any(not facts.compatible(item) for field in contextual_fields for item in fields.get(field, []))
+        or any(not facts.supports_inspection(item) for item in fields.get("safe_checks", []))
+        or isinstance(manual, SelfRepairManual) and not facts.supports_parts("\n".join(instructions))
+    ):
+        raise ManualValidationError("확인되지 않은 부품이나 다른 증상을 전제로 안내하지 마세요.", code="unconfirmed_detail")
+    validate_specifications("\n".join(instructions), evidence)
 
     if isinstance(manual, SelfRepairManual):
         validate_self_repair(manual, diagnosis["allowed_scope"], replacement=kind == "self_replace")
-        required_purchases.update(manual.parts)
         conditions = " ".join(diagnosis["preconditions"])
         fields["repair_steps"] = [
             f"작업 가능 조건 확인: {conditions} 조건을 확인할 수 없으면 작업을 시작하지 마세요.",
@@ -1244,34 +1345,14 @@ def complete_diagnosis_report(
         **fields,
         "limitations": [*report["limitations"], *manual_limits],
     })
-    if any(
-        len(result[field]) != len(items)
-        for field, items in fields.items()
-        if field not in {"safe_checks", "professional_tools"}
-    ):
-        raise ManualValidationError("목록의 빈 문구, 중복 항목, 잘못된 검색어를 정리하세요.", code="manual_list_invalid")
-
-    result["service_search"] = filter_service_search(result["service_search"])
-    if not result["service_search"]:
-        raise ManualValidationError("service_search에 증상을 실제로 수리하는 전문 업종을 넣으세요.", code="service_search_invalid")
-    allowed_items = set(result["tools"] + result["parts"] if action == "self_repair" else result["likely_parts"])
-    for original, purchase in zip(fields.get("purchase_search", []), result["purchase_search"], strict=True):
-        if purchase["item"] not in allowed_items or len(purchase["store_types"]) != len(original["store_types"]):
-            raise ManualValidationError("구매처는 물품 목록의 정확한 이름과 유효한 판매 업종으로 작성하세요.",
-                                        code="purchase_item_mismatch")
-        validate_store_types(purchase["store_types"])
-    if action == "self_repair":
-        items = {purchase["item"] for purchase in result["purchase_search"]}
-        for item in [*result["parts"], *result["tools"]]:
-            if item in items or len(result["purchase_search"]) >= 6:
-                continue
-            stores = verified_item_store_types(item)
-            if stores:
-                result["purchase_search"].append({"item": item, "store_types": list(stores)})
-                items.add(item)
-        if not required_purchases.issubset(items):
-            raise ManualValidationError("교체품과 수리 자재마다 국내에서 취급할 가능성이 높은 판매 업종을 입력하세요.",
-                                        code="purchase_parts_missing")
+    for field, items in fields.items():
+        if field in {"safe_checks", "professional_tools", "purchase_search", "service_search"}:
+            continue
+        if len(result[field]) != len(items):
+            raise ManualValidationError("필수 목록의 빈 문구와 중복을 없애고 각 단계를 구분하세요.",
+                                        code="manual_list_invalid", field=field)
+    if "purchase_search" in fields:
+        result["purchase_search"] = _purchase_suggestions(purchases, result, analysis_id)
 
     result = apply_no_image_rules(result, has_image)
     if steps is not None and isinstance(manual, SelfRepairManual):
@@ -1288,12 +1369,17 @@ def build_repair_referral_report(diagnosis: dict[str, Any], service_search: list
     """Preserve the diagnosis and use observation-only guidance after manual failure."""
     report = diagnosis["report"]
     restricted = bool(report["hazards"] or report["safety_uncertain"] or report["risk_level"] in {"high", "unknown"})
+    reason = report["reason"]
+    if not restricted and report["recommended_action"] == "self_repair":
+        # The Market contract requires a non-DIY action whenever no procedure is available.
+        reason = ("상세 안내를 검증하지 못했습니다. 작업 난이도와 자가 수리 가능 여부는 아직 판단하기 어렵습니다. "
+                  "직접 작업은 보류하고 전문가에게 확인해 주세요.")
     result = normalize_report({
         **report,
         "recommended_action": "expert_required",
         "repairability": "unknown",
         "guide_key": None,
-        "reason": report["reason"] if restricted else "상세 안내를 검증하지 못했습니다. 확인된 증상과 원인 후보를 바탕으로 전문가 점검을 권장합니다.",
+        "reason": reason,
         "limitations": [*report["limitations"], "상세 작업은 현장 확인이 필요합니다."],
         "safe_checks": [] if restricted else [PASSIVE_OBSERVATION_CHECK],
         "professional_checks": [f"{report['issue_area']} 점검 시 {cause} 해당 여부와 손상 범위를 확인합니다."

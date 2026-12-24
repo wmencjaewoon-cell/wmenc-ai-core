@@ -52,6 +52,7 @@ INSERT_ACTION = (
     rf"넣(?:습니다|으세요|으십시오|어\s*(?:주세요|주십시오|줍니다|고정{PERFORM}))"
 )
 ATTACH_ACTION = rf"(?:연결|장착|재장착|부착|체결|설치){PERFORM}|{INSERT_ACTION}"
+INSTALL_ACTION = re.compile(rf"{ATTACH_ACTION}|{TIGHTEN_ACTION}")
 REPLACE_ACTION = re.compile(
     rf"교체{PERFORM}|갈아\s*(?:{INSERT_ACTION})|바(?:꿉니다|꾸세요|꾸십시오|꿔\s*(?:주세요|주십시오|줍니다))|"
     rf"새(?:로운)?\s+[^.!?\n]{{1,70}}?(?:{ATTACH_ACTION}|{TIGHTEN_ACTION})"
@@ -131,16 +132,22 @@ def contains_unsafe_work(text: str) -> bool:
 def filter_service_search(terms: list[str]) -> list[str]:
     return [
         term for term in terms
-        if compact(term) not in GENERIC_SERVICE and SERVICE_TRADE.search(compact(term))
-        and not BUSINESS_DETAIL.search(term) and not RETAIL_ONLY.search(term)
+        if compact(term) not in GENERIC_SERVICE and SERVICE_TRADE.search(compact(term)) and not SERVICE_TRADE.fullmatch(compact(term))
+        and not BUSINESS_DETAIL.search(term) and not RETAIL_ONLY.search(term) and not contains_unsafe_work(term)
     ]
 
 
-def validate_store_types(terms: list[str]) -> None:
-    if any(BUSINESS_DETAIL.search(term) for term in terms):
-        raise ManualValidationError("검색어는 실제 지점 정보 없이 짧은 업종명으로 작성하세요.", code="purchase_business_detail")
-    if not all(RETAIL_TYPE.search(term) for term in terms):
-        raise ManualValidationError("store_types에는 물품을 취급할 가능성이 높은 판매 업종을 넣으세요.", code="purchase_store_type")
+def valid_store_type(term: str) -> bool:
+    return bool(RETAIL_TYPE.search(term) and not BUSINESS_DETAIL.search(term) and not contains_unsafe_work(term))
+
+
+def purchase_item(name: str, allowed: list[str]) -> str | None:
+    """Return an actual listed item. Never guess from a shared noun, product kind or specification."""
+    if name in allowed:
+        return name
+    key = compact(name)
+    matches = [item for item in allowed if key in {compact(alias) for alias in target_identity(item).names}]
+    return matches[0] if len(matches) == 1 else None
 
 
 def validate_specifications(manual_text: str, evidence: str) -> None:
@@ -199,6 +206,7 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
 
     repaired_targets = set()
     replaced_targets = set()
+    installed_targets = set()
     compatibility_targets = set()
     removed_targets = set()
     repair_details = []
@@ -245,6 +253,8 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
             if "replace" in permitted and target.id in compatibility_targets:
                 allowed_operations = permitted | {"adjust", "restore"}
             target_sentences = _target_clauses(step.detail, target)
+            if any(_performs_action(INSTALL_ACTION, clause) for clause in target_sentences):
+                installed_targets.add(target.id)
             replace_sentences = [
                 text for text in re.split(r"[.!?。\n]", step.detail) if _performs_action(REPLACE_ACTION, text)
             ]
@@ -254,7 +264,9 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
                         f"{index}번째 작업 단계에서 교체 권한이 없는 대상을 교체했습니다. 허용된 작업만 설명하세요.",
                         manual.service_search, code="scope_unapproved_replacement", step=index,
                     )
-                if any(not mentions_target(text, target) for text in replace_sentences):
+                if any(not mentions_target(text, target) for text in replace_sentences) or not any(
+                    _performs_action(REPLACE_ACTION, clause) for clause in target_sentences
+                ):
                     raise ManualValidationError("실제 교체하는 문장 안에 그 단계의 target 전체 이름을 그대로 쓰세요.",
                                                 code="scope_replacement_target_missing", step=index)
                 replaced_targets.add(target.id)
@@ -276,9 +288,11 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
             repaired_targets.add(target.id)
             repair_details.append(step.detail)
 
-    if not repaired_targets or (replacement and not replaced_targets):
+    # A heading, a compatibility check or a bare "교체합니다" does not describe installation.
+    if not repaired_targets or (replacement and not replaced_targets) or replaced_targets - installed_targets:
         raise RepairMethodError(
-            "확인에 그치지 말고 허용된 범위에서 증상을 해결하는 작업을 구체적으로 설명하세요.",
+            ("repair 단계에 새 교체품을 장착하는 조치가 없습니다. 기존 부품 조정이나 재장착만으로는 교체가 아닙니다."
+             if replacement else "repair 단계에 허용 대상과 증상을 해결하는 실제 작업 방법을 함께 쓰세요."),
             manual.service_search, code="procedure_repair_missing",
         )
     if removed_targets - repaired_targets:

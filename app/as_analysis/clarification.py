@@ -1,17 +1,18 @@
 """Shared observation-only questions. Keep polarity and location when comparing options."""
 
 import re
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from app.as_analysis.rules import light_failure, lighting_subject
-from app.chat_intent import reports_symptom
+from app.chat_intent import DRAINAGE_SYMPTOM, reports_symptom
 from app.repair_followup import SelectedOption
 from app.repair_safety import compact
 
 HOUSEHOLD_FIXTURE = re.compile(
     r"변기|샤워|세면대|배수|수전|싱크|수도|배관|물탱크|문짝|방문|문틀|창문|손잡이|경첩|힌지"
     r"|가구|수납|선반|서랍|옷장|의자|바닥|마루|벽|타일|천장|보일러|전등|조명|전기|콘센트|가스|호스"
-    r"|세탁기|냉장고"
+    r"|세탁기|냉장고|하수구|욕조|세면기"
 )
 _CONTINUATION = re.compile(
     r"^(?:(?:아까|앞서|방금|이전에)\s*(?:말|얘기|설명|문의|그\s)|정정|정확히는|아니요|해당|같은|그\s)"
@@ -32,6 +33,204 @@ _TIMING_CARD = {
         {"value": "unknown", "label": "정확히 모르겠어요"},
     ],
 }
+
+_LEAK = re.compile(r"누수|새는\s*물|새는\s*(?:곳|위치|부위)|물(?:이|방울|기)?.{0,10}(?:새[요어고는지나]|샙|샘|맺|떨어)")
+_NO_LEAK = re.compile(r"누수(?:는|가|도)?\s*없|물(?:이|은)?\s*(?:새지\s*않|안\s*새)")
+_CONTACT = re.compile(r"끌[려리림]|걸[려리림]|쓸[려리림]|간섭|마찰|바닥.{0,8}닿")
+_DRAIN_PROBLEM = re.compile(r"막[힘혔혀]|역류|배수\s*(?:불량|지연)|(?:물|배수).{0,12}(?:느[리려린]|천천히|안\s*(?:빠|내려))")
+_SUBJECTS = tuple(re.compile(pattern) for pattern in (
+    r"세면대|세면기", r"싱크대|개수대", r"변기", r"욕조", r"샤워", r"전등|조명|등기구|전구",
+    r"방문|문짝|문틀|경첩|현관문|(?:^|\s)문(?:이|을|에|\s)", r"벽지|도배",
+))
+_CONTACT_POSITION = re.compile(r"모서리|밑면|손잡이\s*쪽|경첩\s*쪽|(?:문짝?|바닥)\s*(?:아래|하단)?.{0,6}전체")
+_FLOW_SLOW = re.compile(r"느[리려린]|천천히|조금씩|더디|답답하게|잘\s*안\s*(?:내려|빠)")
+_FLOW_STOP = re.compile(r"(?:전혀|아예|완전(?:히)?|꼼짝도).{0,10}(?:빠|내려|막)")
+_FLOW_STATE = re.compile(r"빠지는\s*(?:정도|속도)|배수\s*(?:상태|속도)|얼마나.{0,8}(?:내려|빠)|조금씩|전혀")
+_VISIBLE = re.compile(r"이물질|머리카락|눈에\s*보이|입구.{0,8}막는|겉에.{0,8}보이")
+_ONSET = re.compile(r"언제부터|처음.{0,8}(?:시작|나타|생[긴겼])|시작.{0,4}시점|갑자기|서서히|점점|직후|조금씩\s*심해")
+_FREQUENCY = re.compile(r"빈도|얼마나\s*자주|항상|가끔|종종|간헐|계속|지속|한\s*번|반복")
+_USE = re.compile(r"(?:사용|작동|쓸|내릴).{0,6}(?:때|중|않|만)|평소에도")
+_SCOPE = re.compile(r"다른\s*(?:곳|설비|배수구)|여러\s*(?:곳|설비)|한\s*곳만")
+_FACETS = (_ONSET, _FREQUENCY, _USE, _CONTACT_POSITION, _FLOW_STATE, _VISIBLE, _SCOPE)
+
+# A component name in a question, an unused choice or a search snippet is not evidence.
+_STRUCTURES = tuple(re.compile(pattern) for pattern in (
+    r"거름망|배수망|스트레이너", r"팝업|폽업|자동\s*마개", r"트랩", r"오버플로",
+    r"미닫이|슬라이딩", r"롤러|레일", r"댐퍼|도어\s*클로저", r"매립형", r"일체형",
+))
+_INSPECTION_ACTION = re.compile(
+    r"(?:제거|분리|분해|탈거|해체|개방|조작|가동|재현|측정|시험|테스트)(?:한|하신|해본|해보신)?(?:뒤|다음|후|하고|해서|하여|해보|해주|하세|합니|하면)"
+    r"|(?:빼|풀|젖히|열|뜯|떼|벗기|돌리|누르|만지|당기|끼우|삽입하)(?:고|면|어서|본후|어보(?:고|세|면))"
+    r"|(?:빼낸|벗긴|열어본|푼|떼어낸|꺼낸|돌린|누른|넣은|틀어본)(?:뒤|다음|후)"
+    r"|(?:손|도구|공구)으로.{0,10}(?:만져|대어|누르|넣어|건드|밀어|돌려|당겨)"
+)
+
+
+_ABSENT = re.compile(r"^(?:은|는|이|가|도|인지는|인지)?\s*(?:(?:전혀|잘|있는지|있는지는)\s*)*(?:없|아니|아닌|모르|몰라|보이지\s*않|안\s*보|미확인)")
+
+
+def requires_action(text: str) -> bool:
+    return bool(_INSPECTION_ACTION.search(compact(text)))
+
+
+def _card(question: str, *choices: tuple[str, str]) -> dict:
+    return {"question": question, "options": [
+        {"value": value, "label": label} for value, label in (*choices, ("unknown", "정확히 모르겠어요"))
+    ]}
+
+
+_CONTACT_CARD = _card(
+    "바닥에 닿는 부분은 문 밑면 전체인가요, 한쪽 모서리인가요?",
+    ("whole_bottom", "문 밑면 대부분이 닿아요"), ("handle_side", "손잡이 쪽 아래 모서리만 닿아요"),
+    ("opposite_side", "손잡이 반대쪽 아래 모서리만 닿아요"),
+)
+_FLOW_CARD = _card(
+    "물이 빠지는 정도는 어땠나요?",
+    ("slow_flow", "천천히라도 물이 빠졌어요"), ("blocked_flow", "고인 물이 전혀 빠지지 않았어요"),
+    ("backflow", "물이 거꾸로 올라왔어요"),
+)
+_VISIBLE_CARD = _card(
+    "배수구 입구를 가리는 이물질이 보였나요?",
+    ("visible_debris", "입구에 이물질이 보였어요"), ("clear_inlet", "입구를 가리는 것은 없었어요"),
+)
+_ONSET_CARD = _card(
+    "증상은 처음에 어떻게 시작됐나요?",
+    ("sudden", "갑자기 시작됐어요"), ("gradual", "조금씩 심해졌어요"),
+)
+_SCOPE_CARD = _card(
+    "이미 사용해 본 다른 배수구도 비슷했나요?",
+    ("one_fixture", "이곳만 그랬어요"), ("several_fixtures", "다른 곳에서도 같은 증상이 있었어요"),
+)
+
+
+@dataclass(frozen=True)
+class Observations:
+    """Facts about one issue. Questions are only used to suppress repeats."""
+
+    text: str
+    questions: tuple[str, ...] = ()
+
+    @property
+    def drainage(self) -> bool:
+        return bool(DRAINAGE_SYMPTOM.search(self.text) or re.search(r"배수.{0,8}막|물.{0,12}느리", self.text))
+
+    @property
+    def leak(self) -> bool:
+        return bool(_LEAK.search(_NO_LEAK.sub("", self.text)))
+
+    @property
+    def contact(self) -> bool:
+        return bool(not self.drainage and _CONTACT.search(self.text))
+
+    @property
+    def guidance(self) -> str:
+        if self.drainage and not self.leak:
+            return ("물이 빠지는 속도와 입구에서 이미 보인 상태를 구분하세요. 물이 고인 사실만으로 "
+                    "외부로 샌다고 판단하지 마세요. 입구의 모양, 부품 유무와 탈착 방식은 제품마다 다릅니다.")
+        if self.contact:
+            return ("닿는 위치와 증상이 시작된 시점, 눈에 보인 변화를 구분하세요. "
+                    "간섭 위치만으로 고정 방식이나 특정 부품의 풀림을 단정하지 마세요.")
+        if self.leak:
+            return "물이 고인 곳과 새기 시작한 곳을 구분하세요. 배수가 느리다는 설명이 없으면 막힘을 가정하지 마세요."
+        return ""
+
+    def compatible(self, text: str) -> bool:
+        if self.drainage and not self.leak and _LEAK.search(text):
+            return False
+        if self.leak and not self.drainage and _DRAIN_PROBLEM.search(text):
+            return False
+        if self.contact and not (self.drainage or self.leak) and (_LEAK.search(text) or DRAINAGE_SYMPTOM.search(text)):
+            return False
+        return self.supports_parts(text)
+
+    def supports_parts(self, text: str) -> bool:
+        for part in _STRUCTURES:
+            if part.search(text):
+                matches = list(part.finditer(self.text))
+                if not matches or _ABSENT.match(self.text[matches[-1].end():]):
+                    return False
+        return True
+
+    def supports_inspection(self, text: str) -> bool:
+        if requires_action(text) or not self.compatible(text):
+            return False
+        if self.drainage and not self.leak:
+            for part in ("패킹", "고무링", "금속링", "스프링", "뚜껑", "플러그", "마개", "덮개"):
+                if part in compact(text) and part not in compact(self.text):
+                    return False
+        return True
+
+    def expert_context(self) -> tuple[str, str] | None:
+        """A reason and a passive check when no user-serviceable scope is established."""
+        if self.drainage and not self.leak:
+            return ("겉으로 보이는 상태만으로는 물길이 좁아진 지점을 알기 어렵습니다. 배수구 입구와 그 아래 배수 경로를 구분해 점검해야 합니다.",
+                    "물을 더 붓지 말고, 물이 고였던 위치와 빠지는 속도가 언제부터 달라졌는지 알려 주세요.")
+        if self.contact:
+            return ("닿는 위치만으로는 고정부가 움직인 것인지 표면이 변형된 것인지 구분하기 어렵습니다. 고정 상태와 틈새를 함께 점검해야 합니다.",
+                    "억지로 움직이지 말고, 이미 보인 마찰 자국의 위치와 틈이 달라진 시점을 기록해 주세요.")
+        return None
+
+    def accepts_source(self, text: str) -> bool:
+        if not self.compatible(text):
+            return False
+        subjects = [pattern for pattern in _SUBJECTS if pattern.search(self.text)]
+        if subjects and not any(pattern.search(text) for pattern in subjects):
+            return False
+        if self.drainage and not self.leak:
+            return bool(_DRAIN_PROBLEM.search(text) or re.search(r"배수|물\s*빠짐", text))
+        if self.leak:
+            return bool(_LEAK.search(text) or re.search(r"물샘|물방울", text))
+        if self.contact:
+            return bool(_CONTACT.search(text) or re.search(r"처짐|처진|뒤틀림|수평", text))
+        return bool(subjects or any(term in text for term in HOUSEHOLD_FIXTURE.findall(self.text) if len(term) > 1))
+
+    def accepts_question(self, question: str) -> bool:
+        if len(question) > 100 or not self.supports_inspection(question) or any(repeated_question(question, old) for old in self.questions):
+            return False
+        if self.drainage and _FLOW_STATE.search(question) and self.flow_known:
+            return False
+        if self.contact and _CONTACT_POSITION.search(question) and _CONTACT_POSITION.search(self.text):
+            return False
+        return not any(pattern.search(question) and pattern.search(self.text)
+                       for pattern in (_ONSET, _USE, _FREQUENCY))
+
+    @property
+    def flow_known(self) -> bool:
+        return bool(_FLOW_SLOW.search(self.text) or _FLOW_STOP.search(self.text) or "역류" in self.text
+                    or any(_FLOW_STATE.search(q) for q in self.questions))
+
+    def accepts_option(self, label: str) -> bool:
+        if not self.supports_inspection(label):
+            return False
+        if self.drainage:
+            if re.search(r"정상적으로\s*(?:빠|내려)|잘\s*(?:빠져|내려가)", label):
+                return False
+            if _FLOW_SLOW.search(self.text) and _FLOW_STOP.search(label):
+                return False
+            if _FLOW_STOP.search(self.text) and _FLOW_SLOW.search(label):
+                return False
+        if self.contact and _CONTACT_POSITION.search(self.text) and _CONTACT_POSITION.search(label):
+            return False
+        return True
+
+    def next_card(self, *, general: bool = False) -> dict | None:
+        candidates = []
+        if self.contact:
+            if re.search(r"문|경첩", self.text) and "바닥" in self.text:
+                candidates.append(_CONTACT_CARD)
+            candidates.append(_ONSET_CARD)
+        if self.drainage and not self.leak:
+            if not self.flow_known:
+                candidates.append(_FLOW_CARD)
+            if not _VISIBLE.search(self.text):
+                candidates.append(_VISIBLE_CARD)
+            if not _SCOPE.search(self.text) and re.search(r"입구를 가리는 것은 없|이물질.{0,6}없|입구.{0,8}깨끗", self.text):
+                candidates.append(_SCOPE_CARD)
+        if general and not self.questions:
+            candidates.append(_TIMING_CARD)
+        elif general and len(self.questions) == 1 and not (self.contact or self.drainage):
+            candidates.append(_ONSET_CARD)
+        return next((card for card in candidates if self.accepts_question(card["question"])), None)
 
 
 def standalone_report(text: str) -> bool:
@@ -56,6 +255,15 @@ def active_repair_turns(
 
 
 def _meaning(question: str, label: str) -> str:
+    if _FLOW_STATE.search(question):
+        if _FLOW_STOP.search(label) and re.search(r"안|않|막", label):
+            return "stopped"
+        if _FLOW_SLOW.search(label):
+            return "slow"
+    if _CONTACT_POSITION.search(question):
+        side = re.search(r"(손잡이|경첩|힌지)\s*(?:쪽|측|편)", label)
+        if side and not re.search(r"아니|않|반대", label):
+            return side[1].replace("힌지", "경첩")
     if _TIMING.search(question) and re.search(r"사용|작동|쓸", label):
         if _IDLE.search(label):
             return "idle"
@@ -65,6 +273,8 @@ def _meaning(question: str, label: str) -> str:
     key = re.sub(r"왼편|좌측", "왼", key)
     key = re.sub(r"오른편|우측", "오른", key)
     key = re.sub(r"하단|밑", "아래", key)
+    key = re.sub(r"전부|모두|전체적으로", "전체", key)
+    key = re.sub(r"점차|조금씩|서서히", "점점", key)
     key = re.sub(r"상단", "위", key)
     key = re.sub(r"켜지지않(?:아요|음|습니다)|안켜(?:져요|짐|집니다)", "안켜짐", key)
     return key or compact(label)
@@ -97,13 +307,7 @@ def insufficient(description: str) -> bool:
     return reports_symptom(primary) and not _DETAIL.search(compact(primary))
 
 
-def observation_card(description: str) -> dict | None:
-    if not re.search(r"항상|가끔|종종|간헐|계속|지속|한\s*번|때만|반복", description):
-        return _TIMING_CARD
-    return None
-
-
 def repeated_question(question: str, previous: str) -> bool:
     first, second = compact(question), compact(previous)
     return bool(first and second and (first == second or SequenceMatcher(None, first, second).ratio() >= .86
-                or (_TIMING.search(first) and _TIMING.search(second))))
+                or any(pattern.search(first) and pattern.search(second) for pattern in _FACETS)))

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, field_validator
 
 from app.as_analysis.targets import approved_targets
 
@@ -31,6 +31,24 @@ class StructuredOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
 
 
+def unique_text_entries(value: object) -> object:
+    """Remove empty slots and duplicates before checking list bounds. Never edit work steps."""
+    if not isinstance(value, list):
+        return value
+    seen = set()
+    result = []
+    for item in value:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            key = " ".join(item.split()).casefold()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+        result.append(item)  # Keep non-text values for strict validation.
+    return result
+
+
 class ClarificationOption(StructuredOutput):
     value: Annotated[str, StringConstraints(min_length=1, max_length=80)]
     label: ShortText
@@ -47,6 +65,10 @@ class RepairPermission(StructuredOutput):
 
 
 class DiagnosisOutput(StructuredOutput):
+    _clean_lists = field_validator(
+        "observations", "possible_causes", "preconditions", "limitations", mode="before",
+    )(unique_text_entries)
+
     issue_area: ShortText
     problem_summary: Detail
     observations: Annotated[list[ShortText], Field(max_length=8)]
@@ -80,8 +102,13 @@ class ManualUnavailable(StructuredOutput):
 
 
 class ManualOutput(StructuredOutput):
+    _clean_lists = field_validator(
+        "limitations", "tools", "parts", "stop_conditions", "professional_checks", "likely_parts",
+        "safe_checks", "repair_overview", "professional_tools", mode="before", check_fields=False,
+    )(unique_text_entries)
+
     status: Literal["ok"]
-    service_search: Annotated[list[SearchTerm], Field(min_length=1, max_length=4)]
+    service_search: Annotated[list[SearchTerm], Field(max_length=4)]
     limitations: Annotated[list[Detail], Field(max_length=3)]
 
 
@@ -96,7 +123,6 @@ class SelfRepairManual(ManualOutput):
 class SelfReplaceManual(SelfRepairManual):
     parts: Annotated[list[ItemName], Field(min_length=1, max_length=6)]
     repair_steps: Annotated[list[RepairStep], Field(min_length=4, max_length=7)]
-    purchase_search: Annotated[list[PurchaseSearch], Field(min_length=1, max_length=6)]
 
 
 class RestrictedExpertManual(ManualOutput):

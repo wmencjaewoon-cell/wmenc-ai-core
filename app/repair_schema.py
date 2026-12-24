@@ -1,6 +1,8 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator
+
+from app.as_analysis.analysis_schema import unique_text_entries
 
 RiskLevel = Literal["low", "medium", "high", "unknown"]
 Difficulty = Literal["easy", "moderate", "hard", "unknown"]
@@ -70,6 +72,8 @@ class StepDraft(RepairData):
 
 
 class GuideDraft(RepairData):
+    _clean_lists = field_validator("tools", "parts", mode="before")(unique_text_entries)
+
     target: Name
     operation: RepairOperation
     tools: Annotated[list[Name], Field(max_length=5)] = Field(default_factory=list)
@@ -78,6 +82,10 @@ class GuideDraft(RepairData):
 
 
 class RepairDraft(RepairData):
+    _clean_lists = field_validator(
+        "safe_checks", "professional_checks", "likely_parts", "repair_overview", "stop_conditions", mode="before",
+    )(unique_text_entries)
+
     issue_area: Name
     risk_level: RiskLevel
     difficulty: Difficulty

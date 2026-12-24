@@ -41,11 +41,17 @@ _REPAIR = re.compile(
     r"(?:교체|설치|수리|보수|시공|분리|조립|조정|조절|청소)\s*(?:방법|순서|과정|하는\s*법|법|어떻게)"
     r"|어떻게.{0,14}(?:고쳐|고치|교체|분리)|직접\s*(?:수리|교체)"
 )
+DRAINAGE_SYMPTOM = re.compile(
+    r"(?:배수|물\s*빠짐|물\s*내려감)(?:구|관)?(?:이|가|는|도)?\s*(?:잘\s*)?(?:불량|지연|장애|느[리려린]|막[힘혔]|안\s*[돼되됨])"
+    r"|(?:물(?:이|도|은)?|배수).{0,14}(?:안\s*(?:내려[가갔]|빠[지져짐])|(?:내려가|빠지)지\s*않|"
+    r"(?:천천히|느리게|조금씩)\s*(?:내려|빠)|고여|고였|고임|역류)"
+    r"|(?:세면대|배수구|싱크대|변기|욕조|하수구).{0,10}막[힘혔혀]"
+)
 _SYMPTOM = re.compile(
     r"누수|물이?\s*(?:새|샙|떨어|흘러)|물방울|처졌|기울|헐거|흔들|안\s*(?:켜|들어|되|올라)"
     r"|켜지지|깜빡|점멸|작동하지|(?:탄|타는)\s*냄새|스파크|감전|균열|금이\s*갔|갈라졌|빠졌|막혔"
     r"|고장(?:났|이\s*났|나서|이에요|입니다|(?=\s|[.?!]|$))|망가졌|부러졌|파손됐"
-    r"|문.{0,12}(?:끌려|끌리|걸려)|(?:물|배수).{0,18}(?:안\s*내려가|느리|고였)"
+    r"|문.{0,12}(?:끌려|끌리|끌림|걸려|걸림)|(?:물|배수).{0,18}(?:안\s*내려가|느리|고였)"
     r"|물(?:을|이|기|방울)?.{0,22}(?:맺혀|맺히)|수리\s*(?:해\s*(?:줘|주세요)|가\s*필요)"
 )
 _FOLLOW_UP = re.compile(
@@ -82,7 +88,7 @@ class Question:
 
 
 def reports_symptom(text: str) -> bool:
-    return bool(_SYMPTOM.search(text))
+    return bool(_SYMPTOM.search(text) or DRAINAGE_SYMPTOM.search(text))
 
 
 def analyze_question(messages: list[ChatMessage]) -> Question:
@@ -98,7 +104,7 @@ def analyze_question(messages: list[ChatMessage]) -> Question:
     web = rule_search_intent(text)
     if _REPAIR.search(text):
         intent: Intent = "repair"
-    elif risk or _SYMPTOM.search(context) or (follow_up and WORK_REQUEST.search(previous)):
+    elif risk or reports_symptom(context) or (follow_up and WORK_REQUEST.search(previous)):
         intent = "symptom"
     elif not (company or local_only(text) or purchase_is_local(text)) and wants_purchase(text):
         intent = "product"

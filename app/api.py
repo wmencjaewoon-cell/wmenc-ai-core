@@ -673,6 +673,7 @@ async def _prepare_chat(
         search_body = search_body.model_copy(update={"web_search": "off"})
     web_task = asyncio.create_task(execution.run("web_search", lambda: prepare_web_search(
         search_body, question, search, ollama, system_context=system_context, freshness=freshness,
+        repair=repair.facts if repair and not freshness else None,
     ), lambda result: result[0].search_status))
     image_task = asyncio.create_task(execution.run("image_search", lambda: prepare_image_search(search_body, question, search),
                                                  lambda result: result.image_search_status))

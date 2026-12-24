@@ -8,7 +8,7 @@ from uuid import UUID
 from app.as_analysis.analysis_schema import MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema
 from app.as_analysis.diagnostics import AnalysisTrace, ModelAttempt
 from app.as_analysis.prompts import (
-    DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt,
+    DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt, manual_retry_feedback,
 )
 from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError
 from app.as_analysis.report import build_repair_referral_report, complete_diagnosis_report, normalize_report, process_diagnosis
@@ -107,9 +107,9 @@ class AnalysisPipeline:
     ) -> dict:
         diagnosis_started = monotonic()
         system_context = SystemContext.capture(self.ollama.settings.system_timezone)
-        if selection and selection.flow == "repair":
-            for label in selection.prior_values[1::2]:
-                description += f"\n이전 선택: {label}"
+        prior = selection.prior_values if selection and selection.flow == "repair" else ()
+        for label in prior[1::2]:
+            description += f"\n이전 선택: {label}"
         safety = observed_safety(f"{description} {(clarification_answer or {}).get('label', '')}")
         if safety is not None:
             if trace is not None:
@@ -126,7 +126,8 @@ class AnalysisPipeline:
         num_ctx = max(self.ollama.settings.ollama_num_ctx, context_floor)
         try:
             raw_diagnosis = await self._generate(
-                build_diagnosis_prompt(description, has_image, clarification_answer, source_image_count, video_frame_counts),
+                build_diagnosis_prompt(description, has_image, clarification_answer, source_image_count, video_frame_counts,
+                                       prior_answers=prior),
                 system=DIAGNOSIS_SYSTEM_PROMPT, schema=_DIAGNOSIS_SCHEMA, tokens=1536, images=images, queued=queued,
                 num_ctx=num_ctx, analysis_id=analysis_id, stage="diagnosis", attempt=1, trace=trace,
                 system_context=system_context,
@@ -179,7 +180,7 @@ class AnalysisPipeline:
                         diagnosis["preconditions"] = guide.applicability
                     completed = complete_diagnosis_report(
                         diagnosis, guide.manual.model_dump_json(), description, has_image,
-                        clarification_answer=clarification_answer, steps=validated_steps,
+                        clarification_answer=clarification_answer, steps=validated_steps, analysis_id=analysis_id,
                     )
                 except ManualValidationError as error:
                     _log_validation_failure(analysis_id, "reviewed_guide", 1, error)
@@ -199,7 +200,8 @@ class AnalysisPipeline:
         schema = manual_response_schema(kind, diagnosis["allowed_scope"])
         tokens = _MANUAL_TOKENS[kind]
         feedback = None
-        method_errors = []
+        failure_codes = []
+        method_trades = []
         for attempt in range(1, 3):
             try:
                 logger.info("A/S manual_attempt analysis_id=%s kind=%s attempt=%d clarification_included=%s",
@@ -214,7 +216,7 @@ class AnalysisPipeline:
                     )
                 completed = complete_diagnosis_report(
                     diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
-                    steps=validated_steps,
+                    steps=validated_steps, analysis_id=analysis_id,
                 )
                 if trace is not None:
                     trace.manual_status = "validated"
@@ -222,22 +224,25 @@ class AnalysisPipeline:
                 return completed
             except ManualValidationError as error:
                 _log_validation_failure(analysis_id, "manual", attempt, error)
+                failure_codes.append(error.code)
                 if trace is not None:
                     trace.validation_failure_codes.append(error.code)
-                if isinstance(error, RepairMethodError):
-                    method_errors.append(error)
+                if isinstance(error, RepairMethodError) and error.service_search:
+                    method_trades = error.service_search
                 if isinstance(error, AnalysisOutputLimit):
                     tokens = min(6144, tokens * 3 // 2)
                     feedback = "필수 작업과 확인 방법을 유지하고 반복 설명을 줄여 길이 제한 안에서 작성하세요."
                 else:
-                    feedback = str(error)
+                    feedback = manual_retry_feedback(error, kind)
             except ApiError as error:
+                failure_codes.append(error.detail.code)
                 if trace is not None:
                     trace.validation_failure_codes.append(error.detail.code)
                 if error.detail.code != "ollama_invalid_response":
                     break
                 feedback = "필수 필드가 포함된 완전한 JSON으로 응답하세요."
             except TimeoutError:
+                failure_codes.append("manual_deadline")
                 if trace is not None:
                     trace.validation_failure_codes.append("manual_deadline")
                 logger.info("A/S manual_deadline analysis_id=%s attempt=%d", analysis_id, attempt)
@@ -245,11 +250,9 @@ class AnalysisPipeline:
 
         service_search = diagnosis_service_terms(description, clarification_answer, report["hazards"])
         if not report["hazards"]:
-            service_search = [*(target.trade for target in targets.values() if target.trade), *service_search]
-        if len(method_errors) == 2:
-            first, second = method_errors
-            service_search = [*(second.service_search or first.service_search), *service_search]
+            service_search = [*(target.trade for target in targets.values() if target.trade), *service_search, *method_trades]
         if trace is not None:
             trace.manual_status = "unavailable"
-        logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required", analysis_id, kind, attempt)
+        logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required codes=%s",
+                    analysis_id, kind, attempt, ",".join(failure_codes))
         return build_repair_referral_report(diagnosis, service_search)

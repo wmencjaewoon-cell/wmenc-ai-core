@@ -174,7 +174,8 @@ async def _analyze(
     elif trace.manual_status == "unavailable":
         status = "limited"
     report["difficulty"] = "unknown" if trace.manual_status == "unavailable" else trace.difficulty
-    report["can_self_repair"] = None if card else report["recommended_action"] == "self_repair"
+    unverified_diy = trace.manual_status == "unavailable" and trace.diagnosis_type in {"self_repair", "self_replace"}
+    report["can_self_repair"] = None if card or unverified_diy else report["recommended_action"] == "self_repair"
     return WebAnalysisResult(test_id=test_id, status=status, elapsed_seconds=monotonic() - started,
                              report=SpecialistReport.model_validate(report), clarification=card,
                              diagnostics=trace, **visuals.model_dump())
