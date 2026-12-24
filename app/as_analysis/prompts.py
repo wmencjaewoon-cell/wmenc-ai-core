@@ -39,6 +39,10 @@ safety_uncertain은 차단 불가, 접근 시 위험, 위험 설비와의 접촉
 clarification에는 관찰 사실 한 가지를 묻는 질문과 서로 겹치지 않는 선택지 2~4개를 작성한다.
 value는 snake_case이며 모름은 unknown이다. 질문이 없으면 null이다.
 
+
+위험 징후가 없더라도 조치 방법이 구조나 파손 여부에 따라 달라지면 self_repair 또는 self_replace로 확정하지 않는다.
+이미 관찰한 사실로 구분할 수 있으면 clarify_diagnosis로 분류하고, 서로 다른 조치를 구분할 질문 하나를 만든다.
+교체·재사용 여부를 결정하는 핵심 정보가 빠졌다면 이를 작업 전제조건으로 넘기지 않는다.
 보고된 위치에서 외부 조정·청소·교체로 해결할 수 있다면 정상 조작으로 물·전원을 차단할 수 있는지, 외관이나
 제품 설명서에서 접근·탈착이 가능한지 작업 전 확인할 조건으로 둔다. 안전하게 확인할 수 있고 조건이 맞으면
 실제 해결 가능한 경로를 조건부 직접 수리로 선택한다. 조건 충족 여부는 미리 확정하지 않는다.
@@ -310,6 +314,30 @@ def build_manual_prompt(
     prompt = json.dumps(data, ensure_ascii=False)
     if validation_feedback:
         prompt += "\n이전 안내 검증에 실패했다. 다음 문제를 바로잡아 전체 안내를 다시 작성한다. " + validation_feedback
-    if report["recommended_action"] == "self_repair":
-        prompt += "\n작업 단계에는 허용 대상 ID를 쓰고 상세 문장에는 그 대상의 전체 이름과 실제 조치를 함께 쓴다."
-    return prompt
+        if report["recommended_action"] == "self_repair":
+            verbs = {
+                "adjust": "조정합니다",
+                "clean": "청소합니다",
+                "restore": "다시 고정합니다 또는 재장착합니다",
+                "replace": "새 부품을 장착합니다",
+            }
+
+            prompt += (
+                "\n처음 작성할 때와 재작성할 때 모두 다음 기준을 확인한다."
+                "\nrepair 단계의 target은 target_id다. detail 한 문장에 대상 전체 이름과"
+                " 허용된 실제 조치, 위치와 방법을 함께 쓴다. 확인과 조치는 별도 문장으로 쓴다."
+                "\n아래는 조치별 표현 예시다. 실제 구조에 맞는 경우에만 사용한다."
+            )
+
+            for item in data["allowed_scope"]:
+                prompt += f"\n- {item['operation']}: {verbs[item['operation']]}"
+
+            prompt += (
+                "\nstop_conditions에는 이 작업에서 중단할 구체적인 징후와 대응을 작성한다."
+                " 한 항목 이상에 '작업을 중단하세요'를 명시한다. 다른 필드에만 쓰지 않는다."
+                "\n구조를 추측해야 한다면 억지로 절차를 만들지 않는다."
+                " 안전한 관찰로 구분할 수 있으면 cannot_generate와 missing_information,"
+                " clarification을 반환한다. 위험하면 safety를 우선한다."
+            )
+
+        return prompt
