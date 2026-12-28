@@ -7,7 +7,7 @@ from app.schemas import ChatMessage
 from app.search_query import (
     explicit_web_search, local_only, normalize_query, requires_web_evidence, rule_search_intent,
 )
-from app.work_guidance import WORK_REQUEST, SafetyRisk, safety_risk
+from app.work_guidance import WORK_REQUEST, SafetyRisk, observed_text, safety_risk
 
 Intent = Literal["conversation", "knowledge", "web", "product", "visual", "appearance", "design", "repair", "symptom"]
 
@@ -49,10 +49,14 @@ DRAINAGE_SYMPTOM = re.compile(
 )
 _SYMPTOM = re.compile(
     r"누수|물이?\s*(?:새|샙|떨어|흘러)|물방울|처졌|기울|헐거|흔들|안\s*(?:켜|들어|되|올라)"
-    r"|켜지지|깜빡|점멸|작동하지|(?:탄|타는)\s*냄새|스파크|감전|균열|금이\s*갔|갈라졌|빠졌|막혔"
+        r"|켜지지|깜빡|점멸|작동하지|(?:탄|타는)\s*냄새|스파크|감전|균열|금이\s*갔|갈라졌|빠[졌졋]|떨어[졌졋]|분리[됐되됨]|막혔"
     r"|고장(?:났|이\s*났|나서|이에요|입니다|(?=\s|[.?!]|$))|망가졌|부러졌|파손됐"
     r"|문.{0,12}(?:끌려|끌리|끌림|걸려|걸림)|(?:물|배수).{0,18}(?:안\s*내려가|느리|고였)"
     r"|물(?:을|이|기|방울)?.{0,22}(?:맺혀|맺히)|수리\s*(?:해\s*(?:줘|주세요)|가\s*필요)"
+)
+PHYSICAL_FAULT = re.compile(
+    r"덜컹|삐걱|헐렁|들떠|들뜸|벌어졌|뒤틀렸|덜렁|빠지지\s*않|"
+    r"(?:안\s*(?:닫[히혀힘]|열[리려림])|(?:열리|닫히)지\s*않)|작동(?:이|을)?\s*안\s*[돼되됨됌]"
 )
 _FOLLOW_UP = re.compile(
     r"^(?:그럼|그러면|그게|그건|아까|정정|추가로|아니[요, ]|예[,. ]|네[,. ])"
@@ -88,7 +92,8 @@ class Question:
 
 
 def reports_symptom(text: str) -> bool:
-    return bool(_SYMPTOM.search(text) or DRAINAGE_SYMPTOM.search(text))
+    observed = observed_text(text)
+    return bool(_SYMPTOM.search(observed) or DRAINAGE_SYMPTOM.search(observed) or PHYSICAL_FAULT.search(observed))
 
 
 def analyze_question(messages: list[ChatMessage]) -> Question:
@@ -98,7 +103,7 @@ def analyze_question(messages: list[ChatMessage]) -> Question:
     previous = " ".join(normalize_query(message.content) for message in previous_turns) if follow_up else ""
     context = f"{previous} {text}" if follow_up else text
     company = bool((COMPANY_NAME.search(context) and COMPANY_TOPIC.search(text)) or _COMPANY_QUESTION.search(text))
-    risk = safety_risk(text) or (safety_risk(context) if follow_up else None)
+    risk = safety_risk(observed_text(text)) or (safety_risk(observed_text(context)) if follow_up else None)
     visual = bool(_VISUAL.search(text) and not _NOT_VISUAL.search(text))
     facts = requires_web_evidence(text)
     web = rule_search_intent(text)

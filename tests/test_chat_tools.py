@@ -66,10 +66,18 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
         self.news_failure = None
         self.home_queries = []
         self.settings = Settings(
-            OLLAMA_BASE_URL="http://ollama.test", SEARXNG_BASE_URL="http://searx.test", PRODUCT_SEARCH_ENABLED=False,
-            IMAGE_SEARCH_ENABLED=False, KMA_SERVICE_KEY="sample+weather/key=", KAKAO_REST_API_KEY="sample-kakao-key",
-            SUPABASE_URL=_ORIGIN, SUPABASE_PUBLISHABLE_KEY=_PUBLISHABLE, SUPABASE_ENABLED=True,
-            WM_AI_WEB_TEST_ENABLED=True, WM_AI_WEB_ALLOW_ALL_USERS=True,
+            OLLAMA_BASE_URL="http://ollama.test",
+            SEARXNG_BASE_URL="http://searx.test",
+            PRODUCT_SEARCH_ENABLED=False,
+            PRODUCT_PAGE_METADATA_ENABLED=False,
+            IMAGE_SEARCH_ENABLED=False,
+            KMA_SERVICE_KEY="sample+weather/key=",
+            KAKAO_REST_API_KEY="sample-kakao-key",
+            SUPABASE_URL=_ORIGIN,
+            SUPABASE_PUBLISHABLE_KEY=_PUBLISHABLE,
+            SUPABASE_ENABLED=True,
+            WM_AI_WEB_TEST_ENABLED=True,
+            WM_AI_WEB_ALLOW_ALL_USERS=True,
         )
         actual_client = httpx.AsyncClient
 
@@ -630,7 +638,7 @@ class ChatToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmed_repair_includes_step_image_online_matches_and_local_stores(self):
         self.settings.product_search_enabled = True
-        self.settings.product_page_metadata_enabled = False
+        # self.settings.product_page_metadata_enabled = False
         self.news_hits = [{"title": "교체형 전구 제품", "content": "전구 판매가 5,000원", "engine": "mock",
                            "url": "https://www.coupang.com/vp/products/1234567"}]
         messages = []

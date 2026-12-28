@@ -7,7 +7,9 @@ from time import monotonic
 from uuid import UUID
 
 
-from app.as_analysis.analysis_schema import MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema
+from app.as_analysis.analysis_schema import (
+    MANUAL_ADAPTERS, MANUAL_MODELS, MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema,
+)
 from app.as_analysis.diagnostics import AnalysisTrace, ModelAttempt
 from app.as_analysis.prompts import (
     DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt, manual_retry_feedback,
@@ -31,7 +33,7 @@ from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMet
 from app.system_context import SystemContext
 
 logger = logging.getLogger(__name__)
-_DIAGNOSIS_SCHEMA = DiagnosisOutput.model_json_schema()
+_DIAGNOSIS_SCHEMA = DiagnosisOutput.generation_schema()
 _MANUAL_TOKENS = {"self_repair": 4096, "self_replace": 4096, "complex": 3072,
                   "expert_required": 2048, "restricted_expert": 1536}
 _OUTPUT_LIMIT_REASONS = {"length", "max_tokens"}
@@ -44,6 +46,17 @@ class AnalysisGenerationError(ValueError):
 
 class AnalysisOutputLimit(ManualValidationError):
     """Ollama stopped before the structured output was complete."""
+
+
+def _correction_schema(schema: dict, kind: str, field: str) -> dict:
+    """Keep the safety exit available even when only one validated field needs correction."""
+    defs = schema["$defs"]
+    model = "RepairStep" if field == "detail" else MANUAL_MODELS[kind].__name__
+    correction = {
+        "type": "object", "additionalProperties": False, "required": ["status", field],
+        "properties": {"status": {"type": "string", "const": "ok"}, field: defs[model]["properties"][field]},
+    }
+    return {"$defs": defs, "anyOf": [correction, {"$ref": "#/$defs/ManualUnavailable"}]}
 
 
 def _log_validation_failure(analysis_id: UUID | None, stage: str, attempt: int, error: ManualValidationError) -> None:
@@ -168,7 +181,9 @@ class AnalysisPipeline:
                 trace.target_operations.setdefault(target_id, []).append(permission["operation"])
             if diagnosis["model_assessment"] == "invalid":
                 trace.validation_failure_codes.append("diagnosis_schema_invalid")
-            if report["recommended_action"] == "self_repair":
+            if diagnosis["difficulty"] is not None:
+                trace.difficulty = diagnosis["difficulty"]
+            elif report["recommended_action"] == "self_repair":
                 trace.difficulty = "easy"
             elif report["recommended_action"] == "complex":
                 trace.difficulty = "moderate"
@@ -220,6 +235,7 @@ class AnalysisPipeline:
         failure_codes = []
         method_trades = []
         question_prompt = None
+        correction = None
         system = MANUAL_SYSTEM_PROMPTS[kind]
         # 일반 전문가·복합 판정에서만, 기존 상세 안내 호출로 추가 질문 필요성을 재검토한다.
         initial = parse_json(raw_diagnosis)
@@ -230,13 +246,12 @@ class AnalysisPipeline:
             and not (report["hazards"] or report["safety_uncertain"])
             and report["risk_level"] not in {"high", "unknown"}
             and initial.get("risk_level") != "high"
+            and diagnosis["information"] != "sufficient"
             and not initial.get("safety_evidence")
             and (clarification_answer or {}).get("value") != "unknown"
             and len(prior) < 4
         )
         if review:
-            from app.as_analysis.analysis_schema import MANUAL_ADAPTERS
-
             schema = MANUAL_ADAPTERS[kind].json_schema()
             pending = schema["$defs"]["ManualUnavailable"]
             pending["required"] = ["status", "reason", "clarification"]
@@ -261,15 +276,22 @@ class AnalysisPipeline:
                 review = False
                 schema = manual_response_schema(kind, diagnosis["allowed_scope"])
                 system = MANUAL_SYSTEM_PROMPTS[kind]
-                feedback = "이미 확인된 사실을 근거로 전문가 점검 범위만 안내하세요."
+                feedback = feedback or "이미 확인된 사실을 근거로 전문가 점검 범위만 안내하세요."
             try:
                 logger.info("A/S manual_attempt analysis_id=%s kind=%s attempt=%d clarification_included=%s",
                             analysis_id, kind, attempt, clarification_answer is not None)
+                prompt = question_prompt or build_manual_prompt(
+                    diagnosis, description, clarification_answer, validation_feedback=None if correction else feedback,
+                )
+                if correction:
+                    previous, field, index = correction
+                    prompt += "\n이전 절차는 검증 자료다. " + json.dumps({
+                        "steps": previous["repair_steps"], "tools": previous["tools"], "parts": previous["parts"],
+                    }, ensure_ascii=False)
+                    prompt += f"\n검증 결과: {feedback} {field}만 보정한다. status=ok와 수정 필드만 반환한다. 안전하지 않으면 cannot_generate다."
                 async with asyncio.timeout_at(manual_deadline):
                     raw_manual = await self._generate(
-                        question_prompt or build_manual_prompt(
-                            diagnosis, description, clarification_answer, validation_feedback=feedback,
-                        ),
+                        prompt,
                         system=system, schema=schema, tokens=tokens,
                         temperature=0.0 if attempt == 1 else 0.2, queued=queued, num_ctx=num_ctx,
                         analysis_id=analysis_id, stage="manual", attempt=attempt, trace=trace,
@@ -277,6 +299,15 @@ class AnalysisPipeline:
                     )
                 if question_prompt and parse_json(raw_manual).get("status") != "cannot_generate":
                     raise ManualValidationError("추가 질문 형식 오류", code="clarification_invalid")
+                if correction:
+                    patch = parse_json(raw_manual)
+                    if patch.get("status") == "ok" and set(patch) == {"status", field}:
+                        if index is None:
+                            previous[field] = patch[field]
+                        else:
+                            previous["repair_steps"][index - 1][field] = patch[field]
+                        raw_manual = json.dumps(previous, ensure_ascii=False)
+                # Merged output has exactly the same scope, safety and procedure checks as a full generation.
                 completed = complete_diagnosis_report(
                     diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
                     steps=validated_steps, analysis_id=analysis_id,
@@ -300,7 +331,13 @@ class AnalysisPipeline:
                         reason,
                     )
 
+                    if reason:
+                        failure_codes[-1] = f"manual_{reason}"
+                        if trace is not None:
+                            trace.validation_failure_codes[-1] = failure_codes[-1]
                     if reason == "safety":
+                        if trace is not None:
+                            trace.diagnosis_type = "safety_uncertain"
                         report.update(
                             risk_level="unknown",
                             safety_uncertain=True,
@@ -318,6 +355,7 @@ class AnalysisPipeline:
                         if card:
                             original = parse_json(raw_diagnosis)
                             original["clarification"] = card
+                            original["information"] = "missing"
                             followup = process_diagnosis(
                                 json.dumps(original, ensure_ascii=False),
                                 description, has_image,
@@ -329,7 +367,8 @@ class AnalysisPipeline:
                                 if trace is not None:
                                     trace.diagnosis_type = "clarify_diagnosis"
                                     trace.difficulty = "unknown"
-                                    trace.manual_status = "unavailable"
+                                    trace.manual_status = "not_requested"
+                                    trace.validation_failure_codes.pop()
                                 logger.info("A/S manual_clarification analysis_id=%s attempt=%d", analysis_id, attempt)
                                 return followup
 
@@ -365,6 +404,16 @@ class AnalysisPipeline:
                         }, ensure_ascii=False)
                         continue
 
+                if attempt == 1 and kind in {"self_repair", "self_replace"}:
+                    field = {"tools_not_used": "tools", "parts_not_used": "parts",
+                             "procedure_stop_missing": "stop_conditions", "procedure_operation_missing": "detail"}.get(error.code)
+                    if field:
+                        correction = (parse_json(raw_manual), field, error.step)
+                        schema = _correction_schema(schema, kind, field)
+                        feedback = str(error)
+                        tokens = 640
+                        continue
+
                 if isinstance(error, RepairMethodError) and error.service_search:
                     method_trades = error.service_search
                 if isinstance(error, AnalysisOutputLimit):
@@ -393,4 +442,4 @@ class AnalysisPipeline:
             trace.manual_status = "unavailable"
         logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required codes=%s",
                     analysis_id, kind, attempt, ",".join(failure_codes))
-        return build_repair_referral_report(diagnosis, service_search)
+        return build_repair_referral_report(diagnosis, service_search, missing="manual_missing_information" in failure_codes)

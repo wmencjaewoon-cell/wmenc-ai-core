@@ -6,6 +6,7 @@ from typing import get_args
 from app.as_analysis.analysis_schema import Hazard
 from app.repair_safety import HAZARD_NOTICES, detect_hazards
 from app.search_query import normalize_query
+from app.work_guidance import observed_text
 
 _DOMAIN_PATTERNS = tuple((name, re.compile(pattern)) for name, pattern in (
     ("shower", r"샤워\s*(?:기|헤드|호스|수전)"),
@@ -37,10 +38,6 @@ _LIGHT_SIGN = (
     r"|(?:소켓|등기구|전구).{0,10}(?:파손|손상|깨졌|깨져|갈라졌)|(?:전선|배선).{0,6}(?:노출|보여)"
 )
 _LIGHT_DANGER_SIGNS = re.compile(_LIGHT_SIGN)
-_NEGATED_LIGHT_SIGNS = re.compile(
-    rf"(?:{_LIGHT_SIGN})(?:\s*(?:나|와|과|,|·)\s*(?:{_LIGHT_SIGN}))*\s*(?:은|는|가|이|도)?\s*"
-    r"(?:전혀\s*)?(?:없|아니|나지\s*않|보이지\s*않|발생하지\s*않)"
-)
 _EMERGENCY = re.compile(
     r"가스.{0,12}(?:냄새|새|누출)|연기|불꽃|(?:탄|타는)\s*냄새|감전|붕괴|"
     r"천장.{0,12}(?:처지|무너)|대량\s*누수|침수|gas.{0,10}(?:smell|leak)|smoke|sparks", re.I,
@@ -86,21 +83,21 @@ def lighting_subject(text: str) -> bool:
 
 def observed_electrical_danger(text: str) -> bool:
     lighting = lighting_subject(text)
-    observed = _NEGATED_LIGHT_SIGNS.sub(" ", text) if lighting else text
+    observed = observed_text(text)
     return bool(_ELECTRICAL_DANGER.search(observed) or (lighting and _LIGHT_DANGER_SIGNS.search(observed)))
 
 
 def observed_lighting_warning(text: str) -> bool:
-    return lighting_subject(text) and bool(_LIGHT_DANGER_SIGNS.search(_NEGATED_LIGHT_SIGNS.sub(" ", text)))
+    return lighting_subject(text) and bool(_LIGHT_DANGER_SIGNS.search(observed_text(text)))
 
 
 def observed_lighting_water(text: str) -> bool:
-    return any(lighting_subject(clause) and re.search(_LIGHT_WATER, _NEGATED_LIGHT_SIGNS.sub(" ", clause))
+    return any(lighting_subject(clause) and re.search(_LIGHT_WATER, observed_text(clause))
                for clause in re.split(r"[.!?;\n]|\s+(?:그리고|또한)\s+", text))
 
 
 def observed_safety(text: str) -> dict | None:
-    text = normalize_query(text)
+    text = observed_text(normalize_query(text))
     flags = list(detect_hazards(text))
     electrical_danger = observed_electrical_danger(text)
     # A light that is already off can be clarified using observations only.
@@ -108,7 +105,7 @@ def observed_safety(text: str) -> dict | None:
         flags.remove("electrical")
     if electrical_danger and "electrical" not in flags:
         flags.append("electrical")
-    emergency = bool(_EMERGENCY.search(_NEGATED_LIGHT_SIGNS.sub(" ", text) if lighting_subject(text) else text))
+    emergency = bool(_EMERGENCY.search(text))
     if not flags and not emergency:
         return None
     notices = [HAZARD_NOTICES[flag] for flag in flags]

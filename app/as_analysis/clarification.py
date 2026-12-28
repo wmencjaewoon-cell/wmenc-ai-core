@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from app.as_analysis.rules import light_failure, lighting_subject
-from app.chat_intent import DRAINAGE_SYMPTOM, reports_symptom
+from app.as_analysis.targets import target_identity
+from app.chat_intent import DRAINAGE_SYMPTOM, PHYSICAL_FAULT, reports_symptom
 from app.repair_followup import SelectedOption
 from app.repair_safety import compact
+from app.work_guidance import observed_text
 
 HOUSEHOLD_FIXTURE = re.compile(
     r"변기|샤워|세면대|배수|수전|싱크|수도|배관|물탱크|문짝|방문|문틀|창문|손잡이|경첩|힌지"
@@ -50,13 +52,42 @@ _VISIBLE = re.compile(r"이물질|머리카락|눈에\s*보이|입구.{0,8}막�
 _ONSET = re.compile(r"언제부터|처음.{0,8}(?:시작|나타|생[긴겼])|시작.{0,4}시점|갑자기|서서히|점점|직후|조금씩\s*심해")
 _FREQUENCY = re.compile(r"빈도|얼마나\s*자주|항상|가끔|종종|간헐|계속|지속|한\s*번|반복")
 _USE = re.compile(r"(?:사용|작동|쓸|내릴).{0,6}(?:때|중|않|만)|평소에도")
-_SCOPE = re.compile(r"다른\s*(?:곳|설비|배수구)|여러\s*(?:곳|설비)|한\s*곳만")
-_FACETS = (_ONSET, _FREQUENCY, _USE, _CONTACT_POSITION, _FLOW_STATE, _VISIBLE, _SCOPE)
+_SCOPE = re.compile(r"다른\s*(?:곳|설비|배수구|기기|[가-힣]{2,6}(?:나|에서도|도))|여러\s*(?:곳|설비)|(?:한\s*곳|이곳|여기)만")
+_DETACHED = re.compile(
+    r"빠[졌졋진져짐]|떨어[졌졋진져짐]|분리[됐되됨]|탈락|덜렁"
+)
+
+_FIXING_KNOWN = re.compile(
+    r"나사|볼트|클립|깨[졌져진]|부러|찢어|금이\s*갔|파손|풀려|풀렸|부서"
+)
+
+_FIXING_QUESTION = re.compile(
+    r"고정.{0,8}(?:부분|자리|부위|방식|상태)|"
+    r"(?:깨지|파손|부러|풀려).{0,10}(?:보|있)"
+)
+
+_LEAK_QUESTION = re.compile(
+    r"어디.{0,14}(?:새|맺|샜)|(?:새|맺|샜).{0,10}(?:위치|지점|곳)"
+)
+
+_FACETS = (
+    _ONSET,
+    _FREQUENCY,
+    _USE,
+    _CONTACT_POSITION,
+    _FLOW_STATE,
+    _VISIBLE,
+    _SCOPE,
+    _FIXING_QUESTION,
+    _LEAK_QUESTION,
+)
+_POSITION_QUESTION = re.compile(r"어디|어느.{0,8}(?:쪽|위치|부위|부분)|(?:누수|새는).{0,5}위치")
+_POSITION_KNOWN = re.compile(r"중간|한쪽|왼쪽|오른쪽|앞쪽|뒤쪽|연결부|몸통|본체|이음부|모서리")
 
 # A component name in a question, an unused choice or a search snippet is not evidence.
 _STRUCTURES = tuple(re.compile(pattern) for pattern in (
     r"거름망|배수망|스트레이너", r"팝업|폽업|자동\s*마개", r"트랩", r"오버플로",
-    r"미닫이|슬라이딩", r"롤러|레일", r"댐퍼|도어\s*클로저", r"매립형", r"일체형",
+    r"미닫이|슬라이딩", r"레일", r"(?:문|창|바퀴)\s*롤러", r"댐퍼|도어\s*클로저", r"매립형", r"일체형",
 ))
 _INSPECTION_ACTION = re.compile(
     r"(?:제거|분리|분해|탈거|해체|개방|조작|가동|재현|측정|시험|테스트)(?:한|하신|해본|해보신)?(?:뒤|다음|후|하고|해서|하여|해보|해주|하세|합니|하면)"
@@ -78,6 +109,37 @@ def _card(question: str, *choices: tuple[str, str]) -> dict:
         {"value": value, "label": label} for value, label in (*choices, ("unknown", "정확히 모르겠어요"))
     ]}
 
+_ATTACHMENT_CARD = _card(
+    "이미 보신 고정 부위는 어떤 상태였나요?",
+    (
+        "visible_damage",
+        "부러지거나 찢어진 부분이 보였어요",
+    ),
+    (
+        "loose_fastener",
+        "깨진 흔적은 없고 고정 부품이 빠지거나 풀려 있었어요",
+    ),
+    (
+        "no_visible_damage",
+        "깨진 흔적도 풀린 고정 부품도 보이지 않았어요",
+    ),
+)
+
+_LEAK_POINT_CARD = _card(
+    "이미 보신 범위에서 물이 처음 새는 곳은 어디였나요?",
+    (
+        "at_joint",
+        "두 부분이 만나는 이음새였어요",
+    ),
+    (
+        "away_from_joint",
+        "이음새에서 떨어진 본체 쪽이었어요",
+    ),
+    (
+        "multiple_points",
+        "여러 곳에서 동시에 샜어요",
+    ),
+)
 
 _CONTACT_CARD = _card(
     "바닥에 닿는 부분은 문 밑면 전체인가요, 한쪽 모서리인가요?",
@@ -116,7 +178,7 @@ class Observations:
 
     @property
     def leak(self) -> bool:
-        return bool(_LEAK.search(_NO_LEAK.sub("", self.text)))
+        return bool(_LEAK.search(_NO_LEAK.sub("", observed_text(self.text))))
 
     @property
     def contact(self) -> bool:
@@ -150,6 +212,15 @@ class Observations:
                 if not matches or _ABSENT.match(self.text[matches[-1].end():]):
                     return False
         return True
+
+    def names_target(self, name: str) -> bool:
+        """A proposed repair site must be grounded in the report, not just a suspected cause."""
+        observed = compact(observed_text(self.text))
+        for alias in target_identity(name).names:
+            key = compact(alias)
+            if key and key in observed and not _ABSENT.match(observed.rsplit(key, 1)[1]):
+                return True
+        return False
 
     def supports_inspection(self, text: str) -> bool:
         if requires_action(text) or not self.compatible(text):
@@ -187,12 +258,16 @@ class Observations:
     def accepts_question(self, question: str) -> bool:
         if len(question) > 100 or not self.supports_inspection(question) or any(repeated_question(question, old) for old in self.questions):
             return False
+        if question.count("?") > 1 or re.search(r"(?:며|고|면)[, ]+.*(?:언제|어디|얼마나|몇\s*개)", question):
+            return False
+        if self.leak and _POSITION_KNOWN.search(self.text) and _POSITION_QUESTION.search(question):
+            return False
         if self.drainage and _FLOW_STATE.search(question) and self.flow_known:
             return False
         if self.contact and _CONTACT_POSITION.search(question) and _CONTACT_POSITION.search(self.text):
             return False
         return not any(pattern.search(question) and pattern.search(self.text)
-                       for pattern in (_ONSET, _USE, _FREQUENCY))
+                       for pattern in (_ONSET, _USE, _FREQUENCY, _SCOPE))
 
     @property
     def flow_known(self) -> bool:
@@ -213,8 +288,67 @@ class Observations:
             return False
         return True
 
+    @property
+    def damaged_attachment(self) -> bool:
+        observed = observed_text(self.text)
+
+        return bool(
+            _DETACHED.search(observed)
+            and re.search(
+                r"(?:부러|찢어|깨|갈라)"
+                r"(?:졌|진.{0,14}(?:보였|보여|발견|있었))"
+                r"|고정.{0,10}파손(?:됐|되었)",
+                observed,
+            )
+        )
+
+    def unresolved_observation(self) -> dict | None:
+        if lighting_subject(self.text):
+            return None
+
+        if (
+            self.drainage
+            and not self.leak
+            and not self.flow_known
+            and not _VISIBLE.search(self.text)
+        ):
+            return _FLOW_CARD
+
+        if self.leak:
+            if not (
+                _POSITION_KNOWN.search(self.text)
+                or re.search(
+                    r"이음새|바닥|끝부분|틈새|여러 곳",
+                    self.text,
+                )
+            ):
+                return _LEAK_POINT_CARD
+
+        elif (
+            not self.contact
+            and not self.drainage
+            and _DETACHED.search(self.text)
+        ):
+            if not (
+                _FIXING_KNOWN.search(self.text)
+                or re.search(
+                    r"물(?:이|은|도)?\s*빠|수압|온도|밝기|성능|"
+                    r"소리|전압|페인트|도장|벽지",
+                    self.text,
+                )
+            ):
+                return _ATTACHMENT_CARD
+
+        return None
+
     def next_card(self, *, general: bool = False) -> dict | None:
         candidates = []
+
+        if (
+            (card := self.unresolved_observation())
+            and card is not _FLOW_CARD
+        ):
+            candidates.append(card)
         if self.contact:
             if re.search(r"문|경첩", self.text) and "바닥" in self.text:
                 candidates.append(_CONTACT_CARD)
@@ -226,6 +360,8 @@ class Observations:
                 candidates.append(_VISIBLE_CARD)
             if not _SCOPE.search(self.text) and re.search(r"입구를 가리는 것은 없|이물질.{0,6}없|입구.{0,8}깨끗", self.text):
                 candidates.append(_SCOPE_CARD)
+        if self.questions and len(self.questions) < 3 and (self.contact or self.drainage):
+            candidates.append(_ONSET_CARD)
         if general and not self.questions:
             candidates.append(_TIMING_CARD)
         elif general and len(self.questions) == 1 and not (self.contact or self.drainage):
@@ -233,10 +369,28 @@ class Observations:
         return next((card for card in candidates if self.accepts_question(card["question"])), None)
 
 
+def distinct_details(items: list[str], *, previous: tuple[str, ...] = ()) -> list[str]:
+    """Deduplicate narrative fields only. Never trim instructions or safety conditions."""
+    seen = [compact(text) for text in previous]
+    result = []
+    for text in items:
+        key = compact(text)
+        if not key or any(key == old or (
+            len(key) >= 18 and _CONTRAST.findall(key) == _CONTRAST.findall(old)
+            and SequenceMatcher(None, key, old).ratio() >= .92
+        ) for old in seen):
+            continue
+        seen.append(key)
+        result.append(text)
+    return result
+
+
 def standalone_report(text: str) -> bool:
     if _CONTINUATION.search(text):
         return False
-    return light_failure(text) or (reports_symptom(text) and bool(HOUSEHOLD_FIXTURE.search(text) or lighting_subject(text)))
+    return light_failure(text) or (reports_symptom(text) and bool(
+        HOUSEHOLD_FIXTURE.search(text) or lighting_subject(text) or PHYSICAL_FAULT.search(text)
+    ))
 
 
 def active_repair_turns(

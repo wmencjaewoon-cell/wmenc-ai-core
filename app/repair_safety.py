@@ -57,7 +57,7 @@ _CHECK = re.compile(r"확인|살펴|관찰|점검|정상|있는지|없는지")
 _STOP = re.compile(r"중단|멈추|시작하지|작업하지|사용하지|전문가|고착|파손|물이\s*멎지|호환되?지")
 _COMPATIBLE = re.compile(r"호환|같은|맞는|맞는지|규격|제조사|제품\s*설명서|기존.{0,12}비교")
 _WATER = re.compile(r"샤워|호스|수전|급수|배수")
-_FLOW_OFF = re.compile(r"(?:수전|수도|물|급수).{0,19}(?:잠그|잠급|잠그는|차단|닫|끄)")
+_FLOW_OFF = re.compile(r"(?:수전|수도|물|급수).{0,19}(?:잠그|잠급|잠근\s*(?:후|뒤|다음|상태)|차단|닫|끄)")
 _FLOW_STOPPED = re.compile(r"물(?:이|의\s*흐름이|줄기가)?\s*(?:완전히\s*)?(?:멎|멈|나오지\s*않|흐르지\s*않)")
 _FLOW_ON = re.compile(r"(?:수전|수도|급수\s*밸브|밸브).{0,15}(?:열(?:고|어|면|기|어서)|틀어|틉니|켜\s*보)|(?:물\s*공급|급수).{0,14}재개|물을\s*(?:다시\s*)?(?:틀어|틉니|켜)")
 _LEAK_TEST = re.compile(r"누수|물이\s*새|물기|물방울|샘|떨어지는지|물\s*맺")
@@ -191,6 +191,7 @@ def protect_water_steps(guide: GuideDraft) -> GuideDraft:
 
 def valid_supply_sequence(preparation: str, pre_verify: list[str], verification: str) -> bool:
     return bool(_FLOW_OFF.search(preparation) and _FLOW_STOPPED.search(preparation)
+                and not re.search(r"(?:잠그|차단하|닫|멎|멈추)지\s*(?:않|못|마|말)|잠근\s*(?:후|뒤|상태)가?\s*아니", preparation)
                 and not any(_instruction(text, _FLOW_ON) for text in pre_verify)
                 and _FLOW_ON.search(verification) and _LEAK_TEST.search(verification))
 

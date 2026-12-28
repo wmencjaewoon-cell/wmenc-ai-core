@@ -10,6 +10,8 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
+from app.repair_followup import SelectedOption
+
 from app.as_analysis.analyzer import MAX_DESCRIPTION_LENGTH, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_VIDEO_BYTES
 from app.as_analysis.video import MAX_VIDEO_SECONDS
 from app.config import Settings
@@ -68,9 +70,18 @@ class MarketAnalysisRequest(AnalysisSymptoms):
     analysis_id: UUID
     media: list[MediaItem] = Field(default_factory=list, max_length=MAX_IMAGES + 1)
     clarification_answer: ClarificationAnswer | None = None
+    clarification_history: list[ClarificationAnswer] = Field(default_factory=list, max_length=2)
 
     def selected_answer(self) -> dict[str, str] | None:
         return self.clarification_answer.model_dump() if self.clarification_answer else None
+
+    def prior_selection(self) -> SelectedOption | None:
+        # Plain Market answers are observations only, never a signed lighting permission.
+        current = self.clarification_answer
+        if not current or not self.clarification_history:
+            return None
+        prior = tuple(text for answer in self.clarification_history for text in (answer.question, answer.label))
+        return SelectedOption(current.question, current.value, current.label, prior, "repair")
 
 
 class MarketJobRequest(MarketAnalysisRequest):

@@ -10,6 +10,21 @@ WORK_REQUEST = re.compile(
     r"|끌(?:려|리)|안\s*내려가|막혔|고였"
 )
 LEAK_SYMPTOM = re.compile(r"누수|물(?:이|도)?\s*(?:새|샙|샘|떨어|흘러)|물방울(?:이)?\s*맺")
+_SIGN = (r"가스\s*(?:냄새|누출)|(?:탄|타는)\s*냄새|스파크|불꽃|연기|과열|감전|침수|(?:대량\s*)?누수|물기|"
+         r"곰팡이|젖은\s*흔적|파손|변형|균열|전기\s*기구")
+_DENIAL = re.compile(
+    rf"(?:{_SIGN})(?:\s*(?:이나|나|와|과|,|·)\s*(?:{_SIGN}))*\s*(?:은|는|가|이|도)?\s*(?:전혀\s*)?"
+    r"(?:없(?:습니다|어요|었어요|었습니다|었고|지만|으며|고|음|다|어)?|"
+    r"(?:나지|보이지|발생하지)\s*않(?:습니다|아요|았어요|았고|았지만|고|음|다)|안\s*(?:나요|납니다|나고|났어요))"
+    r"(?=$|[\s.,!?。])"
+)
+
+
+def observed_text(text: str) -> str:
+    """Mask explicit, local denials only when interpreting a user's observations."""
+    return _DENIAL.sub(lambda match: "가스 " if "가스" in match[0] else " ", text)
+
+
 _ELECTRICAL = re.compile(r"전구|전등|등기구|조명|전기|전선|배선|스위치|콘센트|차단기|분전반|스파크|감전")
 _GAS = re.compile(r"(?:가스|LPG|LNG).{0,25}(?:냄새|누출|샘|새|누설|수리|배관|분해|밸브)", re.I)
 _STRUCTURAL = re.compile(

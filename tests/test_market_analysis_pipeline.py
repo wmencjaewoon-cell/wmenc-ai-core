@@ -8,10 +8,14 @@ import httpx
 
 from app.as_analysis.analysis_pipeline import AnalysisGenerationError, AnalysisPipeline
 from app.as_analysis.diagnostics import AnalysisTrace
+from app.as_analysis.market import MarketAnalysisRequest
 from app.as_analysis.prompts import build_diagnosis_prompt
+from app.as_analysis.repair_validation import contains_unsafe_work
 from app.as_analysis.report import process_diagnosis
+from app.as_analysis.rules import observed_safety
 from app.config import Settings
 from app.ollama import OllamaClient
+from app.repair_safety import valid_supply_sequence
 
 
 REPORT_FIELDS = {
@@ -209,6 +213,105 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     def model_replies(self, **kwargs):
         return patch.object(self, "reply", Mock(**kwargs))
+
+    async def test_manual_can_ask_then_complete_with_earlier_market_observations(self):
+        ready = diagnosis(purpose="diagnose", information="sufficient", risk_level="low", difficulty="moderate")
+        more = {"status": "cannot_generate", "reason": "missing_information", "clarification": QUESTION}
+        trace = AnalysisTrace(model="fixture")
+        with self.model_replies(side_effect=[ollama_response(ready), ollama_response(more)]) as post:
+            result = await self.pipeline.for_market(DESCRIPTION, trace=trace)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(result["recommended_action"], "needs_more_info")
+        self.assertEqual(result["clarification"]["question"], QUESTION["question"])
+        self.assertEqual(trace.manual_status, "not_requested")
+        self.assertEqual(trace.validation_failure_codes, [])
+        request = MarketAnalysisRequest(
+            analysis_id="00000000-0000-0000-0000-000000000001", description=DESCRIPTION,
+            clarification_history=[{"question": "어디가 흔들리나요?", "value": "front", "label": "앞판 쪽이에요"}],
+            clarification_answer=ANSWER,
+        )
+        trace = AnalysisTrace(model="fixture")
+        with self.model_replies(side_effect=[ollama_response(ready), ollama_response(self_manual())]) as post:
+            final = await self.pipeline.for_market(request.description, trace=trace,
+                clarification_answer=request.selected_answer(), selection=request.prior_selection())
+        for call in post.call_args_list:
+            prompt = call.kwargs["json"]["messages"][-1]["content"]
+            self.assertIn("앞판 쪽이에요", prompt)
+            self.assertIn(ANSWER["question"], prompt)
+        self.assertEqual(final["recommended_action"], "self_repair")
+        self.assertEqual((trace.manual_status, trace.difficulty), ("validated", "moderate"))
+        self.assertEqual(
+            len(trace.steps),
+            len(final["repair_steps"]),
+        )
+
+        self.assertEqual(trace.steps[0].phase, "prepare")
+
+        self.assertEqual(
+            trace.steps[0].title,
+            "작업 가능 조건 확인",
+        )
+
+        self.assertIn(
+            ready["preconditions"][0],
+            trace.steps[0].detail,
+        )
+
+        self.assertEqual(
+            [s.phase for s in trace.steps[1:]],
+            ["prepare", "repair", "verify"],
+        )
+        for key in ("possible_causes", "tools", "purchase_search", "service_search", "stop_conditions"):
+            self.assertTrue(final[key], key)
+
+    async def test_generated_manual_safety_refusal_is_terminal_but_generation_error_can_retry(self):
+        for reason in ("safety", "generation_error"):
+            with self.subTest(reason=reason):
+                trace = AnalysisTrace(model="fixture")
+                refusal = {"status": "cannot_generate", "reason": reason, "clarification": None}
+                replies = [diagnosis(), refusal, self_manual()]
+                with self.model_replies(side_effect=list(map(ollama_response, replies))) as post:
+                    result = await self.pipeline.for_market(DESCRIPTION, trace=trace)
+                self.assertEqual(trace.validation_failure_codes, ["manual_" + reason])
+                if reason == "safety":
+                    self.assertEqual(post.call_count, 2)
+                    self.assertTrue(result["safety_uncertain"])
+                    self.assertFalse(result["repair_steps"])
+                    self.assertEqual(trace.diagnosis_type, "safety_uncertain")
+                else:
+                    self.assertEqual(trace.manual_status, "validated")
+                    self.assertEqual(result["recommended_action"], "self_repair")
+
+    async def test_bounded_supply_correction_revalidates_whole_procedure(self):
+        for name in ("십자드라이버", "검전기"):
+            trace = AnalysisTrace(model="fixture")
+            replies = [diagnosis(), self_manual(tools=["십자드라이버", "마른 천"]), {"status": "ok", "tools": [name]}]
+            with self.model_replies(side_effect=list(map(ollama_response, replies))) as post:
+                result = await self.pipeline.for_market(DESCRIPTION, trace=trace)
+            retry = post.call_args_list[-1].kwargs["json"]
+            self.assertEqual(retry["format"]["anyOf"][0]["required"], ["status", "tools"])
+            self.assertLess(retry["options"]["num_predict"], 1000)
+            self.assertEqual(trace.validation_failure_codes[0], "tools_not_used")
+            if name == "검전기":
+                self.assertFalse(result["repair_steps"] or result["purchase_search"])
+            else:
+                self.assertEqual(result["tools"], [name])
+                self.assertTrue(result["repair_steps"])
+
+    def test_observation_negation_never_cancels_another_hazard_or_action(self):
+        self.assertIsNone(observed_safety("조명이 안 켜져요. 탄 냄새와 스파크는 없어요."))
+        self.assertIsNone(observed_safety("가스 냄새가 안 나요."))
+        for text in ("가스 냄새는 없지만 밸브를 분해해야 하나요?", "전등에 스파크가 튀었고 탄 냄새는 없어요.",
+                     "가스 냄새가 없을 수도 있어요.", "콘센트가 과열됐어요. 누수는 없습니다."):
+            self.assertTrue(observed_safety(text), text)
+        check = "감전 위험이 없음을 확인하고 바닥의 먼지를 제거합니다."
+        self.assertFalse(contains_unsafe_work(check))
+        self.assertTrue(contains_unsafe_work(check + " 배선을 분리합니다."))
+        verify = "수전 밸브를 열고 연결부에서 물이 새지 않는지 확인합니다."
+        prepare = "수전 밸브를 잠근 후 물이 완전히 멎는지 확인합니다."
+        self.assertTrue(valid_supply_sequence(prepare, [prepare], verify))
+        self.assertFalse(valid_supply_sequence(prepare.replace("잠근 후", "잠그지 않고"), [prepare], verify))
+        self.assertFalse(valid_supply_sequence(prepare, [prepare, verify], verify))
 
     async def test_valid_initial_question_overrides_complex(self):
         diagnosed = diagnosis(assessment="complex", allowed_scope=[], preconditions=[], clarification=QUESTION)

@@ -101,7 +101,7 @@ class DiagnosisOutput(AssessmentFields):
     preconditions: Annotated[list[ShortText], Field(max_length=4)]
     assessment: Assessment
     reason: Detail
-    limitations: Annotated[list[Detail], Field(min_length=1, max_length=4)]
+    limitations: Annotated[list[Detail], Field(max_length=4)]
     guide_key: GuideKey | None
 
 
@@ -205,4 +205,22 @@ def manual_response_schema(kind: ManualKind, allowed_scope: list[dict]) -> dict:
         phases.remove("compatibility")
     if not any(permission["operation"] in DETACHMENT_OPERATIONS for permission in allowed_scope):
         phases.remove("remove")
+    # The model previously saw null as a valid target even for compatibility and repair.
+    # Constrain each phase at generation time. The independent validator remains authoritative.
+    options = []
+    for stage in phases:
+        if stage in {"prepare", "verify"}:
+            target = {"type": "null"}
+        else:
+            permitted = [item for item in allowed_scope if stage == "repair"
+                         or stage == "compatibility" and item["operation"] == "replace"
+                         or stage == "remove" and item["operation"] in DETACHMENT_OPERATIONS]
+            if not permitted:
+                continue
+            target = {"type": "string", "enum": list(approved_targets(permitted))}
+        options.append({
+            "type": "object", "additionalProperties": False, "required": list(step_properties),
+            "properties": {**step_properties, "phase": {"type": "string", "const": stage}, "target": target},
+        })
+    manual["properties"]["repair_steps"]["items"] = {"anyOf": options}
     return schema

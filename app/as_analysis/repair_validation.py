@@ -121,7 +121,10 @@ def contains_unsafe_work(text: str) -> bool:
             return True
         if INTERNAL_ACCESS.search(clause):
             return True
-        if HAZARDOUS_TARGET.search(clause) and (
+        # A precaution about the absence of risk is not a work target. Never remove
+        # equipment names or their actions, including those after the precaution.
+        targets = re.sub(r"감전(?:이나\s*[가-힣]{1,5})?\s*(?:의\s*)?(?:위험|우려)(?:이|가)?\s*없음을\s*확인", "", clause)
+        if HAZARDOUS_TARGET.search(targets) and (
             MANIPULATION.search(clause) or DANGEROUS_CONTACT.search(clause)
             or any(pattern.search(clause) for pattern in REPAIR_ACTIONS.values())
         ):
@@ -235,7 +238,7 @@ def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *,
         if step.phase == "compatibility":
             if (
                 "replace" not in permitted or target.id in repaired_targets or REPLACE_ACTION.search(step.detail)
-                or not re.search(r"호환|규격|표기|모델|같은|크기|치수|맞는", step.detail)
+                or not re.search(r"호환|규격|표기|모델|같은|크기|치수|맞는|동일한지|일치하는지", step.detail)
             ):
                 raise ManualValidationError("호환 확인은 교체 승인 대상에 대해 실제 장착 전에 설명하세요.",
                                             code="procedure_compatibility", step=index)

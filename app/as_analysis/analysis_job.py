@@ -54,7 +54,7 @@ class AnalysisJobs:
                 raise ApiError(503, "as_storage_unconfigured", "분석 첨부파일을 읽을 Supabase 설정이 필요합니다.")
             photos, videos = await self.storage.download(payload.media)
         return await analyze_media(self.pipeline, payload.analysis_description(), photos, videos,
-                                   clarification_answer=payload.selected_answer(), queued=queued,
+                                   clarification_answer=payload.selected_answer(), selection=payload.prior_selection(), queued=queued,
                                    analysis_id=payload.analysis_id, manual_deadline=manual_deadline)
 
     def submit(self, job: MarketJobRequest) -> None:
