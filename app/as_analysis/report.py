@@ -1081,7 +1081,12 @@ def process_diagnosis(
         and bool(
             answer
             or purpose == "diagnose"
-            or assessment in {"expert_required", "complex"}
+            or assessment in {
+                "expert_required",
+                "complex",
+                "self_repair",
+                "self_replace",
+            }
         )
     )
 

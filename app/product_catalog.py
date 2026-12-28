@@ -328,9 +328,19 @@ def product_kind(item: str, context: str = "") -> ProductKind | None:
 
 
 def verified_item_store_types(item: str) -> tuple[str, ...]:
-    """Supply trades for a named item already verified in a repair step."""
+    """Return retail trades for verified repair items."""
     kind = product_kind(item)
-    return _STORE_TYPES.get(kind.name, ()) if kind else ()
+
+    if not kind:
+        return ()
+
+    if kind.name in _STORE_TYPES:
+        return _STORE_TYPES[kind.name]
+
+    return tuple(
+        RETAIL_TRADES[key].label
+        for key in retail_trades(kind.name)
+    )[:4]
 
 
 def specification_role(spec: str, kind: ProductKind) -> str:

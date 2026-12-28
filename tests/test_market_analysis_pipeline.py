@@ -626,7 +626,32 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         outputs = [ollama_response(diagnosed), ollama_response(manual)]
         with self.model_replies(side_effect=outputs):
-            report = await self.pipeline.for_market("샤워할 때 샤워 호스에서 물이 새요.", [])
+            text = "샤워할 때 샤워 호스에서 물이 새요."
+
+            first = process_diagnosis(
+                json.dumps(diagnosed), text, False
+            )["report"]
+
+            self.assertEqual(
+                first["recommended_action"],
+                "needs_more_info"
+            )
+
+            card = first["clarification"]
+
+            choice = next(
+                o for o in card["options"]
+                if o["value"] == "away_from_joint"
+            )
+
+            report = await self.pipeline.for_market(
+                text,
+                [],
+                clarification_answer={
+                    "question": card["question"],
+                    **choice,
+                }
+            )
         self.assertEqual(len(report["repair_steps"]), 8)
         self.assertEqual(report["parts"], ["샤워 호스", "고무 패킹"])
         self.assertEqual(len(report["purchase_search"]), 2)
