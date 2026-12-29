@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from pydantic import ValidationError
 
+from app.as_analysis import semantic_review
 from app.as_analysis.clarification import (
     HOUSEHOLD_FIXTURE, Observations, active_repair_turns, distinct_details, distinct_options, insufficient,
 )
@@ -34,6 +35,7 @@ from app.work_guidance import observed_text
 
 logger = logging.getLogger(__name__)
 
+_PATCH_ISSUES = {"procedure_action_or_check_missing", "procedure_compatibility_missing", "procedure_stop_missing"}
 _DRAFT_SCHEMA = RepairDraft.generation_schema()
 _DRAFT_SCHEMA["required"].extend(["possible_causes", "stop_conditions", "guide"])
 _DRAFT_SCHEMA["$defs"]["GuideDraft"]["required"].extend(["tools", "parts"])
@@ -255,12 +257,11 @@ async def complete_repair(
         known = " ".join(context.observations or [context.latest_report])
         retry_allowed = (not context.selection and context.question.intent == "repair") or (
             context.selection and context.facts.part_replacement_confirmed and context.request_guide
-            and result.validation_failure_codes in (["procedure_compatibility_missing"], ["unconfirmed_detail"],
-                                                     ["procedure_stop_missing"], ["procedure_action_or_check_missing"])
+            and result.validation_failure_codes == ["unconfirmed_detail"]
         )
         if (retry_allowed and not context.needs_hinge_details and draft.recommended_action == "self_repair"
                 and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex"
-                and result.validation_failure_codes
+                and result.validation_failure_codes and not _PATCH_ISSUES.intersection(result.validation_failure_codes)
                 and (eligible_scope(draft.guide, known) if draft.guide else mentions_local_scope(known))):
             logger.info("chat_repair_retry code=%s", result.validation_failure_codes[-1])
             try:
@@ -271,13 +272,17 @@ async def complete_repair(
                     )
                 revised = _validate_repair(corrected, context, search, images, excerpts)
                 if revised.recommended_action == "self_repair" or revised.hazards or revised.clarification:
-                    model, reason, result = retry_model, retry_reason, revised
+                    model, reason, result, draft = retry_model, retry_reason, revised, corrected
                 else:
                     result.validation_failure_codes = list(dict.fromkeys([*result.validation_failure_codes, *revised.validation_failure_codes]))
             except TimeoutError:
                 result.validation_failure_codes.append("ollama_timeout")
             except ApiError as error:
                 result.validation_failure_codes.append(error.detail.code)
+        if draft.guide and (result.procedure_status == "validated"
+                            or (len(result.validation_failure_codes) == 1
+                                and result.validation_failure_codes[0] in _PATCH_ISSUES)):
+            result = await _review_chat(ollama, context, draft, result, search, images, excerpts, deadline)
     if result.validation_failure_codes:
         logger.info("chat_repair_validation codes=%s", ",".join(result.validation_failure_codes))
     if result.recommended_action in {"complex", "self_repair"}:
@@ -291,6 +296,79 @@ async def complete_repair(
     return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts))
 
 
+async def _review_chat(
+    ollama: OllamaClient, context: RepairContext, draft: RepairDraft, result: RepairResult,
+    search: SearchMetadata, images: ImageSearchMetadata, excerpts: dict[int, str], deadline: float,
+) -> RepairResult:
+    issue = next(iter(result.validation_failure_codes), None)
+    code = "semantic_rejected"
+    for attempt in (1, 2):
+        guide = protect_water_steps(draft.guide)
+        steps = [{"phase": step.phase, "title": step.title, "detail": step.description,
+                  "precautions": step.precautions, "check": step.completion_check}
+                 for step in result.repair_steps or guide.steps]
+        evidence = {
+            "description": context.latest_report, "answers": context.answers,
+            "observations": context.observations,
+            "causes": [cause.model_dump() for cause in result.possible_causes],
+            "target": guide.target, "operation": guide.operation, "risk": draft.risk_level,
+            "difficulty": draft.difficulty, "tools": guide.tools, "parts": guide.parts,
+            "stop_conditions": result.stop_conditions if not issue else draft.stop_conditions,
+        }
+        verdict = await semantic_review.review(ollama, context.system_context, evidence, steps,
+                                                deadline=deadline, attempt=attempt, issue=issue)
+        if verdict is None:
+            code = "semantic_unavailable"
+            break
+        if verdict.accepted and not issue:
+            return result
+        if not verdict.safe:
+            code = "semantic_unsafe"
+            break
+        if verdict.decision == "ask" and not verdict.sufficient:
+            try:
+                card = ClarificationDraft.model_validate(verdict.clarification.model_dump()) if verdict.clarification else None
+            except ValidationError:
+                card = None
+            pending = draft.model_copy(update={"recommended_action": "needs_more_info", "information": "missing",
+                                               "clarification": card, "guide": None, "stop_conditions": []})
+            return _validate_repair(pending, context, search, images, excerpts)
+        if attempt == 1 and issue == "procedure_stop_missing":
+            if not (verdict.decision == "revise" and verdict.sufficient and verdict.target_matches
+                    and verdict.operation_allowed and verdict.step is None and verdict.clarification is None
+                    and verdict.detail and len(verdict.detail) <= 280):
+                break
+            stops = _clean_details([*draft.stop_conditions, verdict.detail], context)
+            if verdict.detail not in stops or len(stops) > 4:
+                break
+            draft = draft.model_copy(update={"stop_conditions": stops})
+            result = _validate_repair(draft, context, search, images, excerpts)
+            if result.procedure_status != "validated":
+                return result
+            issue = None
+            continue
+        if attempt == 2 or not verdict.can_revise(steps, None) or len(verdict.detail) > 280:
+            break
+        index = verdict.step - 1
+        # A model must never edit the server's water isolation or restoration steps.
+        if guide is not draft.guide and index in (0, len(steps) - 1):
+            break
+        revised = list(guide.steps)
+        revised[index] = revised[index].model_copy(update={"description": verdict.detail})
+        draft = draft.model_copy(update={"guide": guide.model_copy(update={"steps": revised})})
+        result = _validate_repair(draft, context, search, images, excerpts)
+        if result.procedure_status != "validated":
+            return result
+        issue = None
+    return RepairResult(
+        issue_area=result.issue_area, problem_summary=result.problem_summary, observations=result.observations,
+        possible_causes=result.possible_causes, risk_level="unknown", difficulty="unknown", recommended_action="complex",
+        analysis_status="limited", procedure_status="validation_failed", validation_failure_codes=[code],
+        limitations=["안전한 작업 조건을 확인할 수 없어 직접 작업을 보류하세요." if code == "semantic_unsafe"
+                     else _GUIDE_UNVERIFIED],
+    )
+
+
 async def _generate_draft(
     ollama: OllamaClient, context: RepairContext, evidence: str, *, correction: str | None = None,
 ) -> tuple[str, str | None, RepairDraft]:
@@ -298,7 +376,9 @@ async def _generate_draft(
     if context.request_guide and context.facts.part_replacement_confirmed:
         prompt += (
             "\n사용자 교체 방식이 확인된 부품의 교체 판단이다. 마지막 선택의 결합 방식만 사용한다. "
-            "끼우는 방식에 나사나 드라이버를 추가하지 않는다. 다른 구조를 가정한 조작은 금지한다. "
+            "prepare 단계에 기존 부품과 새 부품의 크기와 결합 방식이 일치하는지 비교하는 기준을 쓰고, "
+            "repair 단계에는 새 부품 전체 이름과 장착 방법을 한 문장으로 쓴다. "
+            "확인되지 않은 부품이나 도구는 주의사항이나 부정문에도 언급하지 않는다. 이미 빠진 부품을 분리하지 않는다. 중단 조건은 작업을 중단하세요로 끝낸다. "
             "정보가 충분하고 저위험이면 recommended_action=self_repair, guide.operation=replace다. "
             "전문 작업이 필요하거나 확인이 부족하면 guide=null이며 이유를 설명한다."
         )
@@ -501,9 +581,7 @@ def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> 
         )
     fallback = facts.next_card(general=insufficient(context.latest_report) or draft is None)
     suggestion = ClarificationDraft.model_validate(fallback) if fallback else None
-    # Establish the scope before asking for a cause. Later, prefer a useful new model question.
-    cards = (suggestion, draft) if facts.damaged_attachment and facts.unresolved_observation() else (draft, suggestion)
-    for candidate in cards:
+    for candidate in (draft, suggestion):
         if not candidate or not public_text(candidate.question, passive=True) or not facts.accepts_question(candidate.question):
             continue
         if (_LOCATION_QUESTION.search(candidate.question) and stated_location) or (_TIME_QUESTION.search(candidate.question) and stated_time):
@@ -598,7 +676,9 @@ def _validate_repair(
         result.procedure_status = "validation_failed"
         result.analysis_status = "limited"
         result.safe_checks = []
-    if (draft.clarification or draft.recommended_action == "needs_more_info" or (context.needs_issue_area and not context.selection)
+    ready = (draft.information == "sufficient" and draft.recommended_action == "self_repair"
+             and draft.guide and draft.risk_level == "low" and not (unsupported or unanswered or invalid))
+    if ((draft.clarification and not ready) or draft.recommended_action == "needs_more_info" or (context.needs_issue_area and not context.selection)
             or context.needs_hinge_details or unanswered or needs_observation) and draft.risk_level != "high" and not unknown:
         result.recommended_action = "needs_more_info"
         result.clarification = _clarification(draft.clarification, context)
@@ -616,12 +696,13 @@ def _validate_repair(
             and not (context.needs_hinge_details or unknown or invalid or unanswered or unsupported)):
         known = " ".join(context.observations or [context.latest_report])
         guide = protect_water_steps(draft.guide)
+        water_protected = guide is not draft.guide
         if guide.operation == "replace" and facts.part_replacement_confirmed:
             guide = guide.model_copy(update={"steps": [
                 step.model_copy(update={"description": facts.replacement_detail(step.description, guide.target)})
                 if step.phase == "repair" else step for step in guide.steps
             ]})
-        stop_conditions = [WATER_REPLACEMENT_STOP] if guide is not draft.guide else result.stop_conditions
+        stop_conditions = [WATER_REPLACEMENT_STOP] if water_protected else result.stop_conditions
         # Complete an explicit condition only. Empty, rejected or vague warnings still fail validation.
         stop_conditions = [
             item.rstrip(".") + "에는 작업을 중단하세요."

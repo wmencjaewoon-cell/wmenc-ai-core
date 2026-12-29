@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from repair_fixtures import review_fixture
+
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.config import Settings
 from app.main import app
@@ -95,6 +97,8 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
     async def ollama(self, request):
         self.assertEqual((request.method, request.url.path), ("POST", "/api/chat"))
         self.assertNotIn("authorization", request.headers)
+        if review := review_fixture(self, request):
+            return review
         self.model_requests.append(json.loads(request.content))
         response = self.responses.pop(0)
         return response if isinstance(response, httpx.Response) else httpx.Response(200, json=response)
@@ -434,8 +438,8 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.responses[0].update(prompt_eval_count=250, eval_count=35)
         self.responses[1].update(prompt_eval_count=200, eval_count=40)
         result = (await self.post_analysis()).raise_for_status().json()
-        self.assertEqual(result["diagnostics"]["input_tokens"], 450)
-        self.assertEqual(result["diagnostics"]["output_tokens"], 75)
+        self.assertEqual(result["diagnostics"]["input_tokens"], 555)
+        self.assertEqual(result["diagnostics"]["output_tokens"], 115)
         self.assertEqual(result["diagnostics"]["difficulty"], "easy")
         labels = {entry["kind"] for entry in result["images"]}
         self.assertTrue({"target", "tool", "repair_step"}.issubset(labels))

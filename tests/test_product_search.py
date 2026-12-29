@@ -9,7 +9,7 @@ import httpx
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.main import app
 from app.product_pages import PublicProductPages
-from repair_fixtures import is_repair_format, repair_draft, shower_guide
+from repair_fixtures import review_fixture, is_repair_format, repair_draft, shower_guide
 
 _MODEL = "qwen3-vl:8b-instruct"
 
@@ -77,6 +77,8 @@ class ProductSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def ollama_stub(self, request):
         payload = json.loads(request.content)
+        if review := review_fixture(self, request):
+            return review
         self.models.append(payload)
         text = json.dumps(self.draft, ensure_ascii=False) if is_repair_format(payload) else "기존 일반 응답입니다."
         data = {"model": _MODEL, "message": {"role": "assistant", "content": text}, "done": True, "done_reason": "stop"}

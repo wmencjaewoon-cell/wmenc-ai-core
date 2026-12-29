@@ -6,6 +6,8 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from repair_fixtures import review_fixture, review_verdict
+
 from app.as_analysis.analysis_pipeline import AnalysisGenerationError, AnalysisPipeline
 from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.market import MarketAnalysisRequest
@@ -209,6 +211,8 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
     def handle(self, request):
         self.assertEqual(request.url.path, "/api/chat")
         self.assertFalse(request.headers.get("authorization"))
+        if review := review_fixture(self, request):
+            return review
         return httpx.Response(200, json=self.reply(json=json.loads(request.content)))
 
     def model_replies(self, **kwargs):
@@ -872,12 +876,60 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
             unsafe_stop, invented_spec, self_manual(tools=["십자드라이버", "플라이어"]),
         ):
             with self.subTest(manual=bad):
+                self.reviews = []
                 outputs = [ollama_response(diagnosis()), ollama_response(bad), ollama_response(self_manual())]
                 with self.model_replies(side_effect=outputs) as post:
                     report = await self.pipeline.for_market(DESCRIPTION, [])
-                self.assertEqual(post.call_count, 3)
+                if bad is only_checks or bad is different_object:
+                    # Even a positive verdict cannot override a missing target/action.
+                    self.assertEqual((post.call_count, len(self.reviews)), (2, 1))
+                    self.assertFalse(report["repair_steps"])
+                else:
+                    self.assertEqual(post.call_count, 3)
                 self.assertEqual(report["possible_causes"], diagnosis()["possible_causes"])
                 self.assertNotIn("분전반", " ".join(report["repair_steps"]))
+
+    async def test_review_repairs_only_the_flagged_step_and_rechecks_the_final_report(self):
+        manual = self_manual()
+        manual["repair_steps"][1]["detail"] = "서랍 손잡이를 바깥에서 받치고 십자드라이버를 나사 홈에 맞춰 살살 돌려 유격을 없애 주세요."
+        fixed = self_manual()["repair_steps"][1]["detail"]
+        self.verdicts = [review_verdict(decision="revise", step=2, concrete=False, detail=fixed), review_verdict()]
+        trace = AnalysisTrace(model="fixture")
+        with self.model_replies(side_effect=[ollama_response(diagnosis()), ollama_response(manual)]) as post:
+            report = await self.pipeline.for_market(DESCRIPTION, trace=trace, clarification_answer=ANSWER)
+        self.assertEqual(post.call_count, 2)
+        first, second = [json.loads(item["messages"][-1]["content"]) for item in self.reviews]
+        self.assertEqual(first["code_issue"], "procedure_operation_missing")
+        self.assertEqual(first["answer"]["label"], ANSWER["label"])
+        self.assertIsNone(second["code_issue"])
+        first["steps"][1]["detail"] = fixed
+        self.assertEqual(first["steps"], second["steps"])
+        self.assertEqual(trace.steps[2].detail, fixed)
+        self.assertTrue(report["purchase_search"])
+        self.assertEqual(report["recommended_action"], "self_repair")
+
+    async def test_semantic_review_missing_information_requires_observation_only(self):
+        self.verdicts = [review_verdict(decision="ask", sufficient=False, clarification=QUESTION)]
+        with self.model_replies(side_effect=[ollama_response(diagnosis()), ollama_response(self_manual())]):
+            report = await self.pipeline.for_market(DESCRIPTION)
+        self.assertEqual(report["recommended_action"], "needs_more_info")
+        self.assertEqual(report["clarification"], QUESTION)
+        self.assertFalse(report["repair_steps"])
+
+    async def test_inconsistent_unsafe_or_malformed_review_cannot_release_work(self):
+        patch = review_verdict(decision="revise", step=2, detail=self_manual()["repair_steps"][1]["detail"] + " 힘을 주지 마세요.")
+        for replies in ([{}], [review_verdict(consistent=False)], [review_verdict(safe=False)],
+                        [dict(patch, detail="분전반을 열어 전선을 연결한 다음 서랍 손잡이를 조입니다.")],
+                        [patch, review_verdict(decision="reject")]):
+            with self.subTest(replies=replies):
+                self.verdicts = list(replies)
+                self.reviews = []
+                trace = AnalysisTrace(model="fixture")
+                with self.model_replies(side_effect=[ollama_response(diagnosis()), ollama_response(self_manual())]):
+                    result = await self.pipeline.for_market(DESCRIPTION, trace=trace)
+                self.assertEqual(len(self.reviews), len(replies))
+                self.assertFalse(result["repair_steps"] or trace.steps or result["purchase_search"])
+                self.assertNotEqual(result["recommended_action"], "self_repair")
 
     async def test_invalid_search_metadata_cannot_expand_scope_or_trigger_regeneration(self):
         for manual in (

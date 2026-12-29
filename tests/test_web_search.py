@@ -13,7 +13,7 @@ from app.config import Settings
 from app.main import app
 from app.news_http import PublicNewsClient
 from app.searxng import SearXNGClient
-from repair_fixtures import is_repair_format, repair_draft, shower_guide, toilet_clarification
+from repair_fixtures import review_fixture, review_verdict, is_repair_format, repair_draft, shower_guide, toilet_clarification
 
 _MODEL = "qwen3-vl:8b-instruct"
 _OFFICIAL = "https://docs.python.org/3/library/pathlib.html"
@@ -115,6 +115,8 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"version": "test"})
         self.assertEqual(request.url.path, "/api/chat")
         payload = json.loads(request.content)
+        if review := review_fixture(self, request):
+            return review
         self.ollama_requests.append(payload)
         if self.ollama_pause:
             self.ollama_pause[0].set()
@@ -827,6 +829,47 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done["repair_result"]["recommended_action"], "complex")
         self.assertEqual(done["repair_result"]["repair_steps"], [])
         self.assertNotIn("수전을 다시 열어", response.text)
+
+    async def test_chat_patches_only_missing_stop_condition_and_reviews_again(self):
+        steps = [
+            ("prepare", "주변 정리", "서랍을 비우고 손잡이 안쪽 나사와 앞판의 상태를 살펴보세요."),
+            ("repair", "고정 나사 조임", "서랍 손잡이를 받치고 안쪽 고정 나사를 홈에 맞는 십자드라이버로 가볍게 조입니다."),
+            ("verify", "흔들림 확인", "손잡이를 가볍게 잡고 흔들림 없이 서랍이 잘 열리는지 확인하세요."),
+        ]
+        self.repair_draft = repair_draft(
+            issue_area="서랍 손잡이", risk_level="low", difficulty="easy", recommended_action="self_repair",
+            guide=dict(target="서랍 손잡이", operation="adjust", tools=["십자드라이버"], parts=[],
+                       steps=[dict(phase=phase, title=title, description=detail, precautions="무리한 힘을 주지 마세요.",
+                                   completion_check="앞판에 손상이 없는지 확인하세요.") for phase, title, detail in steps]),
+            stop_conditions=[],
+        )
+        stop = "나사가 헛돌거나 앞판에 갈라진 곳이 보이면 작업을 중단하세요."
+        self.verdicts = [review_verdict(decision="revise", detail=stop), review_verdict()]
+        data = (await self.chat("서랍 손잡이 나사 조이는 수리 방법 알려줘.", web_search="off")).raise_for_status().json()
+        self.assertEqual(data["repair_result"]["stop_conditions"], [stop])
+        self.assertEqual(len(self.reviews), 2)
+        self.assertEqual(len(self.ollama_requests), 1)
+
+    async def test_chat_rechecks_one_revised_step_and_preserves_locked_water_steps(self):
+        self.repair_draft = shower_guide()
+        fixed = self.repair_draft["guide"]["steps"][1]["description"].replace("수전에", "수전 연결부에")
+        self.verdicts = [review_verdict(decision="revise", concrete=False, step=2, detail=fixed), review_verdict()]
+        report = (await self.chat("샤워기 호스 교체 방법 알려줘.", web_search="off")).raise_for_status().json()["repair_result"]
+        self.assertEqual(report["procedure_status"], "validated")
+        self.assertEqual(report["repair_steps"][1]["description"], fixed)
+        self.assertIn("물방울", report["repair_steps"][-1]["description"])
+        self.assertEqual(len(self.reviews), 2)
+        self.assertEqual(len(self.ollama_requests), 1)
+
+    async def test_unverified_guide_is_not_streamed_or_offered_for_purchase(self):
+        self.repair_draft = shower_guide()
+        self.verdicts = [review_verdict(feasible=False)]
+        response = (await self.chat("샤워기 호스 교체 방법 알려줘.", stream=True, web_search="off")).raise_for_status()
+        result = json.loads(response.text.splitlines()[-1])["repair_result"]
+        self.assertEqual(result["procedure_status"], "validation_failed")
+        self.assertFalse(result["repair_steps"] or result["purchase_search"])
+        self.assertNotIn("기존 호스를 풀어내고", response.text)
+        self.assertEqual(len(self.reviews), 1)
 
     async def test_water_replacement_wraps_valid_work_with_server_safety_checks(self):
         self.repair_draft = shower_guide()

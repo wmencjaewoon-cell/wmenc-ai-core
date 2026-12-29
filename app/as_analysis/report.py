@@ -1126,10 +1126,13 @@ def process_diagnosis(
                     or sparse
                 ):
                     fallback = facts.next_card(general=missing or sparse)
-                    if not card or (unresolved and facts.damaged_attachment) or (
-                        not answer and (facts.contact or facts.drainage) and (unconfirmed or sparse)
-                    ):
+                    if not card or (information is None and (
+                        (unresolved and facts.damaged_attachment)
+                        or (not answer and (facts.contact or facts.drainage) and (unconfirmed or sparse))
+                    )):
                         clarification = fallback or card
+                elif proposed_diy and information == "sufficient" and declared_risk == "low":
+                    clarification = None
         if lighting_subject(description) and not (card and (assessment == "clarify_safety"
                 or ELECTRICAL_SAFETY_QUERY.search(compact(card["question"])))):
             lighting, lighting_result, next_card = _lighting_decision(description, clarification_answer, selection)

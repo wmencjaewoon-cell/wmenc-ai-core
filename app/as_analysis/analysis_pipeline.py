@@ -7,6 +7,7 @@ from time import monotonic
 from uuid import UUID
 
 
+from app.as_analysis import semantic_review
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema,
 )
@@ -313,11 +314,60 @@ class AnalysisPipeline:
                         else:
                             previous["repair_steps"][index - 1][field] = patch[field]
                         raw_manual = json.dumps(previous, ensure_ascii=False)
-                # Merged output has exactly the same scope, safety and procedure checks as a full generation.
-                completed = complete_diagnosis_report(
-                    diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
-                    steps=validated_steps, analysis_id=analysis_id,
-                )
+                for review_round in (1, 2):
+                    # Never publish steps to the image/trace path before both checks pass.
+                    candidate_steps = []
+                    problem = None
+                    try:
+                        completed = complete_diagnosis_report(
+                            diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
+                            steps=candidate_steps, analysis_id=analysis_id,
+                        )
+                    except ManualValidationError as exc:
+                        if review_round == 2:
+                            _log_validation_failure(analysis_id, "semantic_patch", attempt, exc)
+                            raise ManualValidationError("보정한 단계의 검증에 실패했습니다.", code="semantic_patch_invalid") from exc
+                        if exc.code != "procedure_operation_missing":
+                            raise
+                        _log_validation_failure(analysis_id, "manual", attempt, exc)
+                        problem = exc
+                    if kind not in {"self_repair", "self_replace"}:
+                        break
+                    manual = parse_json(raw_manual)
+                    steps = manual["repair_steps"]
+                    if candidate_steps:
+                        for item, checked in zip(steps, candidate_steps[1:], strict=True):
+                            item["detail"] = checked.detail
+                    index = problem.step if problem else None
+                    evidence = {
+                        "description": description, "previous": diagnosis["previous_clarifications"],
+                        "answer": clarification_answer, "observations": report["observations"],
+                        "summary": report["problem_summary"], "causes": report["possible_causes"],
+                        "scope": diagnosis["allowed_scope"], "conditions": diagnosis["preconditions"],
+                        "risk": report["risk_level"], "difficulty": diagnosis["difficulty"],
+                        **{key: manual[key] for key in ("tools", "parts", "stop_conditions")},
+                    }
+                    verdict = await semantic_review.review(
+                        self.ollama, system_context, evidence, steps, deadline=manual_deadline, attempt=review_round,
+                        issue=problem.code if problem else None, index=index, trace=trace, queued=queued, num_ctx=num_ctx,
+                    )
+                    if not verdict:
+                        raise ManualValidationError("의미 검증에 실패했습니다.", code="semantic_unavailable")
+                    if verdict.accepted and not problem:
+                        if validated_steps is not None:
+                            validated_steps.extend(candidate_steps)
+                        break
+                    if not verdict.safe or (verdict.decision == "ask" and not verdict.sufficient):
+                        raw_manual = json.dumps({
+                            "status": "cannot_generate", "reason": "missing_information" if verdict.safe else "safety",
+                            "clarification": verdict.clarification.model_dump() if verdict.safe and verdict.clarification else None,
+                        }, ensure_ascii=False)
+                        raise ManualValidationError("작업 조건 확인이 필요합니다.", code="manual_unavailable")
+                    if review_round == 1 and verdict.can_revise(steps, index):
+                        steps[verdict.step - 1]["detail"] = verdict.detail
+                        raw_manual = json.dumps(manual, ensure_ascii=False)
+                        continue
+                    raise ManualValidationError("작업 근거를 검증하지 못했습니다.", code="semantic_rejected")
                 if trace is not None:
                     trace.manual_status = "validated"
                 logger.info("A/S manual_validated analysis_id=%s kind=%s attempt=%d", analysis_id, kind, attempt)
@@ -327,6 +377,8 @@ class AnalysisPipeline:
                 failure_codes.append(error.code)
                 if trace is not None:
                     trace.validation_failure_codes.append(error.code)
+                if error.code.startswith("semantic_"):
+                    break
                 if error.code == "manual_unavailable" and (review or kind in {"self_repair", "self_replace"}):
                     refusal = parse_json(raw_manual)
                     reason = refusal.get("reason")
@@ -413,7 +465,7 @@ class AnalysisPipeline:
 
                 if attempt == 1 and kind in {"self_repair", "self_replace"}:
                     field = {"tools_not_used": "tools", "parts_not_used": "parts",
-                             "procedure_stop_missing": "stop_conditions", "procedure_operation_missing": "detail",
+                             "procedure_stop_missing": "stop_conditions",
                              "scope_target_detail_mismatch": "detail"}.get(error.code)
                     if field:
                         correction = (parse_json(raw_manual), field, error.step)

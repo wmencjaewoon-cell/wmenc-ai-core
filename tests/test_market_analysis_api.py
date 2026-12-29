@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import httpx
+
+from repair_fixtures import review_fixture
 from PIL import Image
 from pydantic import SecretStr
 
@@ -64,6 +66,8 @@ class MarketAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.url.path, "/api/chat")
         self.assertNotIn("authorization", req.headers)
         self.assertNotIn("x-wmenc-ai-secret", req.headers)
+        if review := review_fixture(self, req):
+            return review
         self.payloads.append(json.loads(req.content))
         self.model_started.set()
         await asyncio.wait_for(self.model_wait.wait(), 2)

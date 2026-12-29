@@ -129,8 +129,13 @@ def build_diagnosis_prompt(
     if prior_answers:
         data["previous_clarifications"] = [{"question": q, "label": label}
                                            for q, label in zip(prior_answers[::2], prior_answers[1::2])]
-    facts = Observations(description + "\n" + (clarification_answer or {}).get("label", ""))
+    facts = Observations("\n".join(dict.fromkeys(
+        [description, *prior_answers[1::2], (clarification_answer or {}).get("label", "")]
+    )), prior_answers[::2])
     instructions = [facts.guidance] if facts.guidance else []
+    if facts.part_replacement_confirmed:
+        instructions.append("확인된 교체 방식과 위험 근거를 대조한다. 실제 위험이 없고 외부 부품을 직접 "
+                            "교체할 수 있으면 assessment=self_replace다. safety_basis와 판정이 모순되지 않게 한다.")
     names = facts.reported_components
     if names:
         data["reported_components"] = names

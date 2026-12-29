@@ -1,3 +1,34 @@
+import json
+
+import httpx
+
+
+def review_verdict(**changes):
+    return dict({
+        "safe": True, "sufficient": True, "target_matches": True, "operation_allowed": True,
+        "concrete": True, "feasible": True, "consistent": True, "decision": "accept",
+        "step": None, "detail": None, "clarification": None,
+    }, **changes)
+
+
+def review_fixture(test, request):
+    """Separate review traffic from the original generation queue and call counts."""
+    payload = json.loads(request.content)
+    if (payload.get("format") or {}).get("title") != "Verdict":
+        return None
+    if not hasattr(test, "reviews"):
+        test.reviews = []
+    test.reviews.append(payload)
+    verdict = test.verdicts.pop(0) if hasattr(test, "verdicts") else review_verdict()
+    if isinstance(verdict, httpx.Response):
+        return verdict
+    return httpx.Response(200, json={
+        "model": payload["model"], "done": True, "done_reason": "stop",
+        "prompt_eval_count": 105, "eval_count": 40,
+        "message": {"role": "assistant", "content": json.dumps(verdict, ensure_ascii=False)},
+    })
+
+
 def repair_draft(**fields):
     return {
         "issue_area": "생활 설비",

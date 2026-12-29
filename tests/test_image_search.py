@@ -8,7 +8,7 @@ import httpx
 
 from app.as_analysis.reviewed_guides import ReviewedGuides
 from app.main import app
-from repair_fixtures import is_repair_format, repair_draft, shower_guide
+from repair_fixtures import review_fixture, is_repair_format, repair_draft, shower_guide
 
 _HOSE = "샤워기 호스 교체 방법을 자세히 알려줘."
 _LIGHT = "주방 전등이 안 켜져요."
@@ -103,6 +103,8 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
     async def mock_ollama(self, request: httpx.Request) -> httpx.Response:
         self.assertEqual((request.url.host, request.url.path), ("ollama.test", "/api/chat"))
         payload = json.loads(request.content)
+        if review := review_fixture(self, request):
+            return review
         self.ollama.append(payload)
         output_format = payload.get("format", {}).get("type")
         if is_repair_format(payload):
