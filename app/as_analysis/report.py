@@ -1246,6 +1246,7 @@ def process_diagnosis(
         assessment = "expert_required"
         seed["reason"] = "현재 정보로는 정확한 수리 방법을 정하기 어려워 외부 상태 확인과 전문가 점검을 권장합니다."
     elif unconfirmed and assessment in {"self_repair", "self_replace"}:
+        scope_missing = declared_risk == "low"
         assessment = "expert_required"
         seed["reason"] = "대상 부품의 유무와 고정 방식을 확인할 수 없어 직접 분리하는 방법은 안내하기 어렵습니다."
     elif assessment in {"self_repair", "self_replace"}:
