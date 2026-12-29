@@ -303,6 +303,14 @@ def manual_retry_feedback(error: ManualValidationError, kind: str) -> str:
     return feedback
 
 
+def prompt_scope(scope: list[dict]) -> list[dict]:
+    result = []
+    for item in scope:
+        target = target_identity(item["target"])
+        result.append({**item, "target_id": target.id, "names": target.names})
+    return result
+
+
 def build_manual_prompt(
     diagnosis: dict,
     description: str,
@@ -326,10 +334,7 @@ def build_manual_prompt(
         "limitations": [item for item in report["limitations"] if not item.startswith("사진·영상 없이")],
         "previous_clarifications": diagnosis.get("previous_clarifications", []),
         "safety_basis": diagnosis["safety_basis"],
-        "allowed_scope": [
-            {**permission, "target_id": target.id, "names": target.names}
-            for permission in diagnosis["allowed_scope"] if (target := target_identity(permission["target"]))
-        ],
+        "allowed_scope": prompt_scope(diagnosis["allowed_scope"]),
         "preconditions": diagnosis["preconditions"],
     }
     data["possible_causes"] = report["possible_causes"]

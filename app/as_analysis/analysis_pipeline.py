@@ -13,7 +13,7 @@ from app.as_analysis.analysis_schema import (
 )
 from app.as_analysis.diagnostics import AnalysisTrace, ModelAttempt
 from app.as_analysis.prompts import (
-    DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt, manual_retry_feedback,
+    DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt, manual_retry_feedback, prompt_scope,
 )
 from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError
 from app.as_analysis.report import (
@@ -343,7 +343,7 @@ class AnalysisPipeline:
                         "description": description, "previous": diagnosis["previous_clarifications"],
                         "answer": clarification_answer, "observations": report["observations"],
                         "summary": report["problem_summary"], "causes": report["possible_causes"],
-                        "scope": diagnosis["allowed_scope"], "conditions": diagnosis["preconditions"],
+                        "scope": prompt_scope(diagnosis["allowed_scope"]), "conditions": diagnosis["preconditions"],
                         "risk": report["risk_level"], "difficulty": diagnosis["difficulty"],
                         **{key: manual[key] for key in ("tools", "parts", "stop_conditions")},
                     }
@@ -500,9 +500,9 @@ class AnalysisPipeline:
             service_search = [target.trade for target in targets.values() if target.trade] or service_search or method_trades
         if trace is not None:
             trace.manual_status = "unavailable"
+            trace.difficulty = "unknown"
             if "manual_missing_information" in failure_codes:
                 trace.information = "missing"
-                trace.difficulty = "unknown"
         logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required codes=%s",
                     analysis_id, kind, attempt, ",".join(failure_codes))
         return build_repair_referral_report(diagnosis, service_search, missing="manual_missing_information" in failure_codes)

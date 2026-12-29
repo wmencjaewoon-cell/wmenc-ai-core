@@ -469,13 +469,13 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["images"][0]["verification_status"], "reviewed")
         self.assertEqual(result["images"][0]["kind"], "before_after")
 
-    async def test_failed_manual_retains_low_difficulty_and_professional_search(self):
+    async def test_failed_manual_withholds_difficulty_and_keeps_professional_search(self):
         manual = self_manual()
         manual["repair_steps"][1].update(target="cabinet_hinge", detail="가구 경첩의 나사를 십자드라이버로 조입니다.")
         self.responses = [ollama_response(diagnosis()), ollama_response(manual), ollama_response(manual)]
         result = (await self.post_analysis()).raise_for_status().json()
         self.assertEqual(result["status"], "limited")
-        self.assertEqual(result["diagnostics"]["difficulty"], "easy")
+        self.assertEqual(result["diagnostics"]["difficulty"], "unknown")
         self.assertEqual(result["diagnostics"]["manual_status"], "unavailable")
         self.assertEqual(result["diagnostics"]["validation_failure_codes"], ["scope_unapproved_target"] * 2)
         self.assertEqual(result["report"]["recommended_action"], "expert_required")

@@ -901,6 +901,8 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         first, second = [json.loads(item["messages"][-1]["content"]) for item in self.reviews]
         self.assertEqual(first["code_issue"], "procedure_operation_missing")
         self.assertEqual(first["answer"]["label"], ANSWER["label"])
+        self.assertEqual(first["scope"][0]["target_id"], "cabinet_handle")
+        self.assertIn(first["scope"][0]["target"], first["scope"][0]["names"])
         self.assertIsNone(second["code_issue"])
         first["steps"][1]["detail"] = fixed
         self.assertEqual(first["steps"], second["steps"])

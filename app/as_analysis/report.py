@@ -319,6 +319,7 @@ def sanitize_user_facing_text(
         return value
 
     replacements = [
+        ("이전 선택:", " "),
         # -------------------------------------------------
         # 긴 문장부터 먼저 치환
         # -------------------------------------------------
@@ -1269,8 +1270,13 @@ def process_diagnosis(
     if clarification and action == "needs_more_info":
         risk = "unknown"
     if lighting_result and action == "expert_required":
-        if not hazards:
+        if not hazards and declared_risk != "high":
             risk = lighting_result.risk_level
+            if lighting_result.professional_checks and lighting_result.difficulty != "unknown":
+                reason, _, check = lighting_result.professional_checks[0].partition(". ")
+                if check:
+                    seed["reason"] = reason + "."
+                    seed["professional_checks"] = [check, *lighting_result.professional_checks[1:]]
         seed.setdefault("service_search", diagnosis_service_terms(description, clarification_answer, hazards))
         seed.setdefault("professional_checks", ["전기 전문가가 광원 교체 가능 여부와 공급 경로의 손상 범위를 확인합니다."])
     if action != "self_repair":
@@ -1301,6 +1307,9 @@ def process_diagnosis(
         "information": information,
         "purpose": purpose,
         "difficulty": ("unknown" if action == "needs_more_info" or information == "missing"
+                       else "unknown" if hazards or risk == "high" or action == "emergency"
+                       else lighting_result.difficulty if lighting_result and action == "expert_required"
+                       else "unknown" if uncertain
                        else output.difficulty if output else None),
         "previous_clarifications": [{"question": q, "label": label}
                                     for q, label in zip(prior[::2], prior[1::2])],
