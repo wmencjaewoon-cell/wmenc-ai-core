@@ -101,7 +101,8 @@ class MarketAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_signed_media_clarification_and_completion_match_market_contract(self):
         media = [self.media(picture(), "0.jpg", "image/jpeg"), self.media(b"fixture-video", "1.mp4", "video/mp4")]
-        self.responses.extend([ollama_response(diagnosis(clarification=QUESTION)), ollama_response(self_manual())])
+        self.responses.extend([ollama_response(diagnosis(clarification=QUESTION, difficulty="moderate",
+                                                         information="sufficient")), ollama_response(self_manual())])
         job = self.job(media=media, clarification_answer=ANSWER)
         with patch("app.as_analysis.analyzer.extract_video_frames", return_value=[picture(), picture()]) as frames:
             with self.assertLogs("httpx", level="INFO") as records:
@@ -125,6 +126,9 @@ class MarketAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({key: callback[key] for key in ("user_id", "analysis_id", "lease_id")},
                          {"user_id": OWNER, "analysis_id": ANALYSIS, "lease_id": LEASE})
         self.assertEqual(callback["status"], "completed")
+        self.assertEqual(callback["presentation"], {
+            "difficulty": "moderate", "manual_status": "validated", "information": "sufficient",
+        })
         self.assertEqual(set(callback["raw_result"]), REPORT_FIELDS)
         self.assertEqual(callback["raw_result"]["purchase_search"], self_manual()["purchase_search"])
         self.assertEqual(callback["raw_result"]["service_search"], self_manual()["service_search"])

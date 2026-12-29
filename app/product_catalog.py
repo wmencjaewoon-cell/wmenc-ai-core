@@ -331,15 +331,12 @@ def verified_item_store_types(item: str) -> tuple[str, ...]:
     """Return retail trades for verified repair items."""
     kind = product_kind(item)
 
-    if not kind:
-        return ()
-
-    if kind.name in _STORE_TYPES:
+    if kind and kind.name in _STORE_TYPES:
         return _STORE_TYPES[kind.name]
 
     return tuple(
         RETAIL_TRADES[key].label
-        for key in retail_trades(kind.name)
+        for key in (retail_trades(kind.name) if kind else ()) or retail_trades(item)
     )[:4]
 
 

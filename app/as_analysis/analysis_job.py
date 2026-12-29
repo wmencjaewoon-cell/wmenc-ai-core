@@ -10,6 +10,7 @@ from uuid import UUID
 from app.as_analysis.analysis_pipeline import AnalysisGenerationError, AnalysisPipeline
 from app.as_analysis.analyzer import MediaAnalysis, analyze_media
 from app.as_analysis.callback_client import CallbackClient
+from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.market import MarketAnalysisRequest, MarketJobRequest, MarketProject, MediaStorage
 from app.errors import ApiError
 
@@ -47,6 +48,7 @@ class AnalysisJobs:
 
     async def analyze(
         self, payload: MarketAnalysisRequest, *, queued: bool = False, manual_deadline: float | None = None,
+        trace: AnalysisTrace | None = None,
     ) -> MediaAnalysis:
         photos, videos = [], []
         if payload.media:
@@ -55,7 +57,7 @@ class AnalysisJobs:
             photos, videos = await self.storage.download(payload.media)
         return await analyze_media(self.pipeline, payload.analysis_description(), photos, videos,
                                    clarification_answer=payload.selected_answer(), selection=payload.prior_selection(), queued=queued,
-                                   analysis_id=payload.analysis_id, manual_deadline=manual_deadline)
+                                   analysis_id=payload.analysis_id, manual_deadline=manual_deadline, trace=trace)
 
     def submit(self, job: MarketJobRequest) -> None:
         if not self.callback or self._closing:
@@ -109,7 +111,8 @@ class AnalysisJobs:
         deadline = asyncio.get_running_loop().time() + _JOB_TIMEOUT
         try:
             async with asyncio.timeout_at(deadline):
-                analysis = await self.analyze(job, queued=True, manual_deadline=deadline - _FINALIZE_RESERVE_SECONDS)
+                trace = AnalysisTrace(model=self.pipeline.ollama.settings.ollama_model)
+                analysis = await self.analyze(job, queued=True, manual_deadline=deadline - _FINALIZE_RESERVE_SECONDS, trace=trace)
         except ApiError as error:
             code, message = error.detail.code, error.detail.message
         except AnalysisGenerationError as error:
@@ -119,8 +122,14 @@ class AnalysisJobs:
         except Exception as error:
             code, message = type(error).__name__, "AI 분석에 실패했습니다."
         else:
+            # Edge consumes these separately from the versioned report. Do not send model traces.
+            presentation = {"difficulty": trace.difficulty}
+            if "manual_missing_information" not in trace.validation_failure_codes:
+                presentation["manual_status"] = trace.manual_status
+            if trace.information:
+                presentation["information"] = trace.information
             return {**identifiers, "status": "completed", "raw_result": analysis.result,
-                    "model": self.pipeline.ollama.settings.ollama_model}
+                    "presentation": presentation, "model": trace.model}
         logger.warning("A/S analysis_failed analysis_id=%s code=%s", job.analysis_id, code)
         return {**identifiers, "status": "failed", "error_message": message[:500]}
 

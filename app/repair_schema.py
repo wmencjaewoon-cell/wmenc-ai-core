@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator
 
-from app.as_analysis.analysis_schema import AssessmentFields, unique_text_entries
+from app.as_analysis.analysis_schema import AssessmentFields, PurchaseSearch, unique_text_entries
 
 RiskLevel = Literal["low", "medium", "high", "unknown"]
 Difficulty = Literal["easy", "moderate", "hard", "unknown"]
@@ -150,6 +150,17 @@ class RepairResult(RepairData):
     stop_conditions: list[str] = Field(default_factory=list)
     sources: list[RepairSource] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def purchase_search(self) -> list[PurchaseSearch]:
+        if self.recommended_action != "self_repair" or self.hazards or not self.repair_steps:
+            return []
+        from app.product_catalog import verified_item_store_types
+
+        items = dict.fromkeys(item.name for item in [*self.parts, *self.tools])
+        return [PurchaseSearch(item=name, store_types=list(types))
+                for name in items if (types := verified_item_store_types(name))][:6]
 
     @computed_field
     @property

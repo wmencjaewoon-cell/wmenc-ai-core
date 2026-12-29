@@ -741,6 +741,28 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.ollama_requests), 1)
         self.assertEqual([tool["name"] for tool in report["tools"]], ["몽키스패너"])
         self.assertEqual(len(report["parts"]), 2)
+        self.assertEqual([p["item"] for p in report["purchase_search"]], ["샤워기 호스", "고무 패킹", "몽키스패너"])
+
+    async def test_damage_location_follows_detachment_and_prevents_unsafe_reuse(self):
+        self.repair_draft = repair_draft(issue_area="방문 손잡이", information="sufficient", purpose="diagnose",
+                                         risk_level="low", difficulty="moderate")
+        question, history, selection = "방문 손잡이 탈락", [], None
+        for value in ("visible_damage", "mount_only"):
+            result = (await self.chat(question, history=history, clarification_answer=selection,
+                                      web_search="off", image_search="off")).raise_for_status().json()["repair_result"]
+            self.assertEqual(result["recommended_action"], "needs_more_info")
+            card = result["clarification"]
+            self.assertNotIn("찢", str(card))
+            option = next(o for o in card["options"] if o["value"] == value)
+            selection = {"question_id": card["id"], "option_id": option["id"]}
+            history.append({"role": "user", "content": question})
+            question = option["label"]
+        result = (await self.chat(question, history=history, clarification_answer=selection,
+                                  web_search="off", image_search="off")).raise_for_status().json()["repair_result"]
+        self.assertFalse(result["repair_steps"] or result["purchase_search"])
+        self.assertEqual(result["service_search"], ["방문 손잡이 수리"])
+        self.assertEqual(result["difficulty"], "moderate")
+        self.assertTrue(result["professional_checks"])
 
     async def test_thinking_opt_in_only_applies_to_free_text(self):
         settings = Settings(OLLAMA_MODEL="qwen3.5:35b", OLLAMA_THINK="true")

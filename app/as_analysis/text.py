@@ -253,8 +253,13 @@ async def complete_repair(
         result.validation_failure_codes.append(error.detail.code)
     else:
         known = " ".join(context.observations or [context.latest_report])
-        if (context.question.intent == "repair" and not context.needs_hinge_details and draft.recommended_action == "self_repair"
-                and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex" and not context.selection
+        retry_allowed = (not context.selection and context.question.intent == "repair") or (
+            context.selection and context.facts.part_replacement_confirmed and context.request_guide
+            and result.validation_failure_codes in (["procedure_compatibility_missing"], ["unconfirmed_detail"],
+                                                     ["procedure_stop_missing"], ["procedure_action_or_check_missing"])
+        )
+        if (retry_allowed and not context.needs_hinge_details and draft.recommended_action == "self_repair"
+                and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex"
                 and result.validation_failure_codes
                 and (eligible_scope(draft.guide, known) if draft.guide else mentions_local_scope(known))):
             logger.info("chat_repair_retry code=%s", result.validation_failure_codes[-1])
@@ -281,8 +286,7 @@ async def complete_repair(
         if not result.service_search:
             result.service_search = diagnosis_service_terms(result.issue_area, None, result.hazards)
         if result.recommended_action == "complex" and not result.professional_checks:
-            causes = ", ".join(cause.name for cause in result.possible_causes[:2])
-            result.professional_checks = [f"{result.issue_area}의 {causes or '손상 위치와 접근 조건'}을 현장에서 구분해야 수리 범위를 정할 수 있습니다."]
+            result.professional_checks = [f"전문가가 {result.issue_area}의 증상 발생 위치와 손상 범위를 확인합니다."]
     notice = context.safety_notice or " ".join(HAZARD_NOTICES[item] for item in result.hazards)
     return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts))
 
@@ -291,6 +295,13 @@ async def _generate_draft(
     ollama: OllamaClient, context: RepairContext, evidence: str, *, correction: str | None = None,
 ) -> tuple[str, str | None, RepairDraft]:
     prompt = REPAIR_SYSTEM_PROMPT if context.request_guide else ASSESSMENT_SYSTEM_PROMPT
+    if context.request_guide and context.facts.part_replacement_confirmed:
+        prompt += (
+            "\n사용자 교체 방식이 확인된 부품의 교체 판단이다. 마지막 선택의 결합 방식만 사용한다. "
+            "끼우는 방식에 나사나 드라이버를 추가하지 않는다. 다른 구조를 가정한 조작은 금지한다. "
+            "정보가 충분하고 저위험이면 recommended_action=self_repair, guide.operation=replace다. "
+            "전문 작업이 필요하거나 확인이 부족하면 guide=null이며 이유를 설명한다."
+        )
     # A signed answer may enable a full guide even though the turn is a symptom.
     num_predict = 850 if context.hazards else 1750 if context.request_guide else 1200
     if correction:
@@ -334,6 +345,16 @@ def _repair_messages(context: RepairContext, evidence: str) -> ChatRequest:
         "timing_already_reported": bool(_STATED_TIME.search(known.text)),
     }
     topic = known.text
+    if context.request_guide and (names := known.reported_components):
+        facts["reported_components"] = names
+        facts["target_rule"] = "같은 대상이면 guide.target에 위 이름을 그대로 쓴다. 교체할 때는 parts에도 넣는다."
+    if known.part_replacement_confirmed:
+        facts["replacement_checks"] = (
+            "replace의 parts에 교체품 이름을 쓴다. prepare 다음 compatibility에서 기존 부품과의 규격 및 결합 방식 "
+            "대조 기준을 쓴다. repair의 description 한 문장에 '새'와 대상 이름, 맞출 위치와 끼우는 방법을 쓰고 "
+            "verify에서 정상 상태를 확인한다. 이미 빠져 있는 부품을 다시 빼지 않는다. "
+            "stop_conditions는 '…하면 작업을 중단하세요'로 작성한다. 공구가 필요 없는 경우 tools=[]다."
+        )
     hints = [hint for subject, hint in _DOMAIN_HINTS if subject.search(topic) and known.compatible(hint)]
     if known.guidance:
         hints.insert(0, known.guidance)
@@ -481,7 +502,7 @@ def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> 
     fallback = facts.next_card(general=insufficient(context.latest_report) or draft is None)
     suggestion = ClarificationDraft.model_validate(fallback) if fallback else None
     # Establish the scope before asking for a cause. Later, prefer a useful new model question.
-    cards = (draft, suggestion)
+    cards = (suggestion, draft) if facts.damaged_attachment and facts.unresolved_observation() else (draft, suggestion)
     for candidate in cards:
         if not candidate or not public_text(candidate.question, passive=True) or not facts.accepts_question(candidate.question):
             continue
@@ -561,10 +582,8 @@ def _validate_repair(
             or facts.unresolved_observation() is not None
         )
 
-    if (
-        facts.damaged_attachment
-        and draft.guide
-        and draft.guide.operation in {"adjust", "restore"}
+    if facts.replacement_blocked or (
+        facts.damaged_attachment and draft.guide and draft.guide.operation != "replace"
     ):
         unsupported = True
     needs_observation = (draft.information is None or unsupported) and (draft.recommended_action != "self_repair" or unsupported) and (
@@ -597,9 +616,22 @@ def _validate_repair(
             and not (context.needs_hinge_details or unknown or invalid or unanswered or unsupported)):
         known = " ".join(context.observations or [context.latest_report])
         guide = protect_water_steps(draft.guide)
+        if guide.operation == "replace" and facts.part_replacement_confirmed:
+            guide = guide.model_copy(update={"steps": [
+                step.model_copy(update={"description": facts.replacement_detail(step.description, guide.target)})
+                if step.phase == "repair" else step for step in guide.steps
+            ]})
         stop_conditions = [WATER_REPLACEMENT_STOP] if guide is not draft.guide else result.stop_conditions
+        # Complete an explicit condition only. Empty, rejected or vague warnings still fail validation.
+        stop_conditions = [
+            item.rstrip(".") + "에는 작업을 중단하세요."
+            if len(item) >= 12 and re.search(r"(?:갈라|파손|손상|헛돌|않|없|고착|흔들).{0,24} 경우[.]?$", item) else item
+            for item in stop_conditions
+        ]
         failure = guide_validation_error(guide, known, stop_conditions) if context.request_guide else "procedure_scope_unconfirmed"
-        if not failure and not facts.supports_parts(guide.model_dump_json()):
+        if not failure and (not facts.supports_parts(guide.model_dump_json()) or any(
+            not facts.supports_parts(step.description) for step in guide.steps
+        )):
             failure = "unconfirmed_detail"
         if failure is None:
             result.recommended_action = "self_repair"

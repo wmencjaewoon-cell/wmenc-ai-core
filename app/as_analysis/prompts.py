@@ -5,7 +5,7 @@ import json
 from app.as_analysis.clarification import Observations
 from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.rules import detect_domain
-from app.as_analysis.targets import TARGETS, mentions_target, target_identity
+from app.as_analysis.targets import target_identity
 from app.repair_prompt import DECISION_GUIDANCE
 
 
@@ -131,7 +131,7 @@ def build_diagnosis_prompt(
                                            for q, label in zip(prior_answers[::2], prior_answers[1::2])]
     facts = Observations(description + "\n" + (clarification_answer or {}).get("label", ""))
     instructions = [facts.guidance] if facts.guidance else []
-    names = [target.name for target in TARGETS if mentions_target(facts.text, target) and facts.names_target(target.name)]
+    names = facts.reported_components
     if names:
         data["reported_components"] = names
         instructions.append("reported_components는 언급된 부품의 표준명이다. 작업 대상이 이 중 하나와 같을 때만 "
@@ -350,7 +350,8 @@ def build_manual_prompt(
         for item in data["allowed_scope"]:
             prompt += f"\n- {item['target']} ({item['operation']}): {verbs[item['operation']]}"
             if item["operation"] == "replace":
-                prompt += " compatibility에서 기존 부품과 교체품의 결합 방식·규격을 먼저 대조하고 확인되지 않은 치수는 쓰지 않는다."
+                prompt += (f" compatibility의 detail은 '기존 {item['target']}'으로 시작해 교체품과의 결합 방식·규격을 "
+                           "대조한다. repair에서만 새 부품을 실제로 장착한다. 확인되지 않은 치수는 쓰지 않는다.")
 
         prompt += (
             "\nstop_conditions에는 이 작업에서 중단할 구체적인 징후와 대응을 작성한다."

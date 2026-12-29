@@ -214,6 +214,59 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
     def model_replies(self, **kwargs):
         return patch.object(self, "reply", Mock(**kwargs))
 
+    async def test_detached_component_questions_then_independent_replacement_report(self):
+        for target, trade in (("방문 손잡이", "방문 손잡이 수리"), ("수납장 손잡이", "가구 손잡이 수리")):
+            description = f"{target}가 빠졌어요."
+            base = diagnosis(issue_area=target, problem_summary=description, information="sufficient",
+                             purpose="diagnose", risk_level="low", difficulty="moderate", guide_key=None,
+                             possible_causes=["고정 부품이 손상되면 손잡이가 빠질 수 있습니다."],
+                             assessment="expert_required", allowed_scope=[], preconditions=[])
+            history = []
+            for choice in ("visible_damage", "part_only", "user_replaceable_part"):
+                request = MarketAnalysisRequest(analysis_id="00000000-0000-0000-0000-000000000002",
+                    description=description, clarification_answer=history[-1] if history else None,
+                    clarification_history=history[:-1])
+                with self.model_replies(return_value=ollama_response(base)) as post:
+                    result = await self.pipeline.for_market(description, clarification_answer=request.selected_answer(),
+                                                            selection=request.prior_selection())
+                self.assertEqual(post.call_count, 1)
+                card = result["clarification"]
+                self.assertEqual(result["recommended_action"], "needs_more_info")
+                self.assertNotIn("찢", str(card))
+                self.assertNotIn(card["question"], [x["question"] for x in history])
+                option = next(x for x in card["options"] if x["value"] == choice)
+                history.append({"question": card["question"], **option})
+            request = MarketAnalysisRequest(
+                analysis_id=request.analysis_id, description=description, clarification_answer=history[-1],
+                clarification_history=history[:-1])
+            base.update(assessment="self_replace", allowed_scope=[{"target": target, "operation": "replace"}],
+                        preconditions=["기존 고정 자리가 단단하고 같은 방식으로 끼우는 교체품인지 확인합니다."],
+                        reason="부품만 손상됐고 사용자 교체가 가능한 형태입니다.")
+            manual = replacement_manual(parts=[target], service_search=["가구 수리", "배관 수리"], purchase_search=[])
+            manual["repair_steps"] = [
+                {"phase": "prepare", "title": "작업 준비", "target": None,
+                 "detail": "문이 움직이지 않도록 고정하고 손잡이가 빠진 자리에 남은 조각이 없는지 확인합니다."},
+                {"phase": "compatibility", "title": "규격 확인", "target": target,
+                 "detail": f"{target}의 결합부 크기와 모양이 기존 부품과 같은지 설명서로 대조합니다."},
+                {"phase": "repair", "title": "교체품 장착", "target": target,
+                 "detail": f"파손된 {target}를 제거하고, 새 {target}의 결합부를 기존 고정 홈에 맞춰 손으로 곧게 밀어 끼웁니다."},
+                {"phase": "verify", "title": "확인", "target": None,
+                 "detail": "손잡이가 흔들리지 않고 문을 가볍게 여닫을 때 걸림이 없는지 확인합니다."},
+            ]
+            manual["stop_conditions"] = ["고정 자리가 흔들리거나 맞지 않으면 작업을 중단하세요."]
+            trace = AnalysisTrace(model="fixture")
+            with self.model_replies(side_effect=[ollama_response(base), ollama_response(manual)]):
+                result = await self.pipeline.for_market(description, clarification_answer=request.selected_answer(),
+                                                        selection=request.prior_selection(), trace=trace)
+            self.assertEqual(trace.manual_status, "validated")
+            self.assertEqual(result["repairability"], "replacement_possible")
+            self.assertEqual(result["service_search"], [trade])
+            self.assertEqual(result["purchase_search"][0]["item"], target)
+            self.assertIn("같은지", str(result["repair_steps"]))
+            self.assertNotIn("제거하고", str(result["repair_steps"]))
+            self.assertIn("여닫을", result["repair_steps"][-1])
+            self.assertEqual(trace.difficulty, "moderate")
+
     async def test_manual_can_ask_then_complete_with_earlier_market_observations(self):
         ready = diagnosis(purpose="diagnose", information="sufficient", risk_level="low", difficulty="moderate")
         more = {"status": "cannot_generate", "reason": "missing_information", "clarification": QUESTION}
@@ -911,6 +964,21 @@ class MarketPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["format"], retry["format"])
         self.assertIn("장착 방법", retry["messages"][-1]["content"])
         self.assertNotIn(manual["repair_steps"][3]["detail"], str(report))
+
+    async def test_correct_only_ambiguous_compatibility_step_and_revalidate(self):
+        manual = replacement_manual(purchase_search=[])
+        original = manual["repair_steps"][2]["detail"]
+        manual["repair_steps"][2]["detail"] = "교체품의 연결 방식과 규격이 일치하는지 설명서와 비교합니다."
+        trace = AnalysisTrace(model="fixture")
+        replies = [replacement_diagnosis(), manual, {"status": "ok", "detail": original}]
+        with self.model_replies(side_effect=list(map(ollama_response, replies))) as post:
+            result = await self.pipeline.for_market("싱크대 거름망이 갈라졌어요.", trace=trace)
+        self.assertEqual(trace.validation_failure_codes, ["scope_target_detail_mismatch"])
+        self.assertEqual(post.call_args.kwargs["json"]["format"]["anyOf"][0]["required"], ["status", "detail"])
+        self.assertEqual(trace.manual_status, "validated")
+        self.assertIn(original, str(result["repair_steps"]))
+        self.assertEqual(result["repairability"], "replacement_possible")
+        self.assertTrue(result["purchase_search"])
 
     async def test_insufficient_authorization_prompts_for_observation_before_manual(self):
         incomplete = diagnosis(allowed_scope=[], preconditions=[])

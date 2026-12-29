@@ -174,6 +174,7 @@ class AnalysisPipeline:
         if trace is not None:
             trace.lighting_flow = diagnosis["lighting_flow"]
             trace.diagnosis_type = diagnosis["assessment"]
+            trace.information = diagnosis["information"]
             trace.model_assessment = diagnosis["model_assessment"]
             trace.target_ids = list(targets)
             for permission in diagnosis["allowed_scope"]:
@@ -289,6 +290,11 @@ class AnalysisPipeline:
                         "steps": previous["repair_steps"], "tools": previous["tools"], "parts": previous["parts"],
                     }, ensure_ascii=False)
                     prompt += f"\n검증 결과: {feedback} {field}만 보정한다. status=ok와 수정 필드만 반환한다. 안전하지 않으면 cannot_generate다."
+                    if field == "detail":
+                        step = previous["repair_steps"][index - 1]
+                        prompt += f"\n{index}번째 {step['phase']} 단계만 작성한다. 대상 전체 이름을 반드시 본문에 쓴다."
+                        if step["phase"] == "compatibility":
+                            prompt += "교체 전 규격을 비교하는 단계다. 실제 장착 동작은 쓰지 않는다."
                 async with asyncio.timeout_at(manual_deadline):
                     raw_manual = await self._generate(
                         prompt,
@@ -366,6 +372,7 @@ class AnalysisPipeline:
                                     and accepted["question"] == card["question"].strip()):
                                 if trace is not None:
                                     trace.diagnosis_type = "clarify_diagnosis"
+                                    trace.information = "missing"
                                     trace.difficulty = "unknown"
                                     trace.manual_status = "not_requested"
                                     trace.validation_failure_codes.pop()
@@ -406,7 +413,8 @@ class AnalysisPipeline:
 
                 if attempt == 1 and kind in {"self_repair", "self_replace"}:
                     field = {"tools_not_used": "tools", "parts_not_used": "parts",
-                             "procedure_stop_missing": "stop_conditions", "procedure_operation_missing": "detail"}.get(error.code)
+                             "procedure_stop_missing": "stop_conditions", "procedure_operation_missing": "detail",
+                             "scope_target_detail_mismatch": "detail"}.get(error.code)
                     if field:
                         correction = (parse_json(raw_manual), field, error.step)
                         schema = _correction_schema(schema, kind, field)
@@ -437,9 +445,12 @@ class AnalysisPipeline:
 
         service_search = diagnosis_service_terms(description, clarification_answer, report["hazards"])
         if not report["hazards"]:
-            service_search = [*(target.trade for target in targets.values() if target.trade), *service_search, *method_trades]
+            service_search = [target.trade for target in targets.values() if target.trade] or service_search or method_trades
         if trace is not None:
             trace.manual_status = "unavailable"
+            if "manual_missing_information" in failure_codes:
+                trace.information = "missing"
+                trace.difficulty = "unknown"
         logger.info("A/S manual_fallback analysis_id=%s kind=%s attempts=%d action=expert_required codes=%s",
                     analysis_id, kind, attempt, ",".join(failure_codes))
         return build_repair_referral_report(diagnosis, service_search, missing="manual_missing_information" in failure_codes)

@@ -4,6 +4,7 @@ import re
 from typing import get_args
 
 from app.as_analysis.analysis_schema import Hazard
+from app.as_analysis.targets import TARGETS, mentions_target
 from app.repair_safety import HAZARD_NOTICES, detect_hazards
 from app.search_query import normalize_query
 from app.work_guidance import observed_text
@@ -66,9 +67,13 @@ def detect_domain(description: str, clarification_answer: dict[str, str] | None 
 def diagnosis_service_terms(description: str, answer: dict[str, str] | None, hazards: list[str]) -> list[str]:
     if hazards:
         return list(dict.fromkeys(_HAZARD_TRADES[hazard] for hazard in hazards if hazard in _HAZARD_TRADES))[:4]
-    domain = detect_domain((answer or {}).get("label", ""))
+    primary = description.split("사용자 설명:", 1)[-1]
+    specific = [target.trade for target in TARGETS if target.trade and mentions_target(primary, target)]
+    if specific:
+        return list(dict.fromkeys(specific))[:4]
+    domain = detect_domain(primary)
     if domain == "general":
-        domain = detect_domain(description)
+        domain = detect_domain(description, answer)
     trade = _DOMAIN_TRADES.get(domain)
     return [trade] if trade else []
 

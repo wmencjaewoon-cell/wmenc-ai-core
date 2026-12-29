@@ -1126,7 +1126,9 @@ def process_diagnosis(
                     or sparse
                 ):
                     fallback = facts.next_card(general=missing or sparse)
-                    if not card or (not answer and (facts.contact or facts.drainage) and (unconfirmed or sparse)):
+                    if not card or (unresolved and facts.damaged_attachment) or (
+                        not answer and (facts.contact or facts.drainage) and (unconfirmed or sparse)
+                    ):
                         clarification = fallback or card
         if lighting_subject(description) and not (card and (assessment == "clarify_safety"
                 or ELECTRICAL_SAFETY_QUERY.search(compact(card["question"])))):
@@ -1188,15 +1190,19 @@ def process_diagnosis(
             seed["reason"] = "상태에 맞는 점검과 수리 방법을 안내하려면 한 가지 확인이 필요합니다."
         if clarification == LIGHT_FAILURE_SCOPE_CARD:
             seed["reason"] = "해당 전등에만 문제가 있는지 확인하면 점검 범위를 좁힐 수 있습니다."
+    elif facts.replacement_blocked:
+        assessment = "expert_required"
+        seed["reason"] = ("고정 자리도 손상돼 새 부품만 끼워도 단단히 고정되지 않을 수 있습니다. "
+                          "전문가가 고정면의 손상 범위와 보수 필요성을 먼저 확인해야 합니다."
+                          if facts.mount_damaged else "전문가 교체가 필요한 제품입니다. 고정 상태와 호환 부품을 점검받으세요.")
     elif proposed_diy and facts.damaged_attachment and any(
         item["operation"] in {"adjust", "restore"}
         for item in allowed_scope
     ):
         assessment = "expert_required"
         seed["reason"] = (
-            "파손이 보고되어 단순 조정이나 재고정으로 "
-            "해결할 수 있는지 확인하기 어렵습니다. "
-            "전문가에게 손상 범위 점검을 요청해 주세요."
+            "현재 설명으로는 작업 범위를 정하기 어렵습니다. 손상된 부품을 다시 고정하지 마세요. "
+            "고정 자리의 상태와 부품 단독 교체 가능 여부를 확인해야 합니다."
         )
 
     elif (
@@ -1267,6 +1273,9 @@ def process_diagnosis(
     if action != "self_repair":
         allowed_scope = []
         preconditions = []
+    elif not seed.get("reason"):
+        work = "교체" if assessment == "self_replace" else "수리"
+        seed["reason"] = f"작업 전 조건이 모두 맞으면 {allowed_scope[0]['target']} {work}를 직접 진행할 수 있습니다."
     report = normalize_report({
         **seed,
         "hazards": hazards,
@@ -1280,6 +1289,9 @@ def process_diagnosis(
     report = apply_hazard_rules(report)
     report = apply_guide_rules(report)
     report = apply_user_facing_text_rules(report)
+    if clarification or (not uncertain and not facts.replacement_blocked and action == "expert_required"
+                         and (unconfirmed or unresolved or proposed_diy)):
+        information = "missing"
     return {
         "model_assessment": output.assessment if output is not None else "invalid",
         "assessment": assessment,
@@ -1307,12 +1319,13 @@ def _search_terms(value: Any) -> list[str]:
 def _service_suggestions(
     raw: Any, scope: list[dict], hazards: list[str], description: str, answer: dict | None, facts: Observations,
 ) -> list[str]:
-    terms = [term for term in filter_service_search(_search_terms(raw)) if hazards or facts.compatible(term)]
-    if terms:
-        return terms[:4]
     targets = approved_targets(scope)
     trades = [target.trade for target in targets.values() if target.trade]
-    return filter_service_search(_search_terms(trades or diagnosis_service_terms(description, answer, hazards)))[:4]
+    known = diagnosis_service_terms(description, answer, hazards)
+    preferred = known if hazards else trades or known
+    if preferred or hazards:
+        return filter_service_search(_search_terms(preferred))[:4]
+    return [term for term in filter_service_search(_search_terms(raw)) if facts.compatible(term)][:4]
 
 
 def _purchase_suggestions(
@@ -1411,6 +1424,13 @@ def complete_diagnosis_report(
         raise ManualValidationError(message, code="manual_unavailable")
     if isinstance(manual, SelfRepairManual):
         tools = [tool for tool in manual.tools if compact(tool) not in BARE_HANDS]
+        if kind == "self_replace" and facts.part_replacement_confirmed and len(diagnosis["allowed_scope"]) == 1:
+            target = diagnosis["allowed_scope"][0]["target"]
+            for step in manual.repair_steps:
+                if step.phase == "repair":
+                    detail = facts.replacement_detail(step.detail, target)
+                    if len(detail) >= 24:
+                        step.detail = detail
         manual = manual.model_copy(update={"tools": tools})
         fields = manual.model_dump(exclude={"status"})
     else:
@@ -1429,7 +1449,10 @@ def complete_diagnosis_report(
     if not report["hazards"] and (
         any(not facts.compatible(item) for field in contextual_fields for item in fields.get(field, []))
         or any(not facts.supports_inspection(item) for item in fields.get("safe_checks", []))
-        or isinstance(manual, SelfRepairManual) and not facts.supports_parts("\n".join(instructions))
+        or isinstance(manual, SelfRepairManual) and (
+            not facts.supports_parts("\n".join(instructions))
+            or any(not facts.supports_parts(step.detail) for step in manual.repair_steps)
+        )
     ):
         raise ManualValidationError("확인되지 않은 부품이나 다른 증상을 전제로 안내하지 마세요.", code="unconfirmed_detail")
     validate_specifications("\n".join(instructions), evidence)

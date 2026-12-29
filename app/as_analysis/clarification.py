@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from app.as_analysis.rules import light_failure, lighting_subject
-from app.as_analysis.targets import target_identity
+from app.as_analysis.targets import TARGETS, mentions_target, target_identity
 from app.chat_intent import DRAINAGE_SYMPTOM, PHYSICAL_FAULT, reports_symptom
 from app.repair_followup import SelectedOption
 from app.repair_safety import compact
@@ -58,7 +58,7 @@ _DETACHED = re.compile(
 )
 
 _FIXING_KNOWN = re.compile(
-    r"나사|볼트|클립|깨[졌져진]|부러|찢어|금이\s*갔|파손|풀려|풀렸|부서"
+    r"나사|볼트|클립|깨[졌져진]|부러|찢어|금이\s*갔|파손|손상|풀려|풀렸|부서|풀리거나"
 )
 
 _FIXING_QUESTION = re.compile(
@@ -110,19 +110,22 @@ def _card(question: str, *choices: tuple[str, str]) -> dict:
     ]}
 
 _ATTACHMENT_CARD = _card(
-    "이미 보신 고정 부위는 어떤 상태였나요?",
-    (
-        "visible_damage",
-        "부러지거나 찢어진 부분이 보였어요",
-    ),
-    (
-        "loose_fastener",
-        "깨진 흔적은 없고 고정 부품이 빠지거나 풀려 있었어요",
-    ),
-    (
-        "no_visible_damage",
-        "깨진 흔적도 풀린 고정 부품도 보이지 않았어요",
-    ),
+    "빠진 부품과 원래 붙어 있던 자리는 어떤 상태였나요?",
+    ("visible_damage", "손상된 부분이 보였어요"),
+    ("loose_fastener", "손상은 없고 고정 부품만 풀리거나 빠졌어요"),
+    ("no_visible_damage", "손상이나 풀린 부분이 보이지 않았어요"),
+)
+_DAMAGE_CARD = _card(
+    "어느 쪽에 손상이 보였나요?",
+    ("part_only", "빠진 부품만 손상됐고 고정 자리는 멀쩡해요"),
+    ("mount_damage", "부품이 붙어 있던 자리도 손상됐어요"),
+    ("mount_only", "고정 자리만 손상됐어요"),
+)
+_REPLACEMENT_CARD = _card(
+    "제품 안내에서 확인한 부품 교체 방식은 무엇인가요?",
+    ("user_replaceable_part", "사용자가 직접 홈에 끼워 교체하는 방식이에요"),
+    ("user_fastened_part", "사용자가 겉에 보이는 나사로 고정해 교체하는 방식이에요"),
+    ("specialist_part", "전문가가 교체해야 하는 제품이에요"),
 )
 
 _LEAK_POINT_CARD = _card(
@@ -185,6 +188,10 @@ class Observations:
         return bool(not self.drainage and _CONTACT.search(self.text))
 
     @property
+    def reported_components(self) -> list[str]:
+        return [target.name for target in TARGETS if mentions_target(self.text, target) and self.names_target(target.name)]
+
+    @property
     def guidance(self) -> str:
         if self.drainage and not self.leak:
             return ("물이 빠지는 속도와 입구에서 이미 보인 상태를 구분하세요. 물이 고인 사실만으로 "
@@ -194,6 +201,14 @@ class Observations:
                     "간섭 위치만으로 고정 방식이나 특정 부품의 풀림을 단정하지 마세요.")
         if self.leak:
             return "물이 고인 곳과 새기 시작한 곳을 구분하세요. 배수가 느리다는 설명이 없으면 막힘을 가정하지 마세요."
+        if _DETACHED.search(self.text):
+            if self.part_replacement_confirmed:
+                return ("손상은 빠진 부품에 한정되고 고정 자리가 온전하며 사용자 교체 방식이 확인됐다. "
+                        "다른 안전 문제가 없으면 해당 방식의 부품 교체(replace)를 우선 검토한다. "
+                        "이전 부품 재고정, 다른 결합 방식이나 내부 부품을 가정하지 않는다.")
+            return ("빠진 부품과 고정 자리의 손상을 구분한다. 손상된 부품을 다시 고정하지 않는다. "
+                    "고정 자리가 온전하면 사용자 교체 가능 여부를 판단한다. 파손만으로 전문 작업을 단정하지 않는다. "
+                    "재질이나 내부 구조를 가정하지 말고 이미 보인 상태만 묻는다.")
         return ""
 
     def compatible(self, text: str) -> bool:
@@ -206,6 +221,16 @@ class Observations:
         return self.supports_parts(text)
 
     def supports_parts(self, text: str) -> bool:
+        if _DETACHED.search(self.text) and re.search(r"찢어|찢긴", text) and not re.search(r"찢|원단|시트|필름", self.text):
+            return False
+        if self.damaged_attachment:
+            if self.mount_intact and re.search(r"고정\s*(?:자리|부위).{0,6}(?:손상됐|파손됐|깨졌)", text):
+                return False
+            for clause in re.split(r"[.!?\n]", text):
+                if re.search(r"적용되지 않|중단|시작하지|사용하지", clause):
+                    continue
+                if any(part in clause and part not in self.text for part in ("나사", "볼트", "스프링", "래치", "클립")):
+                    return False
         for part in _STRUCTURES:
             if part.search(text):
                 matches = list(part.finditer(self.text))
@@ -275,6 +300,8 @@ class Observations:
                     or any(_FLOW_STATE.search(q) for q in self.questions))
 
     def accepts_option(self, label: str) -> bool:
+        if label in {option["label"] for option in _REPLACEMENT_CARD["options"]}:
+            return self.unresolved_observation() == _REPLACEMENT_CARD
         if not self.supports_inspection(label):
             return False
         if self.drainage:
@@ -296,11 +323,37 @@ class Observations:
             _DETACHED.search(observed)
             and re.search(
                 r"(?:부러|찢어|깨|갈라)"
-                r"(?:졌|진.{0,14}(?:보였|보여|발견|있었))"
-                r"|고정.{0,10}파손(?:됐|되었)",
+                r"(?:졌|진(?:(?!없|않|안\s*보).){0,14}(?:보였|보여|발견|있었))"
+                r"|(?:파손|손상)(?:됐|되었|된\s*부분이\s*보|이\s*보|이?\s*있|[.!]?(?:$|\n))",
                 observed,
             )
         )
+
+    @property
+    def mount_damaged(self) -> bool:
+        return bool(re.search(r"(?:고정\s*(?:자리|부위)|붙어\s*있던\s*자리)(?:도|만|가|가\s*함께)?\s*"
+                              r"(?:손상됐|파손됐|깨졌|갈라졌|부러졌)", self.text))
+
+    @property
+    def replacement_blocked(self) -> bool:
+        return self.mount_damaged or bool(re.search(r"전문가(?:가|만)\s*교체해야|전문가\s*교체\s*전용", self.text))
+
+    @property
+    def mount_intact(self) -> bool:
+        return bool(re.search(r"(?:고정\s*(?:자리|부위)|붙어 있던 자리).{0,6}(?:멀쩡|정상|온전|손상.{0,2}없)", self.text))
+
+    @property
+    def part_replacement_confirmed(self) -> bool:
+        return bool(self.damaged_attachment and self.mount_intact and not self.replacement_blocked
+                    and not re.search(r"교체형.{0,5}(?:아니|아닌|모르)|교체.{0,6}(?:불가|없|모르|못)", self.text)
+                    and re.search(r"사용자.{0,23}교체(?:하는 방식|할 수 있|가 가능)|직접\s*교체할\s*수\s*있|교체형", self.text))
+
+    def replacement_detail(self, detail: str, target: str) -> str:
+        """Drop only a redundant removal of the exact part already reported detached."""
+        if not self.part_replacement_confirmed or not self.names_target(target):
+            return detail
+        name = re.escape(target)
+        return re.sub(rf"^(?:파손된|손상된|기존)\s*{name}(?:을|를)\s*(?:제거|분리)하고,?\s*(?=새\s*{name})", "", detail)
 
     def unresolved_observation(self) -> dict | None:
         if lighting_subject(self.text):
@@ -329,6 +382,11 @@ class Observations:
             and not self.drainage
             and _DETACHED.search(self.text)
         ):
+            if self.damaged_attachment and not self.replacement_blocked:
+                if not self.mount_intact:
+                    return _DAMAGE_CARD
+                if not self.part_replacement_confirmed:
+                    return _REPLACEMENT_CARD
             if not (
                 _FIXING_KNOWN.search(self.text)
                 or re.search(

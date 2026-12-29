@@ -31,6 +31,7 @@ class AnalysisTrace(BaseModel):
     model_assessment: str | None = None
     diagnosis_type: str = "unavailable"
     difficulty: Difficulty = "unknown"
+    information: Literal["missing", "sufficient"] | None = Field(default=None, exclude=True)
     manual_status: Literal["not_requested", "validated", "reviewed_guide", "unavailable"] = "not_requested"
     guide_id: str | None = None
     lighting_flow: bool = Field(default=False, exclude=True)
