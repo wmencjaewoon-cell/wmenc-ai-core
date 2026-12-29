@@ -1046,6 +1046,7 @@ def process_diagnosis(
     clarification = None
     lighting = None
     lighting_result = None
+    scope_missing = False
     lighting_flow = False
     answer = clarification_answer or {}
     prior = selection.prior_values if selection and selection.flow == "repair" else ()
@@ -1255,7 +1256,10 @@ def process_diagnosis(
             assessment = "expert_required"
             seed["reason"] = "추가 확인에서 작업 조건을 확정하기 어려워 전문가 점검을 권장합니다."
         elif incomplete_scope:
-            assessment = "complex"
+            scope_missing = True
+            information = "missing"
+            assessment = "expert_required"
+            seed["problem_summary"] = "알려주신 내용만으로는 작업할 부위나 필요한 조치를 정하기 어렵습니다."
             seed["reason"] = "현재 확인된 내용으로는 직접 해결할 수 있는 작업을 정하기 어려워 전문가 점검을 권장합니다."
         elif has_replacement_scope:
             assessment = "self_replace"
@@ -1316,6 +1320,7 @@ def process_diagnosis(
         "safety_basis": safety_basis,
         "allowed_scope": allowed_scope,
         "preconditions": preconditions,
+        "scope_missing": scope_missing,
         "lighting_flow": lighting_flow,
         "reviewed_only": bool(lighting and action == "self_repair"),
         "manual_required": action in MANUAL_ACTIONS and not (lighting and action == "expert_required"),

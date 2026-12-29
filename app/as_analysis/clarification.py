@@ -300,7 +300,7 @@ class Observations:
                     or any(_FLOW_STATE.search(q) for q in self.questions))
 
     def accepts_option(self, label: str) -> bool:
-        if label in {option["label"] for option in _REPLACEMENT_CARD["options"]}:
+        if label in {option["label"] for option in _REPLACEMENT_CARD["options"] if option["value"] != "unknown"}:
             return self.unresolved_observation() == _REPLACEMENT_CARD
         if not self.supports_inspection(label):
             return False
@@ -425,6 +425,12 @@ class Observations:
         elif general and len(self.questions) == 1 and not (self.contact or self.drainage):
             candidates.append(_ONSET_CARD)
         return next((card for card in candidates if self.accepts_question(card["question"])), None)
+
+
+def generic_question(card):
+    return bool(card and card.get("question") in (
+        _TIMING_CARD["question"], _ONSET_CARD["question"]
+    ))
 
 
 def distinct_details(items: list[str], *, previous: tuple[str, ...] = ()) -> list[str]:
