@@ -1385,11 +1385,11 @@ def _purchase_suggestions(
             stores.setdefault(item, []).extend(terms)
     if direct:
         for item in allowed:
-            if item not in stores:
-                known = [term for term in _search_terms(list(verified_item_store_types(item))) if valid_store_type(term)]
-                if known:
-                    stores[item] = known
-                    supplemented += 1
+            known = [term for term in _search_terms(list(verified_item_store_types(item))) if valid_store_type(term)]
+            if known and set(known).isdisjoint(stores.get(item, ())):
+                # A generic but unrelated retail trade can pass the text filter.
+                stores[item] = known
+                supplemented += 1
     # Give actual parts priority over optional tools when the API's six slots fill up.
     suggestions = normalize_purchase_search([
         {"item": item, "store_types": stores[item]} for item in allowed if item in stores

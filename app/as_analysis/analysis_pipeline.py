@@ -9,7 +9,7 @@ from uuid import UUID
 
 from app.as_analysis import semantic_review
 from app.as_analysis.analysis_schema import Clarification
-from app.as_analysis.clarification import focus_context, focused_card_ok, generic_question
+from app.as_analysis.clarification import focus_context, focused_card_ok, generic_question, repeats_answer
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema,
 )
@@ -25,6 +25,7 @@ from app.as_analysis.report import (
     parse_json,
     process_diagnosis,
 )
+from app.as_analysis.procedures import add_step_notes, request_procedure
 from app.as_analysis.reviewed_guides import ReviewedGuides, validate_guide_notes
 from app.as_analysis.rules import diagnosis_service_terms, observed_safety
 from app.as_analysis.targets import approved_targets, target_identity
@@ -129,6 +130,7 @@ class AnalysisPipeline:
         source_image_count: int = 0, video_frame_counts: list[int] | None = None, queued: bool = False,
         analysis_id: UUID | None = None, manual_deadline: float | None = None,
         trace: AnalysisTrace | None = None, selection: SelectedOption | None = None,
+        procedure_text: str | None = None,
     ) -> dict:
         diagnosis_started = monotonic()
         system_context = SystemContext.capture(self.ollama.settings.system_timezone)
@@ -142,6 +144,23 @@ class AnalysisPipeline:
             logger.info("A/S diagnosis_done analysis_id=%s source=rule clarification_received=%s action=%s elapsed_seconds=%.3f",
                         analysis_id, clarification_answer is not None, safety["recommended_action"], monotonic() - diagnosis_started)
             return normalize_report(safety)
+
+        if (not images and not source_image_count and not video_frame_counts
+                and clarification_answer is None and selection is None):
+            procedure = await request_procedure(
+                description if procedure_text is None else procedure_text, description,
+                self.guides, self.ollama, system_context,
+            )
+            if procedure:
+                if trace is not None:
+                    for field in ("diagnosis_type", "manual_status", "guide_id", "difficulty",
+                                  "steps", "target_ids", "target_operations"):
+                        setattr(trace, field, getattr(procedure.trace, field))
+                    trace.information = "sufficient"
+                add_step_notes(procedure.report, procedure.guide)
+                logger.info("A/S reviewed_guide analysis_id=%s guide_id=%s source=procedure",
+                            analysis_id, procedure.guide.id)
+                return procedure.report
 
         has_image = bool(images)
         if len(images) > MAX_VISUAL_INPUTS:
@@ -226,7 +245,7 @@ class AnalysisPipeline:
                     checked["assessment"] == ("clarify_safety" if safety_gap else "clarify_diagnosis")
                     and new
                     and new["question"] == card["question"].strip()
-                    and focused_card_ok(new["question"], new["options"], history[::2])
+                    and focused_card_ok(new["question"], new["options"], history[::2], history[1::2])
                 ):
                     diagnosis, report = checked, checked["report"]
                     accepted = True
@@ -238,7 +257,7 @@ class AnalysisPipeline:
                 )
 
             if (check and not accepted and not focused_card_ok(
-                card_in["question"], card_in["options"], history[::2]
+                card_in["question"], card_in["options"], history[::2], history[1::2]
             )):
                 logger.info("A/S focused_question_rejected analysis_id=%s", analysis_id)
                 if trace is not None:
@@ -295,8 +314,9 @@ class AnalysisPipeline:
                               and guide.target_id in targets and guide.general_procedure and guide.operation == "replace"]
             for guide in candidates:
                 try:
-                    if diagnosis["reviewed_only"]:
+                    if guide.general_procedure:
                         validate_guide_notes(guide)
+                    if diagnosis["reviewed_only"]:
                         diagnosis["preconditions"] = guide.applicability
                     completed = complete_diagnosis_report(
                         diagnosis, guide.manual.model_dump_json(), description, has_image,
@@ -311,6 +331,7 @@ class AnalysisPipeline:
                     trace.manual_status = "reviewed_guide"
                     trace.guide_id = guide.id
                 logger.info("A/S reviewed_guide analysis_id=%s guide_id=%s", analysis_id, guide.id)
+                add_step_notes(completed, guide)
                 return completed
         if diagnosis["reviewed_only"]:
             if trace is not None:
@@ -464,6 +485,14 @@ class AnalysisPipeline:
                         steps[verdict.step - 1]["detail"] = verdict.detail
                         raw_manual = json.dumps(manual, ensure_ascii=False)
                         continue
+                    # Keep the existing two-attempt budget. Only retry a consistency-only
+                    # rejection, never a safety, evidence, scope or feasibility veto.
+                    if (not problem and attempt == review_round == 1 and verdict.decision == "reject"
+                            and verdict.safe and verdict.sufficient and verdict.target_matches
+                            and verdict.operation_allowed and verdict.concrete and verdict.feasible
+                            and not verdict.consistent and verdict.clarification is None):
+                        raise ManualValidationError("준비물과 절차의 일관성을 다시 확인하세요.",
+                                                    code="manual_inconsistent")
                     raise ManualValidationError("작업 근거를 검증하지 못했습니다.", code="semantic_rejected")
                 if trace is not None:
                     trace.manual_status = "validated"
@@ -474,6 +503,10 @@ class AnalysisPipeline:
                 failure_codes.append(error.code)
                 if trace is not None:
                     trace.validation_failure_codes.append(error.code)
+                if error.code == "manual_inconsistent":
+                    feedback = ("승인된 대상과 범위를 유지하세요. 단계에 쓰이는 필수 준비물과 실제 교체할 부품만 "
+                                "각 목록에 빠짐없이 넣고, 절차·중단 기준·완료 확인이 일치하도록 다시 작성하세요.")
+                    continue
                 if error.code.startswith("semantic_"):
                     break
                 if error.code == "manual_unavailable" and (review or kind in {"self_repair", "self_replace"}):
@@ -518,7 +551,9 @@ class AnalysisPipeline:
                             )["report"]
                             accepted = followup.get("clarification")
                             if (followup["recommended_action"] == "needs_more_info" and accepted
-                                    and accepted["question"] == card["question"].strip()):
+                                    and accepted["question"] == card["question"].strip()
+                                    and not repeats_answer(accepted["question"], accepted["options"],
+                                                           (*prior[1::2], (clarification_answer or {}).get("label", "")))):
                                 if trace is not None:
                                     trace.diagnosis_type = "clarify_diagnosis"
                                     trace.information = "missing"

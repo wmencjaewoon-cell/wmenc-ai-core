@@ -1,6 +1,6 @@
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
@@ -10,13 +10,17 @@ from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.report import complete_diagnosis_report
 from app.as_analysis.reviewed_guides import ReviewedGuide, ReviewedGuides, validate_guide_notes
 from app.as_analysis.targets import TARGETS, TARGET_BY_ID, mentions_target, target_identity
-from app.as_analysis.text import MethodIntent, RepairCompletion, RepairContext, assessment_summary
+from app.as_analysis.text import (
+    MethodIntent, RepairCompletion, RepairContext, assessment_summary, classify_method, repair_context,
+)
 from app.as_analysis.visuals import build_visuals
-from app.chat_intent import reports_symptom
+from app.chat_intent import analyze_question, reports_symptom
+from app.ollama import OllamaClient
 from app.product_catalog import part_purchase_condition
 from app.repair_schema import RepairResult, RepairSource, RepairStep
-from app.schemas import ImageGroup, ImageResult, ImageSearchMetadata
+from app.schemas import ChatMessage, ChatRequest, ImageGroup, ImageResult, ImageSearchMetadata, ImageSearchResponse
 from app.searxng import SearXNGClient
+from app.system_context import SystemContext
 
 logger = logging.getLogger(__name__)
 _NONSTANDARD = re.compile(r"현관문|방화문|전자\s*(?:잠금|도어록)|잠긴\s*문|매립|나사산\s*(?:파손|손상)|교체\s*(?:없이|하지\s*않)")
@@ -83,6 +87,7 @@ def select_procedure(
             report = complete_diagnosis_report({
                 "report": {"issue_area": target.name, "problem_summary": f"{target.name} 일반 {work} 방법",
                            "recommended_action": "self_repair", "risk_level": "low", "safety_uncertain": False,
+                           "reason": "제품 구조와 작업 조건이 아래 안내와 모두 일치할 때만 적용하는 일반 절차입니다.",
                            "repairability": "replacement_possible" if replacing else "repair_possible"},
                 "allowed_scope": scope, "preconditions": guide.applicability,
             }, guide.manual.model_dump_json(), question.text, False, steps=trace.steps)
@@ -91,6 +96,71 @@ def select_procedure(
             continue
         if report["recommended_action"] == "self_repair" and not report["hazards"] and trace.steps:
             return ReviewedProcedure(guide, report, trace, assessment, context.lighting.fixture if context.lighting else None)
+    return None
+
+
+async def request_procedure(
+    text: str, description: str, guides: ReviewedGuides, ollama: OllamaClient, system_context: SystemContext,
+) -> ReviewedProcedure | None:
+    """A category alone cannot supply a target. Symptoms and prior answers require diagnosis."""
+    if (not text or not guides.guides or len(text.splitlines()) != 1
+            or _NONSTANDARD.search(description) or reports_symptom(description)):
+        return None
+    if not any(guide.general_procedure and not guide.required_confirmation
+               and mentions_target(text, TARGET_BY_ID[guide.target_id]) for guide in guides.guides):
+        return None
+    if text != description and analyze_question([ChatMessage(role="user", content=description)]).risk:
+        return None
+    body = ChatRequest(messages=[ChatMessage(role="user", content=text)])
+    question = analyze_question(body.messages)
+    method = await classify_method(ollama, question, system_context, standalone=True)
+    if not method.method or not method.target or not method.operation:
+        return None
+    question = replace(question, intent="repair")
+    context = repair_context(body, question, None, system_context)
+    return select_procedure(context, guides, ollama.settings.ollama_model, method=method)
+
+
+def add_step_notes(report: dict, guide: ReviewedGuide) -> None:
+    """The Market contract uses a condition row followed by at most seven text rows."""
+    rows = report["repair_steps"]
+    if not guide.general_procedure or len(rows) != len(guide.step_notes) + 1:
+        return
+    for i, note in enumerate(guide.step_notes, 1):
+        expanded = f"{rows[i]}\n주의 · {note.precautions}\n완료 확인 · {note.completion_check}"
+        if len(expanded.encode("utf-16-le")) <= 1200:  # Edge counts UTF-16 code units
+            rows[i] = expanded
+
+
+def reviewed_step_image(query: str, guides: ReviewedGuides) -> ImageSearchResponse | None:
+    """Resolve the public Market step heading only when it identifies one published step."""
+    matches = []
+    for guide in guides.guides:
+        if not guide.general_procedure:
+            continue
+        name = TARGET_BY_ID[guide.target_id].name
+        for index, step in enumerate(guide.manual.repair_steps, 1):
+            title = " ".join(step.title.split())
+            if query == (title if name in title else f"{name} {title}"):
+                matches.append((guide, index, step.phase))
+    if len(matches) != 1:
+        return None
+    guide, index, phase = matches[0]
+    if guide.required_confirmation or guide.source != "manufacturer":
+        return None
+    try:
+        validate_guide_notes(guide)
+    except ManualValidationError:
+        return None
+    for asset in guide.images:
+        if (asset.kind == "repair_step" and asset.step_number == index and asset.phase == phase
+                and asset.source_url == guide.source_url):
+            image = ImageResult(
+                id=1, title=query, description=asset.description, image_url=asset.image_url,
+                source_url=asset.source_url, source_domain=urlsplit(asset.source_url).hostname,
+                origin="reviewed_guide", relevance_basis="reviewed_step", content_verification="reviewed",
+            )
+            return ImageSearchResponse(query=query, status="success", results=[image], failed_engines=[])
     return None
 
 

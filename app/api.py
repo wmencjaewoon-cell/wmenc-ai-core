@@ -16,7 +16,7 @@ from app.as_analysis.clarification import standalone_report
 from app.as_analysis.lighting import lighting_facts, resume_reviewed_lighting
 from app.as_analysis.rules import SERVICE_TRADES
 from app.as_analysis.visuals import link_chat_steps
-from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
+from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, reviewed_step_image, select_procedure
 from app.as_analysis.text import (
     RepairCompletion, RepairContext, classify_method, is_repair_question, repair_context, safety_prefix,
 )
@@ -68,7 +68,7 @@ from app.schemas import (
     SearchMetadata,
     WebSearchResponse,
 )
-from app.search_query import MAX_QUERY_LENGTH, explicit_web_search, local_only, normalize_query
+from app.search_query import MAX_QUERY_LENGTH, explicit_web_search, local_only, normalize_query, validate_public_query
 from app.searxng import SearXNGClient
 from app.system_context import SystemContext
 from app.supabase import SupabaseSession
@@ -382,8 +382,13 @@ async def search_web(
 async def search_images(
     query: Annotated[str, Query(min_length=1, max_length=MAX_QUERY_LENGTH, description="공개 이미지 검색어")],
     searxng: Search,
+    analysis: SpecializedAnalysis,
     limit: Annotated[int | None, Query(ge=1, le=10, description="반환 개수. 설정된 기본값은 5입니다.")] = None,
 ) -> ImageSearchResponse:
+    if searxng.image_enabled:
+        reviewed = reviewed_step_image(validate_public_query(query), analysis.guides)
+        if reviewed:
+            return reviewed
     return await searxng.search_images(query, limit)
 
 

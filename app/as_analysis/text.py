@@ -170,11 +170,14 @@ class MethodIntent:
     operation: Operation | None = None
 
 
-async def classify_method(ollama: OllamaClient, question: Question, system_context: SystemContext) -> MethodIntent:
+async def classify_method(
+    ollama: OllamaClient, question: Question, system_context: SystemContext, *, standalone: bool = False,
+) -> MethodIntent:
     """One bounded routing call. The model cannot supply a guide, grant access or confirm safety."""
-    if (question.intent in {"repair", "product", "design", "appearance"} or question.company
+    if (question.intent in {"product", "design", "appearance"} or question.company
+            or (question.intent == "repair" and not standalone)
             or question.risk or _SOFTWARE.search(question.text) or _TRANSFORM_TEXT.search(question.text)
-            or not re.search(r"방법|어떻|어떡|하는\s*법|는\s*법|순서|절차", question.text)):
+            or (not standalone and not re.search(r"방법|어떻|어떡|하는\s*법|는\s*법|순서|절차", question.text))):
         return MethodIntent()
     schema = {"type": "object", "required": ["method", "operation", "target", "action"],
               "additionalProperties": False, "properties": {
@@ -183,8 +186,16 @@ async def classify_method(ollama: OllamaClient, question: Question, system_conte
                   "target": {"type": "string", "maxLength": 60},
                   "action": {"type": "string", "maxLength": 32},
               }}
+    instruction = ""
+    if standalone:
+        schema["properties"]["standalone"] = {"type": "boolean"}
+        schema["required"].append("standalone")
+        instruction = (
+            " standalone은 단일 대상의 일반적인 작업 방법만 묻는 경우에만 true다. 사진 요청은 허용한다. "
+            "현재 고장·이상·손상·작업 실패·특수한 조건이 언급되거나 상황이 모호하면 false다."
+        )
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(30 if standalone else 10):
             reply = await ollama.structured(
                 ChatRequest(messages=[ChatMessage(role="user", content=question.text)]),
                 system_prompt=(
@@ -192,11 +203,13 @@ async def classify_method(ollama: OllamaClient, question: Question, system_conte
                     "수리, 교체, 설치, 관리 절차 요청이면 method=true. 단순 검색·쇼핑·진단은 false. "
                     "사용자가 한 부품을 새것으로 바꾸는 과정을 명시적으로 요청할 때만 operation=replace. "
                     "조정은 adjust, 세척은 clean, 복원은 restore. 부정, 비교, 복수 작업, 증상만 있거나 뜻이 모호하면 unknown. 그 외는 other. "
-                    "target은 대상 전체 명칭, action은 동작 표현을 원문 그대로 발췌한다. 근거 없으면 빈 문자열."
+                    "target은 대상 전체 명칭, action은 동작 표현을 원문 그대로 발췌한다. 근거 없으면 빈 문자열." + instruction
                 ),
                 output_format=schema, temperature=0, num_predict=112, think=False, system_context=system_context)
         data = json.loads(reply.message.content)
         if reply.done_reason != "stop" or not isinstance(data, dict) or data.get("method") is not True:
+            return MethodIntent()
+        if standalone and data.get("standalone") is not True:
             return MethodIntent()
         target, action = data.get("target"), data.get("action")
         if (data.get("operation") in get_args(Operation) and isinstance(target, str) and isinstance(action, str)
@@ -362,13 +375,13 @@ async def complete_repair(
                 checked = _clarification(candidate, context)
                 if (checked and checked.question == candidate.question
                         and focused_card_ok(checked.question, [o.model_dump() for o in checked.options],
-                                            context.answers[::2])):
+                                            context.answers[::2], context.answers[1::2])):
                     refined = checked
         except (ApiError, ValueError, TimeoutError):
             logger.info("chat_focused_question_unavailable")
         # Retain a previously validated, specific observation if the model timed out.
         if not refined and current and focused_card_ok(
-            current.question, [o.model_dump() for o in current.options], context.answers[::2]
+            current.question, [o.model_dump() for o in current.options], context.answers[::2], context.answers[1::2]
         ):
             refined = current
         result.clarification = refined

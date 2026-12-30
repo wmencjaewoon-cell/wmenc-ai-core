@@ -81,12 +81,13 @@ async def analyze_media(
     clarification_answer: dict[str, str] | None = None, queued: bool = False,
     analysis_id: UUID | None = None, manual_deadline: float | None = None,
     trace: AnalysisTrace | None = None, selection: SelectedOption | None = None,
+    procedure_text: str | None = None,
 ) -> MediaAnalysis:
     context_limit = MAX_DESCRIPTION_LENGTH + 15 * 82 + 10 * 102 + 100
     description = checked_description(description, limit=context_limit)
     images, frame_counts = await to_thread.run_sync(_encode_media, photos, videos)
     report = await pipeline.for_market(
-        description, images, clarification_answer=clarification_answer,
+        description, images, clarification_answer=clarification_answer, procedure_text=procedure_text,
         source_image_count=len(photos), video_frame_counts=frame_counts, queued=queued,
         analysis_id=analysis_id, manual_deadline=manual_deadline, trace=trace, selection=selection,
     )

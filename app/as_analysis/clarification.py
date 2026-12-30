@@ -587,9 +587,27 @@ def _question_key(text: str) -> str:
     return re.sub(r"(?:하셨나요|하신가요|인가요|입니까|었나요|았나요|나요|까요|세요|어요|아요)$", "", text)
 
 
-def focused_card_ok(question: str, options: list[dict], previous: tuple[str, ...]) -> bool:
+def repeats_answer(question: str, options: list[dict], answers: tuple[str, ...]) -> bool:
+    # A question can repeat the ANSWER to a differently worded question.
+    # Only strip generic yes/no endings. A more specific follow-up keeps its new detail.
+    subject = re.sub(r"(?:(?:에|에서|이|가|은|는)?(?:문제|이상|증상)(?:이|가)?있|맞|있)?$", "",
+                     _question_key(question))
+    for answer in answers:
+        key = _question_key(answer)
+        if len(key) >= 3 and (subject == key or any(
+            option["value"] != "unknown" and _meaning(question, option["label"]) == _meaning(question, answer)
+            for option in options
+        )):
+            return True
+    return False
+
+
+def focused_card_ok(
+    question: str, options: list[dict], previous: tuple[str, ...], answers: tuple[str, ...] = (),
+) -> bool:
     """Called AFTER the channel's own safety and observation checks."""
     return bool(question.endswith("?") and not generic_question({"question": question})
+                and not repeats_answer(question, options, answers)
                 and not any(repeated_question(question, old) for old in previous)
                 and sum(option["value"] == "unknown" for option in options) == 1
                 and len(distinct_options(question, options, 5)) == len(options) >= 3)
