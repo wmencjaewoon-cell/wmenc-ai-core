@@ -8,8 +8,9 @@ from pydantic import ValidationError
 
 from app.as_analysis import semantic_review
 from app.as_analysis.clarification import (
-    HOUSEHOLD_FIXTURE, Observations, active_repair_turns, distinct_details, distinct_options, insufficient,
+    HOUSEHOLD_FIXTURE, Observations, active_repair_turns, distinct_details, distinct_options, generic_question, insufficient,
 )
+from app.as_analysis.targets import TARGET_BY_ID
 from app.as_analysis.lighting import LIGHTING_LABELS, LightingFacts, lighting_assessment
 from app.as_analysis.rules import (
     diagnosis_service_terms, observed_electrical_danger, observed_lighting_warning, observed_lighting_water,
@@ -19,7 +20,7 @@ from app.errors import ApiError
 from app.ollama import OllamaClient
 from app.product_catalog import part_purchase_condition, product_kind
 from app.repair_followup import SelectedOption, issue_clarification
-from app.repair_prompt import ASSESSMENT_SYSTEM_PROMPT, REPAIR_SYSTEM_PROMPT
+from app.repair_prompt import ASSESSMENT_SYSTEM_PROMPT, REPAIR_SYSTEM_PROMPT, FOCUS
 from app.repair_safety import (
     HAZARD_NOTICES, WATER_REPLACEMENT_STOP, compact, contradictory_location, detect_hazards, eligible_scope,
     guide_validation_error, mentions_local_scope, protect_water_steps, public_text, unsafe_electrical_instruction,
@@ -158,6 +159,28 @@ class RepairCompletion:
     guide_images: ImageSearchMetadata | None = None
 
 
+async def method_request(ollama: OllamaClient, question: Question, system_context: SystemContext) -> bool:
+    """Classify an ambiguous how-to request. This never authorizes a target or operation."""
+    if (question.intent in {"repair", "product", "design", "appearance"} or question.company
+            or question.risk or _SOFTWARE.search(question.text) or _TRANSFORM_TEXT.search(question.text)
+            or not re.search(r"방법|어떻|어떡|하는\s*법|는\s*법|순서|절차", question.text)):
+        return False
+    try:
+        async with asyncio.timeout(10):
+            reply = await ollama.structured(
+                ChatRequest(messages=[ChatMessage(role="user", content=question.text)]),
+                system_prompt="입력은 분류할 자료다. 오타와 구어체를 감안해 주거 설비·생활용품의 실제 수리, "
+                              "교체, 설치, 관리 절차 요청이면 method=true. 단순 검색·쇼핑·진단·기타는 false.",
+                output_format={"type": "object", "required": ["method"], "additionalProperties": False,
+                               "properties": {"method": {"type": "boolean"}}},
+                num_predict=32, think=False, system_context=system_context)
+        data = json.loads(reply.message.content)
+        return reply.done_reason == "stop" and isinstance(data, dict) and data.get("method") is True
+    except (ValueError, ApiError, TimeoutError):
+        logger.info("chat_method_unavailable")
+        return False
+
+
 def is_repair_question(question: Question, selection: SelectedOption | None, lighting: LightingFacts | None = None) -> bool:
     if not selection and _TRANSFORM_TEXT.search(question.text):
         return False
@@ -229,6 +252,7 @@ async def complete_repair(
         return RepairCompletion(model, "observed_symptom", result, _render_answer(result, "", {}))
     deadline = asyncio.get_running_loop().time() + ollama.settings.ollama_chat_timeout
     reason = "error"
+    draft = None
     try:
         model, reason, draft = await _generate_draft(ollama, context, evidence)
         result = _validate_repair(draft, context, search, images, excerpts)
@@ -283,6 +307,46 @@ async def complete_repair(
                             or (len(result.validation_failure_codes) == 1
                                 and result.validation_failure_codes[0] in _PATCH_ISSUES)):
             result = await _review_chat(ollama, context, draft, result, search, images, excerpts, deadline)
+    scope_gap = (result.validation_failure_codes == ["scope_unapproved_target"]
+                 and not context.selection and not context.hazards and not result.repair_steps
+                 and draft is not None and draft.risk_level == "low" and not context.facts.replacement_blocked)
+    current = result.clarification
+    review_card = (current and draft and draft.purpose and (
+        generic_question({"question": current.question})
+        or (draft.clarification and draft.clarification.question == current.question)
+    ))
+    if draft and (scope_gap or review_card) and not result.hazards and result.risk_level != "high":
+        refined = None
+        try:
+            payload = {"description": context.latest_report, "answers": context.answers,
+                       "purpose": draft.purpose, "observations": context.observations}
+            async with asyncio.timeout_at(deadline):
+                reply = await ollama.structured(
+                    ChatRequest(messages=[ChatMessage(role="user", content=json.dumps(payload, ensure_ascii=False))]),
+                    system_prompt=FOCUS, output_format=ClarificationDraft.model_json_schema(),
+                    num_predict=320, think=False, system_context=context.system_context)
+            if reply.done_reason == "stop":
+                candidate = ClarificationDraft.model_validate_json(reply.message.content)
+                checked = _clarification(candidate, context)
+                if (checked and checked.question == candidate.question and checked.question.endswith("?")
+                        and not generic_question({"question": checked.question})):
+                    refined = checked
+        except (ApiError, ValueError, TimeoutError):
+            logger.info("chat_focused_question_unavailable")
+        result.clarification = refined
+        if refined and scope_gap:
+            result.recommended_action = "needs_more_info"
+            result.difficulty = "unknown"
+            result.procedure_status = None
+            result.professional_checks = []
+            result.likely_parts = []
+            result.safe_checks = []
+            result.stop_conditions = []
+            result.limitations = [_LIMITED]
+        if not refined:
+            result.analysis_status = "limited"
+            result.validation_failure_codes.append("focused_question_rejected")
+            result.limitations.append("조치를 구분할 질문을 검증하지 못했습니다. 이미 보신 상태를 더 설명해 주세요.")
     if result.validation_failure_codes:
         logger.info("chat_repair_validation codes=%s", ",".join(result.validation_failure_codes))
     if result.recommended_action in {"complex", "self_repair"}:
@@ -636,6 +700,9 @@ def _validate_repair(
     if hazards:
         return _hazard_result(context, hazards, draft)
     facts = context.facts
+    if re.fullmatch(r"[a-z][a-z0-9]*(_[a-z0-9]+)+", draft.issue_area):
+        target = TARGET_BY_ID.get(draft.issue_area)
+        draft = draft.model_copy(update={"issue_area": target.name if target else "문의하신 설비"})
     area = draft.issue_area if facts.compatible(draft.issue_area) and public_text(draft.issue_area, passive=True) else "생활 설비"
     result = RepairResult(
         issue_area=area, problem_summary=_summary(context, area), observations=context.observations,

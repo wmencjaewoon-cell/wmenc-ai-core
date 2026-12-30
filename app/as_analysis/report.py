@@ -11,7 +11,9 @@ from pydantic import TypeAdapter, ValidationError
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, DiagnosisOutput, GuideKey, Hazard, ManualUnavailable, SelfRepairManual, get_manual_kind,
 )
-from app.as_analysis.clarification import Observations, distinct_details, distinct_options, insufficient, repeated_question
+from app.as_analysis.clarification import (
+    Observations, distinct_details, distinct_options, insufficient, repeated_question, requires_action,
+)
 from app.as_analysis.lighting import LightingFacts, lighting_assessment, lighting_facts
 from app.as_analysis.diagnostics import ValidatedStep
 from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
@@ -22,9 +24,11 @@ from app.as_analysis.repair_validation import (
 )
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_reference
+from app.chat_intent import reports_symptom
 from app.product_catalog import verified_item_store_types
 from app.repair_followup import SelectedOption
 from app.repair_schema import RepairResult
+from app.repair_safety import public_text
 
 logger = logging.getLogger(__name__)
 _MANUAL_JSON = TypeAdapter(Any)
@@ -1290,6 +1294,17 @@ def process_diagnosis(
     elif not seed.get("reason"):
         work = "교체" if assessment == "self_replace" else "수리"
         seed["reason"] = f"작업 전 조건이 모두 맞으면 {allowed_scope[0]['target']} {work}를 직접 진행할 수 있습니다."
+    if output and purpose and not (lighting or hazards or emergency):
+        original = description.split("사용자 설명:", 1)[-1].split("\n이전 선택:", 1)[0].strip()
+        if (original and len(original) <= 220 and public_text(original, passive=True)
+                and not contains_unsafe_work(original) and not requires_action(original)):
+            selected = [label for label in (*prior[1::2], answer.get("label", ""))
+                        if label and len(label) <= 100 and public_text(label, passive=True)
+                        and not contains_unsafe_work(label) and not requires_action(label)]
+            labels = " · ".join(dict.fromkeys(selected))
+            seed["problem_summary"] = original + (f" (답변 — {labels})" if labels else "")
+        if requesting_method and not has_image and not answer and not reports_symptom(facts.text):
+            seed["possible_causes"] = []
     report = normalize_report({
         **seed,
         "hazards": hazards,

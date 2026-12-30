@@ -80,6 +80,12 @@ async def review(
         if index is not None:
             properties["step"] = {"anyOf": [{"type": "integer", "enum": [index]}, {"type": "null"}]}
             prompt += f"\n보정은 number={index} 단계만 허용한다. 영문 코드 없이 한국어 동사로 쓴다."
+        if issue in {"scope_target_detail_mismatch", "procedure_repair_missing"}:
+            prompt += (" 대상과 동작이 실제로 일치하고 표현만 빠진 경우에만 revise한다. "
+                       "대상 ID 대신 scope의 정확한 한국어 전체 명칭을 detail에 쓴다. "
+                       "compatibility 단계는 기존 제품과 호환 여부만 비교한다. "
+                       "교체 repair 단계는 새 교체품의 명칭, 장착 위치와 방법을 한 문장에 명시한다. "
+                       "실제 장착 동작이 없거나 대상이 다르면 reject한다.")
         if issue == "procedure_stop_missing":
             properties["step"] = {"type": "null"}
             prompt += "\n중단 조건만 보정한다. revise 시 step=null, detail에는 관찰 가능한 징후와 작업 중단을 명시한다."

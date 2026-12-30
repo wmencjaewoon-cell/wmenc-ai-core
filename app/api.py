@@ -15,7 +15,9 @@ from app.as_analysis.analysis_pipeline import AnalysisPipeline
 from app.as_analysis.clarification import standalone_report
 from app.as_analysis.lighting import lighting_facts, resume_reviewed_lighting
 from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
-from app.as_analysis.text import RepairCompletion, RepairContext, is_repair_question, repair_context, safety_prefix
+from app.as_analysis.text import (
+    RepairCompletion, RepairContext, is_repair_question, method_request, repair_context, safety_prefix,
+)
 from app.calculation import Calculations, plan_calculations
 from app.chat_intent import analyze_question
 from app.chat_memory import ChatMemory, RecalledConversation, estimated_tokens, recent_messages
@@ -549,6 +551,9 @@ async def _prepare_chat(
         lighting = lighting_facts([question.text], None)
     if continuing and lighting and review_state is None:
         lighting = replace(lighting, conditions_confirmed=False)
+    if (not lighting and not selection and body.clarification_answer is None and not followup
+            and await method_request(ollama, question, system_context)):
+        question = replace(question, intent="repair")
     repair = (repair_context(body, question, selection, system_context, lighting, choice_scope=choice_scope)
               if is_repair_question(question, selection, lighting) else None)
     restricted = bool(repair.hazards if repair else question.risk)

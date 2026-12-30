@@ -364,6 +364,8 @@ def build_manual_prompt(
         for item in data["allowed_scope"]:
             prompt += f"\n- {item['target']} ({item['operation']}): {verbs[item['operation']]}"
             if item["operation"] == "replace":
+                prompt += (f" remove·compatibility·repair 각각의 detail에 '{item['target']}' 전체 이름을 쓴다. "
+                           "작업 대상 ID, 대명사 또는 부속품 이름만으로 대신하지 않는다.")
                 prompt += (f" compatibility의 detail은 '기존 {item['target']}'으로 시작해 교체품과의 결합 방식·규격을 "
                            "대조한다. repair에서만 새 부품을 실제로 장착한다. 확인되지 않은 치수는 쓰지 않는다.")
 
