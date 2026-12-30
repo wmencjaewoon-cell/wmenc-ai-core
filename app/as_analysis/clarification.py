@@ -305,6 +305,9 @@ class Observations:
         if not self.supports_inspection(label):
             return False
         if self.drainage:
+            if not self.leak and (re.search(r"누수|새(?:어|는|요)|바닥.{0,12}고이", label)
+                                  or re.search(r"물(?:만|이)?\s*(?:내려가|빠지)고\s*있", label)):
+                return False
             if re.search(r"정상적으로\s*(?:빠|내려)|잘\s*(?:빠져|내려가)", label):
                 return False
             if _FLOW_SLOW.search(self.text) and _FLOW_STOP.search(label):
@@ -525,7 +528,28 @@ def insufficient(description: str) -> bool:
     return reports_symptom(primary) and not _DETAIL.search(compact(primary))
 
 
+def _question_key(text: str) -> str:
+    # Compare the observation being requested, ignoring politeness and spacing.
+    text = re.sub(r"[^가-힣a-z0-9]", "", compact(text))
+    return re.sub(r"(?:하셨나요|하신가요|인가요|입니까|었나요|았나요|나요|까요|세요|어요|아요)$", "", text)
+
+
+def focused_card_ok(question: str, options: list[dict], previous: tuple[str, ...]) -> bool:
+    """Called AFTER the channel's own safety and observation checks."""
+    return bool(question.endswith("?") and not generic_question({"question": question})
+                and not any(repeated_question(question, old) for old in previous)
+                and sum(option["value"] == "unknown" for option in options) == 1
+                and len(distinct_options(question, options, 5)) == len(options) >= 3)
+
+
+def focus_context(description: str, purpose: str | None, observations: list[str],
+                  history: tuple[str, ...], *, safety: bool = False) -> dict:
+    return {"description": description, "purpose": purpose, "observations": observations,
+            "avoid_questions": list(history[::2]), "previous_answers": list(history[1::2]),
+            "answer": history[-1] if history else None, "safety_question": safety}
+
+
 def repeated_question(question: str, previous: str) -> bool:
-    first, second = compact(question), compact(previous)
+    first, second = _question_key(question), _question_key(previous)
     return bool(first and second and (first == second or SequenceMatcher(None, first, second).ratio() >= .86
                 or any(pattern.search(first) and pattern.search(second) for pattern in _FACETS)))

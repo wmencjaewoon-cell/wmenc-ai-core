@@ -9,8 +9,8 @@ from app.as_analysis.lighting import lighting_assessment
 from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.report import complete_diagnosis_report
 from app.as_analysis.reviewed_guides import ReviewedGuide, ReviewedGuides, validate_guide_notes
-from app.as_analysis.targets import TARGETS, TARGET_BY_ID, mentions_target
-from app.as_analysis.text import RepairCompletion, RepairContext, assessment_summary
+from app.as_analysis.targets import TARGETS, TARGET_BY_ID, mentions_target, target_identity
+from app.as_analysis.text import MethodIntent, RepairCompletion, RepairContext, assessment_summary
 from app.as_analysis.visuals import build_visuals
 from app.chat_intent import reports_symptom
 from app.product_catalog import part_purchase_condition
@@ -33,12 +33,14 @@ class ReviewedProcedure:
 
 def select_procedure(
     context: RepairContext, guides: ReviewedGuides, model: str, *, previous_guide: str | None = None,
+    method: MethodIntent | None = None,
 ) -> ReviewedProcedure | None:
     question = context.question
     if context.hazards or _NONSTANDARD.search(question.text):
         return None
     assessment = None
     confirmation = None
+    operation = "replace"
     if context.lighting is not None:
         if not context.lighting.can_replace:
             return None
@@ -48,16 +50,30 @@ def select_procedure(
         assessment = lighting_assessment(context.lighting, summary, context.user_turns)
     else:
         if (question.intent != "repair" or context.selection is not None or question.risk
-                or reports_symptom(question.text) or "교체" not in question.text):
+                or reports_symptom(question.text) or question.company):
+            return None
+        request = re.sub(r"(?:검색|사진|이미지)(?:은|는|을|를)?\s*없이", "", question.text)
+        if re.search(r"말고|대신|아니|않|필요한지|하지\s*(?:마|말)|안\s*(?:바|갈|교|하)|없이|필요\s*없", request):
             return None
         matching = [target for target in TARGETS if mentions_target(question.text, target)]
         if len(matching) != 1:
             return None
         target = matching[0]
+        # The routing model never grants permission. A match must also exist in the
+        # server's published catalog, with a target quoted verbatim from the request.
+        if method is not None:
+            if (not method.method or not method.operation or not method.target or method.target not in question.text
+                    or target_identity(method.target).id != target.id):
+                return None
+            operation = method.operation
+        elif "교체" not in question.text:
+            return None
+    replacing = operation == "replace"
+    work = "교체" if replacing else "수리"
     for guide in guides.guides:
         if ((previous_guide is not None and guide.id != previous_guide)
                 or not guide.general_procedure or guide.required_confirmation != confirmation
-                or guide.target_id != target.id or guide.operation != "replace"):
+                or guide.target_id != target.id or guide.operation != operation):
             continue
         scope = [{"target": target.name, "operation": guide.operation}]
         trace = AnalysisTrace(model=model, diagnosis_type="procedure_request", difficulty="easy", manual_status="reviewed_guide",
@@ -65,9 +81,9 @@ def select_procedure(
         try:
             validate_guide_notes(guide)
             report = complete_diagnosis_report({
-                "report": {"issue_area": target.name, "problem_summary": f"{target.name} 일반 교체 방법",
+                "report": {"issue_area": target.name, "problem_summary": f"{target.name} 일반 {work} 방법",
                            "recommended_action": "self_repair", "risk_level": "low", "safety_uncertain": False,
-                           "repairability": "replacement_possible"},
+                           "repairability": "replacement_possible" if replacing else "repair_possible"},
                 "allowed_scope": scope, "preconditions": guide.applicability,
             }, guide.manual.model_dump_json(), question.text, False, steps=trace.steps)
         except ManualValidationError as error:
@@ -85,16 +101,18 @@ async def complete_procedure(
     picture_scope = not guide.required_confirmation or procedure.fixture == "screw_bulb"
     visuals = await build_visuals(
         uuid5(NAMESPACE_URL, guide.id), report, trace, guides, searxng, include_images=include_images and picture_scope,
-        allow_search=not guide.images or bool(guide.required_confirmation), reviewed_step_search=True,
+        reviewed_step_search=True,
     )
     target = TARGET_BY_ID[guide.target_id]
-    sources = [RepairSource(id=1, title=f"{target.name} 제조사 안내", url=guide.source_url)] if guide.source_url else []
+    work = "교체" if guide.operation == "replace" else "수리"
+    origin = "제조사 안내" if guide.source == "manufacturer" else "검토된 안내"
+    sources = [RepairSource(id=1, title=f"{target.name} {origin}", url=guide.source_url)] if guide.source_url else []
     steps = [RepairStep(
         step_id=step.step_id, phase=step.phase, title=step.title, description=step.detail, image_ids=step.image_ids,
         precautions=note.precautions, completion_check=note.completion_check, source_ids=[source.id for source in sources],
     ) for step, note in zip(visuals.steps[1:], guide.step_notes, strict=True)]
     result = RepairResult(
-        issue_area=target.name, problem_summary=f"{target.name}의 일반적인 교체 절차입니다.",
+        issue_area=target.name, problem_summary=f"{target.name}의 일반적인 {work} 절차입니다.",
         risk_level="low", difficulty="easy", recommended_action="self_repair", procedure_status="reviewed",
         service_search=report["service_search"], applicability=guide.applicability, tools=visuals.tools, parts=visuals.parts, repair_steps=steps,
         sources=sources, stop_conditions=report["stop_conditions"], limitations=guide.manual.limitations,
@@ -130,7 +148,7 @@ async def complete_procedure(
         image_groups=[ImageGroup(type="repair_step", title=step.title, related_step_id=step.step_id, image_ids=step.image_ids)
                       for step in steps if step.image_ids],
     )
-    sections = [f"### {target.name} 교체 방법", assessment_summary(result), "다음 조건에 해당할 때 적용할 수 있습니다.\n"
+    sections = [f"### {target.name} {work} 방법", assessment_summary(result), "다음 조건에 해당할 때 적용할 수 있습니다.\n"
                 + "\n".join(f"- {condition}" for condition in result.applicability)]
     if result.possible_causes:
         sections.append("### 가능한 원인\n" + "\n".join(f"- {cause.name} — {cause.reason}" for cause in result.possible_causes))

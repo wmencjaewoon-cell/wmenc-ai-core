@@ -15,8 +15,8 @@ from app.as_analysis.reviewed_guides import AssetKind, ReviewedGuide, ReviewedGu
 from app.as_analysis.targets import TARGET_BY_ID, compact, mentions_target
 from app.errors import ApiError
 from app.product_catalog import ProductKind, product_kind
-from app.repair_schema import ImageLinks, RepairItem
-from app.schemas import ImageResult
+from app.repair_schema import ImageLinks, RepairItem, RepairResult, RepairStep
+from app.schemas import ImageGroup, ImageResult, ImageSearchMetadata
 from app.search_results import authoritative_domain, url_key
 from app.searxng import SearXNGClient
 
@@ -79,6 +79,26 @@ class ImagePlan:
         return f"{self.subject} {suffix}"
 
 
+def _step_plans(target_id: str, operation: str, steps: list[SpecialistStep] | list[RepairStep]) -> list[ImagePlan]:
+    """Only catalog nouns and phase verbs leave Core. Free-text titles stay local."""
+    target = TARGET_BY_ID.get(target_id)
+    if not target or operation not in _ACTIONS:
+        return []
+    plans = []
+    # When queries are capped, prioritise the actual repair over preparation.
+    for phase in ("repair", "compatibility", "remove"):
+        actions = _ACTIONS[operation] if phase == "repair" else _REVIEWED_PHASES[phase]
+        for step in steps:
+            if step.image_ids or step.phase != phase:
+                continue
+            words = frozenset(re.findall(r"[가-힣A-Za-z]{2,}", step.title)) - _GENERIC_TERMS
+            if words:
+                specific = words.difference(actions)
+                plans.append(ImagePlan("repair_step", target.name, (step.step_id,), target_id,
+                                       actions, specific or words))
+    return plans
+
+
 def _plans(visuals: RepairVisuals, trace: AnalysisTrace) -> list[ImagePlan]:
     plans = []
     for target_id in trace.target_ids:
@@ -87,12 +107,8 @@ def _plans(visuals: RepairVisuals, trace: AnalysisTrace) -> list[ImagePlan]:
         if target is None or not steps:
             continue
         operations = set(trace.target_operations.get(target_id, ()))
-        work = [step for step in steps if step.phase == "repair"]
-        if len(work) == 1 and len(operations) == 1:
-            words = frozenset(re.findall(r"[가-힣A-Za-z]{2,}", work[0].title)) - _GENERIC_TERMS
-            if words:
-                plans.append(ImagePlan("repair_step", target.name, (work[0].step_id,), target_id,
-                                       _ACTIONS[next(iter(operations))], words))
+        if len(operations) == 1:
+            plans.extend(_step_plans(target_id, next(iter(operations)), steps))
         plans.append(ImagePlan("target", target.name, tuple(step.step_id for step in steps), target_id))
     for kind, items in (("tool", visuals.tools), ("part", visuals.parts)):
         for item in items:
@@ -113,11 +129,12 @@ def _reviewed_plans(visuals: RepairVisuals, guide: ReviewedGuide) -> list[ImageP
         return []
     plans = []
     for step in visuals.steps:
-        if step.target_id != target.id or step.phase not in _REVIEWED_PHASES:
+        if step.image_ids or step.target_id != target.id or step.phase not in _REVIEWED_PHASES:
             continue
         if guide.required_confirmation and step.phase == "remove":
             continue
-        phase = _REVIEWED_PHASES[step.phase]
+        phase = (_ACTIONS[guide.operation] if step.phase == "repair" and guide.operation != "replace"
+                 else _REVIEWED_PHASES[step.phase])
         subject = f"{target.name} 소켓" if guide.required_confirmation and step.phase == "compatibility" else target.name
         detail = frozenset(re.findall(r"[가-힣A-Za-z]{2,}", step.title)) - _GENERIC_TERMS
         plans.append(ImagePlan("repair_step", subject, (step.step_id,), target.id, phase, detail,
@@ -202,18 +219,36 @@ async def build_visuals(
     candidates = _reviewed_plans(visuals, guide) if reviewed_step_search and guide else _plans(visuals, trace)
     plans = [plan for plan in candidates if not any(
         image.kind == plan.kind and set(image.related_step_ids).intersection(plan.steps) for image in visuals.images
-    )][:searxng.settings.image_search_max_queries]
+    )]
+    await _link_plans(plans, searxng, visuals.searches, attach, searxng.settings.image_search_max_queries)
+    return visuals
 
-    async def lookup(plan: ImagePlan) -> None:
-        audit = RepairImageSearch(query=plan.query, status="no_results")
-        visuals.searches.append(audit)
+
+async def _link_plans(plans: list[ImagePlan], searxng: SearXNGClient,
+                      audits: list[RepairImageSearch], attach, budget: int) -> None:
+    # Fetch identical queries once. Match in step order, independent of network latency.
+    queries = list(dict.fromkeys(plan.query for plan in plans))[:max(0, budget)]
+
+    async def lookup(query: str) -> tuple[RepairImageSearch, list[ImageResult]]:
+        audit = RepairImageSearch(query=query, status="no_results")
         try:
-            response = await searxng.search_images(plan.query)
+            response = await searxng.search_images(query)
+        except TimeoutError:
+            audit.status = "searxng_timeout"
+            return audit, []
         except ApiError as error:
             audit.status = error.detail.code
-            return
+            return audit, []
         audit.result_count, audit.status = len(response.results), response.status
-        images = sorted(response.results, key=lambda image: not authoritative_domain(image.source_domain or ""))
+        return audit, sorted(response.results, key=lambda image: not authoritative_domain(image.source_domain or ""))
+
+    batches = await asyncio.gather(*(lookup(query) for query in queries))
+    found = dict(zip(queries, batches, strict=True))
+    audits.extend(audit for audit, _ in batches)
+    for plan in plans:
+        if plan.query not in found:
+            continue
+        audit, images = found[plan.query]
         for image in images:
             try:
                 source_url = public_https(image.source_url or "")
@@ -226,5 +261,46 @@ async def build_visuals(
                 audit.linked_count += 1
                 break
 
-    await asyncio.gather(*(lookup(plan) for plan in plans))
-    return visuals
+
+async def link_chat_steps(result: RepairResult, scope: tuple[str, str] | None,
+                          images: ImageSearchMetadata, searxng: SearXNGClient) -> None:
+    """Supplement validated chat steps within the original search and asset limits."""
+    if (scope is None or result.procedure_status != "validated" or result.recommended_action != "self_repair"
+            or result.hazards or result.clarification or result.risk_level != "low" or not result.repair_steps
+            or not searxng.image_enabled or not searxng.settings.as_image_trusted_domains):
+        return
+    plans = [plan for plan in _step_plans(*scope, result.repair_steps) if plan.query not in images.image_queries]
+    budget = searxng.settings.image_search_max_queries - len(images.image_queries)
+    if not plans or budget <= 0 or len(images.images) >= searxng.settings.image_search_max_total:
+        return
+    used = {url_key(image.image_url) for image in images.images}
+    steps = {step.step_id: step for step in result.repair_steps}
+    audits: list[RepairImageSearch] = []
+
+    def attach(kind, url, source, description, step_ids, status, item):
+        if url_key(url) in used or len(images.images) >= searxng.settings.image_search_max_total:
+            return False
+        step = steps[step_ids[0]]
+        image_id = max((image.id for image in images.images), default=0) + 1
+        used.add(url_key(url))
+        images.images.append(ImageResult(id=image_id, title=description, image_url=url, source_url=source,
+                                         source_domain=urlsplit(source).hostname, content_verification="not_checked"))
+        images.image_groups.append(ImageGroup(type="repair_step", title=step.title,
+                                              related_step_id=step.step_id, image_ids=[image_id]))
+        step.image_ids.append(image_id)
+        return True
+
+    await _link_plans(plans, searxng, audits, attach, budget)
+    images.image_queries.extend(audit.query for audit in audits)
+    images.image_search_checks.extend(audit.model_dump() for audit in audits)
+    if any(audit.linked_count for audit in audits):
+        images.image_search_used = True
+        images.image_search_status = ("success" if all(a.linked_count for a in audits)
+                                      and images.image_search_status in {"skipped", "success"} else "partial")
+    elif not images.images and images.image_search_status == "skipped":
+        if any(a.status in {"success", "no_results"} for a in audits):
+            images.image_search_status = "no_results"
+        elif all(a.status == "searxng_timeout" for a in audits):
+            images.image_search_status = "timeout"
+        else:
+            images.image_search_status = "unavailable"

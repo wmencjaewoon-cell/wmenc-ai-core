@@ -54,6 +54,12 @@ _HAZARD_TRADES = {
 }
 
 
+# Only these server-owned terms can become automatic public service queries.
+SERVICE_TRADES = tuple(dict.fromkeys([
+    *(t.trade for t in TARGETS if t.trade), *_DOMAIN_TRADES.values(),
+]))
+
+
 def detect_domain(description: str, clarification_answer: dict[str, str] | None = None) -> str:
     primary = description.split("사용자 설명:", 1)[-1]
     answer = " ".join((clarification_answer or {}).values())

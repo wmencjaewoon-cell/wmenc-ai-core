@@ -76,11 +76,15 @@ def _leak_queries(text: str) -> list[ImageQuery]:
     return []
 
 
+def images_declined(text: str) -> bool:
+    return bool(_NO_IMAGES.search(text))
+
+
 def _image_queries(question: Question, *, force: bool) -> list[ImageQuery]:
     text = question.text
     visual = question.visual
     repair = question.intent == "repair"
-    if not force and (_NO_IMAGES.search(text) or question.risk and not visual):
+    if not force and (images_declined(text) or question.risk and not visual):
         return []
     if question.intent == "design":
         return [ImageQuery("interior_reference", "인테리어 참고 이미지", _generic_query(text))]

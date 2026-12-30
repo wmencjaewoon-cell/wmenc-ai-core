@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.as_analysis.rules import SERVICE_TRADES
 from app.as_analysis.targets import TARGETS, compact, mentions_target
 from app.errors import ApiError
 from app.kakao import KAKAO_MAX_RADIUS_M, KakaoLocalClient
@@ -24,7 +25,7 @@ _CURRENT = re.compile(r"내\s*(?:주변|근처|인근)|현재\s*위치")
 _SERVICE = re.compile(r"수리\s*(?:업체|점|기사)|설비\s*업체|전문\s*업체")
 _TRADE_LOOKUP = re.compile(
     r"(?:내|우리집|집)?(?:주변|근처|인근|가까운|근방|동네)(?:의|에)?(?:"
-    + "|".join(re.escape(compact(t.trade)) for t in TARGETS if t.trade and t.trade.endswith("수리"))
+    + "|".join(re.escape(compact(term)) for term in SERVICE_TRADES)
     + r")(?:업체|기사|점)(?:를|을)?(?:(?:찾아|알려|보여|추천해|검색해)(?:줘|주세요)?)?[.?!]*"
 )
 _SERVICE_CATEGORIES = re.compile(r"설비|수리|보수|누수|열쇠|인테리어|시공")
@@ -77,11 +78,13 @@ def trade_lookup_only(text: str) -> bool:
 
 
 def _queries(text: str) -> _NearbyPlan:
-    if _SERVICE.search(text):
-        # Accept the service label shown on the repair card as well as component names.
-        normalized = compact(text)
-        trades = [target.trade for target in TARGETS if target.trade and
-                  (mentions_target(text, target) or compact(target.trade) in normalized)]
+    if text in SERVICE_TRADES:
+        return _NearbyPlan("repair_service", primary=((text, ""),))
+    normalized = compact(text)
+    labels = [term for term in SERVICE_TRADES if compact(term) in normalized]
+    if _SERVICE.search(text) or (labels and trade_lookup_only(text)):
+        # Prefer exact service phrases over broader categories, never the raw report.
+        trades = labels or [t.trade for t in TARGETS if t.trade and mentions_target(text, t)]
         if not trades and re.search(r"수도|배관|수전|배수|욕실|누수|설비", text):
             trades = ["수도설비"]
         if not trades and re.search(r"열쇠|문손잡이|잠금", text):
@@ -192,16 +195,19 @@ class NearbySearch:
 
     async def search(self, payload: NearbySearchRequest, session: SupabaseSession | None) -> NearbyResult:
         text = normalize_query(payload.query)
+        # An internal trade label contains no place. In particular the suffix of
+        # 수리 must never become a Korean administrative area ending in 리.
+        location_text = "" if text in SERVICE_TRADES else text
         needs_home = payload.scope == "home" or payload.home_id is not None or (payload.scope is None and requests_home(text))
-        if needs_home and session is None and named_search_region(text) is None:
+        if needs_home and session is None and named_search_region(location_text) is None:
             raise auth_required()
         plan = _queries(text)
         unknown_item = unlisted_product(text) if not plan.primary and plan.kind == "product_store" else None
         if not plan.primary and not unknown_item:
-            return NearbyResult(status="unsupported_query")
+            return NearbyResult(status="unsupported_query", kind=plan.kind)
         if not self.enabled:
             return NearbyResult(status="unconfigured", kind=plan.kind, errors=["kakao_unconfigured"])
-        location = await self._center(payload, text, session)
+        location = await self._center(payload, location_text, session)
         result = NearbyResult(status="location_required", kind=plan.kind)
         if location is None:
             return result

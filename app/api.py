@@ -14,9 +14,11 @@ from fastapi.responses import StreamingResponse
 from app.as_analysis.analysis_pipeline import AnalysisPipeline
 from app.as_analysis.clarification import standalone_report
 from app.as_analysis.lighting import lighting_facts, resume_reviewed_lighting
+from app.as_analysis.rules import SERVICE_TRADES
+from app.as_analysis.visuals import link_chat_steps
 from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, select_procedure
 from app.as_analysis.text import (
-    RepairCompletion, RepairContext, is_repair_question, method_request, repair_context, safety_prefix,
+    RepairCompletion, RepairContext, classify_method, is_repair_question, repair_context, safety_prefix,
 )
 from app.calculation import Calculations, plan_calculations
 from app.chat_intent import analyze_question
@@ -28,7 +30,7 @@ from app.followup_context import (
     reference_action, resolve_followup,
 )
 from app.grounded_answer import GroundedAnswer
-from app.image_search import prepare_image_search
+from app.image_search import images_declined, prepare_image_search
 from app.model_usage import measure_model
 from app.nearby import NearbySearch, NearbySearchRequest, nearby_answer, requests_home, trade_lookup_only
 from app.news import news_answer, news_notice
@@ -212,33 +214,47 @@ class PreparedRepair(PreparedResponse):
     def allow_auto_search(self) -> bool:
         return not any(local_only(turn) for turn in self.context.user_turns)
 
+    @property
+    def allow_repair_images(self) -> bool:
+        return (self.context.body.image_search != "off" and self.allow_auto_search
+                and not images_declined(self.context.question.text))
+
     async def complete(self) -> RepairCompletion:
         completion = await self._diagnose()
         report = completion.result
         body = self.context.body
         if (self.tools is None or self.tools.nearby or self.followup_action or body.product_search == "off"
-                or not self.allow_auto_search or report.procedure_status not in {"reviewed", "validated"}
-                or report.recommended_action != "self_repair" or report.risk_level != "low"
-                or report.hazards or not report.repair_steps):
+                or not self.allow_auto_search or report.hazards or report.clarification or report.risk_level == "high"):
             return completion
 
-        # Only catalog terms are eligible. Never infer an address from the fault description.
-        item = next((kind.name for part in report.parts if not part.purchase_condition
-                     and (kind := product_kind(part.name, report.issue_area)) and retail_trades(kind.name)), None)
-        if not item:
+        # The wire contract has one nearby slot. Explicit searches take precedence.
+        if report.recommended_action == "complex":
+            trade = next((term for term in report.service_search if term in SERVICE_TRADES), None)
+            if not trade:
+                return completion
+            query, kind, label = trade, "repair_service", f"{trade} 업체"
+        elif (report.recommended_action == "self_repair" and report.risk_level == "low"
+              and report.procedure_status in {"reviewed", "validated"} and report.repair_steps):
+            item = next((product.name for part in report.parts if not part.purchase_condition
+                         and (product := product_kind(part.name, report.issue_area)) and retail_trades(product.name)), None)
+            if not item:
+                return completion
+            query, kind, label = item, "product_store", f"{item} 판매점"
+        else:
             return completion
-        request = NearbySearchRequest(query=item, location=body.location, home_id=body.home_id, radius_m=body.nearby_radius_m)
+        request = NearbySearchRequest(query=query, location=body.location, home_id=body.home_id,
+                                      radius_m=body.nearby_radius_m)
         try:
             nearby = await self.execution.run("nearby", lambda: self.nearby_search.search(request, self.user),
                                               lambda result: result.status)
         except ApiError as error:
             if error.status_code == 401:
-                nearby = NearbyResult(status="location_required", kind="product_store", location_source="home",
-                                      errors=["auth_required"], notice="등록한 집 주변 구매처를 보려면 로그인해 주세요.")
+                nearby = NearbyResult(status="location_required", kind=kind, location_source="home",
+                                      errors=["auth_required"], notice=f"등록한 집 근처 {label} 검색에는 로그인이 필요합니다.")
             else:
-                nearby = NearbyResult(status="unavailable", kind="product_store", errors=[error.detail.code])
+                nearby = NearbyResult(status="unavailable", kind=kind, errors=[error.detail.code])
         if nearby.status == "location_required" and not nearby.notice and nearby.location_source != "home":
-            nearby.notice = f"{item} 판매점을 찾으려면 검색 위치를 선택한 뒤 이 답변에서 ‘다시 질문하기’를 눌러 주세요."
+            nearby.notice = f"{label} 검색을 위해 위치를 선택한 뒤 이 답변에서 ‘다시 질문하기’를 눌러 주세요."
         self.tools.nearby = nearby
         self.tools.section_order = ["repair", "nearby"]
         self.auto_nearby = True
@@ -247,24 +263,26 @@ class PreparedRepair(PreparedResponse):
 
     async def _diagnose(self) -> RepairCompletion:
         if self.procedure is not None:
-            body = self.context.body
             completion = await self.execution.run("repair_procedure", lambda: complete_procedure(
                 self.procedure, self.analysis.guides, self.search_client,
                 include_images=(self.followup_action not in {"tools", "purchase", "alternative"}
-                                and (body.image_search == "on" or (body.image_search == "auto" and self.allow_auto_search))),
+                                and self.allow_repair_images),
             ), lambda _: "reviewed")
             self.images = completion.guide_images or self.images
             if self.followup_action == "photos" and not self.images.images:
-                notice = ("이미지 검색을 끈 상태입니다." if body.image_search == "off" else
+                notice = ("이미지 검색을 끈 상태입니다." if not self.allow_repair_images else
                           "수리 단계와 출처를 확인할 수 있는 추가 사진을 확보하지 못했습니다.")
                 completion.result.limitations.append(notice)
                 completion.answer += f"\n\n{notice}"
             if self.followup_action in {"tools", "purchase", "alternative"}:
                 self._focus(completion)
             return completion
-        return await self.execution.run("repair_analysis", lambda: self.analysis.for_chat(
+        completion = await self.execution.run("repair_analysis", lambda: self.analysis.for_chat(
             self.context, self.search, self.images, self.evidence, self.excerpts,
         ), lambda result: result.result.procedure_status or result.result.analysis_status)
+        if self.allow_repair_images:
+            await link_chat_steps(completion.result, completion.visual_scope, self.images, self.search_client)
+        return completion
 
     async def find_products(self, report: RepairResult) -> ProductSearchMetadata:
         if self.followup_action in {"photos", "tools", "alternative", "details"}:
@@ -272,14 +290,14 @@ class PreparedRepair(PreparedResponse):
         if self.followup_action == "purchase" and self.procedure:
             return await self.execution.run("product_search", lambda: self.products.for_chat(
                 self.context.body.product_search, self.context.user_turns[-1], history=self.context.user_turns,
-                report=report.model_copy(update={"tools": []}), search_images=self.context.body.image_search != "off",
+                report=report.model_copy(update={"tools": []}), search_images=self.allow_repair_images,
             ), lambda result: result.product_search_status)
         if self.context.body.product_search == "auto" and not self.allow_auto_search:
             return ProductSearchMetadata()
         return await self.execution.run("product_search", lambda: self.products.for_chat(
             self.context.body.product_search, self.context.question.text, history=self.context.user_turns, report=report,
             nearby=bool(self.tools and self.tools.nearby and not self.auto_nearby),
-            search_images=self.context.body.image_search != "off",
+            search_images=self.allow_repair_images,
         ), lambda result: result.product_search_status)
 
     def _focus(self, completion: RepairCompletion) -> None:
@@ -551,9 +569,11 @@ async def _prepare_chat(
         lighting = lighting_facts([question.text], None)
     if continuing and lighting and review_state is None:
         lighting = replace(lighting, conditions_confirmed=False)
-    if (not lighting and not selection and body.clarification_answer is None and not followup
-            and await method_request(ollama, question, system_context)):
-        question = replace(question, intent="repair")
+    route = None
+    if not lighting and not selection and body.clarification_answer is None and not followup:
+        route = await classify_method(ollama, question, system_context)
+        if route.method:
+            question = replace(question, intent="repair")
     repair = (repair_context(body, question, selection, system_context, lighting, choice_scope=choice_scope)
               if is_repair_question(question, selection, lighting) else None)
     restricted = bool(repair.hazards if repair else question.risk)
@@ -579,7 +599,8 @@ async def _prepare_chat(
         return
 
     procedure = (select_procedure(repair, analysis.guides, ollama.settings.ollama_model,
-                                  previous_guide=review_state.guide_id if review_state else None) if repair else None)
+                                  previous_guide=review_state.guide_id if review_state else None,
+                                  method=route if route and route.method else None) if repair else None)
     if continuing and procedure is None and not restricted and lighting and lighting.can_replace:
         # An expired or retired guide must go through the current confirmation flow.
         repair.lighting = replace(lighting, conditions_confirmed=False)

@@ -9,7 +9,7 @@ from uuid import UUID
 
 from app.as_analysis import semantic_review
 from app.as_analysis.analysis_schema import Clarification
-from app.as_analysis.clarification import generic_question
+from app.as_analysis.clarification import focus_context, focused_card_ok, generic_question
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema,
 )
@@ -184,18 +184,14 @@ class AnalysisPipeline:
             and (not report["safety_uncertain"] or safety_gap)
         ):
             accepted = False
+            history = prior
+            if clarification_answer:
+                history += (clarification_answer.get("question", ""), clarification_answer.get("label", ""))
             try:
                 async with asyncio.timeout_at(manual_deadline):
                     raw = await self._generate(
-                        json.dumps({
-                            "description": description,
-                            "answer": (clarification_answer or {}).get("label"),
-                            "previous_answers": list(prior[1::2]),
-                            "avoid_questions": [*prior[::2], (clarification_answer or {}).get("question")],
-                            "purpose": diagnosis["purpose"],
-                            "safety_question": safety_gap,
-                            "observations": report["observations"],
-                        }, ensure_ascii=False),
+                        json.dumps(focus_context(description, diagnosis["purpose"], report["observations"],
+                                                 history, safety=safety_gap), ensure_ascii=False),
                         system=FOCUS,
                         schema=Clarification.model_json_schema(),
                         tokens=320,
@@ -230,9 +226,7 @@ class AnalysisPipeline:
                     checked["assessment"] == ("clarify_safety" if safety_gap else "clarify_diagnosis")
                     and new
                     and new["question"] == card["question"].strip()
-                    and not generic_question(new)
-                    and new["question"].endswith("?")
-                    and any(o["value"] == "unknown" for o in new["options"])
+                    and focused_card_ok(new["question"], new["options"], history[::2])
                 ):
                     diagnosis, report = checked, checked["report"]
                     accepted = True
@@ -243,7 +237,9 @@ class AnalysisPipeline:
                     analysis_id,
                 )
 
-            if check and not accepted:
+            if (check and not accepted and not focused_card_ok(
+                card_in["question"], card_in["options"], history[::2]
+            )):
                 logger.info("A/S focused_question_rejected analysis_id=%s", analysis_id)
                 if trace is not None:
                     trace.information = "missing"
