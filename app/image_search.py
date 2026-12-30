@@ -108,10 +108,11 @@ def _image_queries(question: Question, *, force: bool) -> list[ImageQuery]:
         return queries
     if cabinet and _CABINET_DOOR.search(text) and question.intent == "symptom":
         target = f"{cabinet.group()} 문짝"
-        return [
-            ImageQuery("cause", "가구 문짝 위치·경첩 참고", f"{target} 처짐 경첩 조정"),
-            ImageQuery("part", "가구 경첩 부품 참고", f"{cabinet.group()} 경첩"),
-        ]
+        # During diagnosis, avoid presenting an unconfirmed replacement part as the fix.
+        plans = [ImageQuery("cause", "가구 문짝 위치 참고", f"{target} 처짐 틈새")]
+        if visual or force or _HINGE.search(text):
+            plans.append(ImageQuery("part", "가구 경첩 부품 참고", f"{cabinet.group()} 경첩"))
+        return plans
     tool = _TOOL.search(text)
     if visual and tool:
         return [ImageQuery("tool", "공구 모양 참고", tool.group(0))]

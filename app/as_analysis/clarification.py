@@ -45,6 +45,24 @@ _SUBJECTS = tuple(re.compile(pattern) for pattern in (
     r"방문|문짝|문틀|경첩|현관문|(?:^|\s)문(?:이|을|에|\s)", r"벽지|도배",
 ))
 _CONTACT_POSITION = re.compile(r"모서리|밑면|손잡이\s*쪽|경첩\s*쪽|(?:문짝?|바닥)\s*(?:아래|하단)?.{0,6}전체")
+_PANEL = re.compile(r"문짝|도어|서랍|경첩|힌지|(?:^|\s|장|대|방|창|실)문(?!제|의|화)")
+_SKEW = re.compile(r"기울|기운\s*(?:상태|문)|처[짐져졌지진]|비뚤|삐뚤|틀어[짐져졌지진]|어긋|내려앉")
+_DIRECTION = r"(?:어느\s*(?:쪽|방향|편)|어떤\s*방향|왼(?:쪽|편)?|오른(?:쪽|편)?|좌측|우측|좌우|기울어진\s*방향)"
+_TILT_DIRECTION = re.compile(rf"{_DIRECTION}.{{0,18}}(?:{_SKEW.pattern})|(?:{_SKEW.pattern}).{{0,18}}{_DIRECTION}")
+_GAP_PROFILE = re.compile(r"(?:상단|하단|윗부분|아랫부분|위쪽|아래쪽).{0,22}(?:간격|좁|넓|벌어|틈)")
+_MOUNT_STATE = re.compile(r"(?:고정\s*(?:부분|부위|자리)|경첩|힌지).{0,18}(?:벌어|들뜨|들떠|파손|깨|손상|헐거|흔들|빠|풀|떨어|멀쩡|상태)")
+_SIDE_COMPONENT = re.compile(
+    r"(?P<part>경첩|힌지|손잡이)(?:이|가|는|은)?\s*(?:달린|있는|붙은|위치한)?\s*(?:쪽|측|편)?\s*[(（:]?\s*"
+    r"(?P<side>왼쪽|오른쪽|왼편|오른편|좌측|우측)"
+    r"|(?P<first>왼쪽|오른쪽|왼편|오른편|좌측|우측)\s*(?:에\s*(?:달린|있는|붙은)|의)?\s*[(（:]?\s*(?P<last>경첩|힌지|손잡이)"
+)
+
+
+def _component_sides(text: str) -> set[tuple[str, bool]]:
+    return {((m["part"] or m["last"]).replace("힌지", "경첩"), (m["side"] or m["first"]).startswith(("왼", "좌")))
+            for m in _SIDE_COMPONENT.finditer(text)}
+
+
 _FLOW_SLOW = re.compile(r"느[리려린]|천천히|조금씩|더디|답답하게|잘\s*안\s*(?:내려|빠)")
 _FLOW_STOP = re.compile(r"(?:전혀|아예|완전(?:히)?|꼼짝도).{0,10}(?:빠|내려|막)")
 _FLOW_STATE = re.compile(r"빠지는\s*(?:정도|속도)|배수\s*(?:상태|속도)|얼마나.{0,8}(?:내려|빠)|조금씩|전혀")
@@ -71,6 +89,9 @@ _LEAK_QUESTION = re.compile(
 )
 
 _FACETS = (
+    _TILT_DIRECTION,
+    _GAP_PROFILE,
+    _MOUNT_STATE,
     _ONSET,
     _FREQUENCY,
     _USE,
@@ -144,6 +165,11 @@ _LEAK_POINT_CARD = _card(
     ),
 )
 
+_MOUNT_CARD = _card(
+    "이미 보신 고정 부분에 들뜸이나 파손이 있었나요?",
+    ("visible_mount_damage", "고정 부분이 들떠 있거나 깨져 있었어요"),
+    ("no_visible_mount_damage", "겉으로 보이는 들뜸이나 파손은 없었어요"),
+)
 _CONTACT_CARD = _card(
     "바닥에 닿는 부분은 문 밑면 전체인가요, 한쪽 모서리인가요?",
     ("whole_bottom", "문 밑면 대부분이 닿아요"), ("handle_side", "손잡이 쪽 아래 모서리만 닿아요"),
@@ -192,6 +218,10 @@ class Observations:
         return [target.name for target in TARGETS if mentions_target(self.text, target) and self.names_target(target.name)]
 
     @property
+    def panel_alignment(self) -> bool:
+        return bool(_PANEL.search(self.text) and _SKEW.search(self.text))
+
+    @property
     def guidance(self) -> str:
         if self.drainage and not self.leak:
             return ("물이 빠지는 속도와 입구에서 이미 보인 상태를 구분하세요. 물이 고인 사실만으로 "
@@ -201,6 +231,9 @@ class Observations:
                     "간섭 위치만으로 고정 방식이나 특정 부품의 풀림을 단정하지 마세요.")
         if self.leak:
             return "물이 고인 곳과 새기 시작한 곳을 구분하세요. 배수가 느리다는 설명이 없으면 막힘을 가정하지 마세요."
+        if self.panel_alignment:
+            return ("기울어진 방향만으로 부품 위치나 고장 원인을 추정하지 않는다. 이미 보인 손상이나 "
+                    "사용 중 간섭처럼 조치가 달라지는 사실만 묻는다.")
         if _DETACHED.search(self.text):
             if self.part_replacement_confirmed:
                 return ("손상은 빠진 부품에 한정되고 고정 자리가 온전하며 사용자 교체 방식이 확인됐다. "
@@ -248,6 +281,8 @@ class Observations:
         return False
 
     def supports_inspection(self, text: str) -> bool:
+        if not _component_sides(text).issubset(_component_sides(self.text)):
+            return False
         if requires_action(text) or not self.compatible(text):
             return False
         if self.drainage and not self.leak:
@@ -264,6 +299,10 @@ class Observations:
         if self.contact:
             return ("닿는 위치만으로는 고정부가 움직인 것인지 표면이 변형된 것인지 구분하기 어렵습니다. 고정 상태와 틈새를 함께 점검해야 합니다.",
                     "억지로 움직이지 말고, 이미 보인 마찰 자국의 위치와 틈이 달라진 시점을 기록해 주세요.")
+        if self.panel_alignment:
+            return ("기울어진 방향만으로는 고정 부분의 손상과 문짝이나 틀의 변형을 구분하기 어렵습니다. "
+                    "전문가에게 고정 상태와 틈새를 함께 점검해 달라고 요청하세요.",
+                    "이미 보인 틈과 손상 위치를 기록해 주세요. 고정 부분이 들떴거나 문짝이 빠질 듯하면 사용을 멈추세요.")
         return None
 
     def accepts_source(self, text: str) -> bool:
@@ -285,6 +324,10 @@ class Observations:
             return False
         if question.count("?") > 1 or re.search(r"(?:며|고|면)[, ]+.*(?:언제|어디|얼마나|몇\s*개)", question):
             return False
+        if self.panel_alignment and (_TILT_DIRECTION.search(question) or re.search(r"어느\s*(?:쪽|방향)으로[?？]?$", question)):
+            return False
+        if any(p.search(question) and p.search(self.text) for p in (_MOUNT_STATE, _GAP_PROFILE)):
+            return False
         if self.leak and _POSITION_KNOWN.search(self.text) and _POSITION_QUESTION.search(question):
             return False
         if self.drainage and _FLOW_STATE.search(question) and self.flow_known:
@@ -302,6 +345,11 @@ class Observations:
     def accepts_option(self, label: str) -> bool:
         if label in {option["label"] for option in _REPLACEMENT_CARD["options"] if option["value"] != "unknown"}:
             return self.unresolved_observation() == _REPLACEMENT_CARD
+        if self.panel_alignment and (_TILT_DIRECTION.search(label) or re.fullmatch(
+                r"(?:왼쪽|오른쪽|좌측|우측)(?:으로|입니다|이에요|이요)?[.!]?", label.strip())):
+            return False
+        if re.search(r"[(（].{0,40}(?:인\s*경우|진\s*경우|의심|가능성|추정|원인).{0,10}[)）]", label):
+            return False
         if not self.supports_inspection(label):
             return False
         if self.drainage:
@@ -410,6 +458,9 @@ class Observations:
             and card is not _FLOW_CARD
         ):
             candidates.append(card)
+        if self.panel_alignment and not (self.leak or self.drainage or _DETACHED.search(self.text)):
+            if not (_MOUNT_STATE.search(self.text) or _FIXING_KNOWN.search(self.text)):
+                candidates.append(_MOUNT_CARD)
         if self.contact:
             if re.search(r"문|경첩", self.text) and "바닥" in self.text:
                 candidates.append(_CONTACT_CARD)
@@ -423,6 +474,8 @@ class Observations:
                 candidates.append(_SCOPE_CARD)
         if self.questions and len(self.questions) < 3 and (self.contact or self.drainage):
             candidates.append(_ONSET_CARD)
+        if self.panel_alignment and not (self.contact or self.drainage or self.leak):
+            general = False
         if general and not self.questions:
             candidates.append(_TIMING_CARD)
         elif general and len(self.questions) == 1 and not (self.contact or self.drainage):

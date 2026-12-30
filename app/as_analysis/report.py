@@ -1329,7 +1329,8 @@ def process_diagnosis(
         "difficulty": ("unknown" if action == "needs_more_info" or information == "missing"
                        else "unknown" if hazards or risk == "high" or action == "emergency"
                        else lighting_result.difficulty if lighting_result and action == "expert_required"
-                       else "unknown" if uncertain
+                       else "unknown" if uncertain or (facts.panel_alignment and action in {"complex", "expert_required"}
+                                                       and output and output.difficulty == "easy")
                        else output.difficulty if output else None),
         "previous_clarifications": [{"question": q, "label": label}
                                     for q, label in zip(prior[::2], prior[1::2])],

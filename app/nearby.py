@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.as_analysis.rules import SERVICE_TRADES
+from app.as_analysis.rules import FURNITURE_SERVICE, SERVICE_ALTERNATIVES, SERVICE_TRADES
 from app.as_analysis.targets import TARGETS, compact, mentions_target
 from app.errors import ApiError
 from app.kakao import KAKAO_MAX_RADIUS_M, KakaoLocalClient
@@ -28,6 +28,9 @@ _TRADE_LOOKUP = re.compile(
     + "|".join(re.escape(compact(term)) for term in SERVICE_TRADES)
     + r")(?:업체|기사|점)(?:를|을)?(?:(?:찾아|알려|보여|추천해|검색해)(?:줘|주세요)?)?[.?!]*"
 )
+_FURNITURE = re.compile(r"가구|[싱씽]크대|붙박이장|수납장|경첩|장롱|옷장|문짝")
+_PLUMBING = re.compile(r"배관|배수|하수|누수|막힘|수전|수도꼭지")
+_REPAIR = re.compile(r"수리|보수|수선|리폼|복원|교체")
 _SERVICE_CATEGORIES = re.compile(r"설비|수리|보수|누수|열쇠|인테리어|시공")
 _NON_RETAIL = re.compile(r"음식점|카페|편의점|버스|철도역|주차장|통신사|병원|학교|아파트|공인중개사")
 _NON_RETAIL_CODES = {"CS2", "PS3", "SC4", "AC5", "PK6", "OL7", "SW8", "BK9", "AG2", "AD5", "FD6", "CE7", "HP8", "PM9"}
@@ -107,6 +110,11 @@ def _match(place: NearbyPlace, plan: _NearbyPlan, query_trade: str) -> tuple[str
     if _NON_RETAIL.search(leaf) or place.category_group_code in _NON_RETAIL_CODES:
         return None
     if plan.kind == "repair_service":
+        if plan.primary and all(q in SERVICE_ALTERNATIVES or q == FURNITURE_SERVICE for q, _ in plan.primary):
+            description = place.name + " " + leaf
+            if _PLUMBING.search(description) or not _FURNITURE.search(description):
+                return None
+            return ("", 0) if _REPAIR.search(description) else None
         return ("", 0) if _SERVICE_CATEGORIES.search(leaf) else None
     if _SERVICE_ONLY.search(leaf) and not _RETAIL_NAME.search(place.name):
         return None
@@ -267,6 +275,11 @@ class NearbySearch:
                             matches[identity] = (key, score, place)
 
         await collect(plan.primary)
+        # A successful but empty lookup gets one bounded retry, at the same center and radius.
+        if plan.kind == "repair_service" and len(plan.primary) == 1 and not matches and not result.errors:
+            alternatives = SERVICE_ALTERNATIVES.get(plan.primary[0][0], ())
+            if alternatives:
+                await collect(tuple((term, "") for term in alternatives))
         represented = {key for key, _, _ in matches.values()}
         if plan.kind == "product_store" and not plan.explicit:
             alternatives = tuple((query, key) for key in plan.trades if key not in represented

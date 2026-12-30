@@ -866,6 +866,8 @@ def _validate_repair(
     result.professional_checks = _clean_details(draft.professional_checks, context)
     if draft.risk_level != "high" and (advice := facts.expert_context()):
         reason, check = advice
+        if facts.panel_alignment and result.difficulty == "easy":
+            result.difficulty = "unknown"
         result.professional_checks = result.professional_checks or [reason]
         result.safe_checks = result.safe_checks or [check]
     if draft.recommended_action != "self_repair":

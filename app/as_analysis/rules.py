@@ -9,11 +9,27 @@ from app.repair_safety import HAZARD_NOTICES, detect_hazards
 from app.search_query import normalize_query
 from app.work_guidance import observed_text
 
+# Bind a panel to its parent. A room door near a cabinet is a different asset.
+_CABINET_PANEL = re.compile(
+    r"(?:싱크대|씽크대|주방\s*가구|가구|수납장|상부장|하부장|붙박이장|옷장|신발장|책장|장롱|캐비닛)"
+    r"(?:의)?\s*(?:(?:왼쪽|오른쪽|한쪽|위쪽|아래쪽|상부|하부)\s*)?(?:문짝|문(?!제|의|화)|도어)"
+)
+_KITCHEN = re.compile(r"싱크대|씽크대|주방|상부장|하부장")
+PANEL_SERVICE = "싱크대 문짝 수리"
+FURNITURE_SERVICE = "가구 수리"
+SERVICE_ALTERNATIVES = {
+    PANEL_SERVICE: (FURNITURE_SERVICE,),
+    "가구 경첩 수리": (FURNITURE_SERVICE,),
+    "가구 손잡이 수리": (FURNITURE_SERVICE,),
+    "가구 부속 수리": (FURNITURE_SERVICE,),
+}
+
 _DOMAIN_PATTERNS = tuple((name, re.compile(pattern)) for name, pattern in (
     ("shower", r"샤워\s*(?:기|헤드|호스|수전)"),
     ("toilet", r"변기|물\s*내림"),
     ("drain", r"배수(?:구|망|관)?|거름망|물\s*빠짐"),
     ("washbasin", r"세면(?:대|기)"),
+    ("cabinet", _CABINET_PANEL.pattern),
     ("cabinet", r"(?:가구|수납장|서랍|싱크대).{0,14}(?:손잡이|경첩|힌지)"),
     ("door", r"(?<![가-힣])문(?:이|을|에|에서|은|는)|문\s*손잡이|방문|경첩|문짝|문틀|현관문|중문|미닫이|여닫이"),
     ("wallpaper", r"벽지|도배"),
@@ -56,7 +72,7 @@ _HAZARD_TRADES = {
 
 # Only these server-owned terms can become automatic public service queries.
 SERVICE_TRADES = tuple(dict.fromkeys([
-    *(t.trade for t in TARGETS if t.trade), *_DOMAIN_TRADES.values(),
+    *(t.trade for t in TARGETS if t.trade), *_DOMAIN_TRADES.values(), PANEL_SERVICE, FURNITURE_SERVICE,
 ]))
 
 
@@ -75,6 +91,12 @@ def diagnosis_service_terms(description: str, answer: dict[str, str] | None, haz
         return list(dict.fromkeys(_HAZARD_TRADES[hazard] for hazard in hazards if hazard in _HAZARD_TRADES))[:4]
     primary = description.split("사용자 설명:", 1)[-1]
     specific = [target.trade for target in TARGETS if target.trade and mentions_target(primary, target)]
+    if _CABINET_PANEL.search(primary) and detect_domain(primary) == "cabinet":
+        # A generic "문 경첩" match must not turn a cabinet into a room door.
+        furniture = [trade for trade in specific if trade.startswith("가구 ")]
+        if furniture:
+            return list(dict.fromkeys(furniture))[:4]
+        return [PANEL_SERVICE if _KITCHEN.search(primary) else FURNITURE_SERVICE]
     if specific:
         return list(dict.fromkeys(specific))[:4]
     domain = detect_domain(primary)
