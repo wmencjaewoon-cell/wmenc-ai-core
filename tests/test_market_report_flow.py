@@ -56,7 +56,8 @@ class MarketReports(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("주의 ·", row)
                 self.assertIn("완료 확인 ·", row)
                 self.assertLessEqual(len(row), 600)
-            self.assertEqual(client.structured.await_count, 1)
+            # A complete catalogue command takes the same path as chat, with no model call.
+            self.assertEqual(client.structured.await_count, 0 if action == "교체" else 1)
 
     async def test_step_photos_are_exact_and_fallback_is_preserved(self):
         client = model(intent("샤워기 호스"))

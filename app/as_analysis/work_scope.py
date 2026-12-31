@@ -44,11 +44,20 @@ _OPENING = re.compile(
 )
 
 
-def surface_violation(decision: Decision | None, steps) -> bool:
+def surface_violation(decision: Decision | None, steps, *, notes=()) -> bool:
     if not decision or decision.boundary != "surface":
         return False
-    return any(s.phase == "remove" or _OPENING.search(compact(s.title + " " + getattr(s, "detail", getattr(s, "description", ""))))
-               for s in steps)
+    # The same boundary applies to every user-visible step field.
+    fields = ("title", "detail", "description", "precautions", "completion_check")
+    for step in steps:
+        if step.phase == "remove" or any(_OPENING.search(compact(getattr(step, field, "") or ""))
+                                         for field in fields):
+            return True
+    return any(_OPENING.search(compact(value)) for value in notes)
+
+
+def inaccessible(text: str) -> bool:
+    return exposed(text) or bool(_NO_ACCESS.search(compact(text)))
 
 
 def review_scope(decision: Decision | None) -> dict:
@@ -126,7 +135,11 @@ def assess_work(facts: str, scope: list[dict], *, risk: str | None, information:
             if (len(quote) < 3 or quote == compact(decision.subject_quote)
                     or not any(quote in compact(line) for line in facts.splitlines())):
                 return Assessment("clarify", "scope_evidence_missing")
-        if not grounded_target(decision.subject_quote, facts):
+        # A quote about a second object in the same message proves nothing
+        # about the one we would work on. Only the server can resolve aliases.
+        subject = target_identity(decision.subject_quote)
+        if (not grounded_target(decision.subject_quote, facts)
+                or any(target_identity(item["target"]).id != subject.id for item in scope)):
             return Assessment("clarify", "scope_subject_missing")
     if information == "missing" or not scope:
         return Assessment("clarify", "scope_observation_missing")

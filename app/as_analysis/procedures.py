@@ -10,7 +10,7 @@ from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.report import complete_diagnosis_report
 from app.as_analysis.reviewed_guides import ReviewedGuide, ReviewedGuides, validate_guide_notes
 from app.as_analysis.targets import TARGETS, TARGET_BY_ID, mentions_target, target_identity
-from app.as_analysis.work_scope import exposed
+from app.as_analysis.work_scope import inaccessible, invasive
 from app.as_analysis.text import (
     MethodIntent, RepairCompletion, RepairContext, assessment_summary, classify_method, repair_context,
 )
@@ -41,7 +41,7 @@ def select_procedure(
     method: MethodIntent | None = None,
 ) -> ReviewedProcedure | None:
     question = context.question
-    if context.hazards or exposed(context.facts.text) or _NONSTANDARD.search(question.text):
+    if context.hazards or inaccessible(context.facts.text) or _NONSTANDARD.search(question.text):
         return None
     assessment = None
     confirmation = None
@@ -55,7 +55,7 @@ def select_procedure(
         assessment = lighting_assessment(context.lighting, summary, context.user_turns)
     else:
         if (question.intent != "repair" or context.selection is not None or question.risk
-                or reports_symptom(question.text) or question.company):
+                or invasive(context.facts.text) or reports_symptom(question.text) or question.company):
             return None
         request = re.sub(r"(?:검색|사진|이미지)(?:은|는|을|를)?\s*없이", "", question.text)
         if re.search(r"말고|대신|아니|않|필요한지|하지\s*(?:마|말)|안\s*(?:바|갈|교|하)|없이|필요\s*없", request):
@@ -100,12 +100,33 @@ def select_procedure(
     return None
 
 
+# Only the entire, explicit instruction can take the same deterministic
+# replacement path as chat. Extra clauses or uncertain wording require triage.
+_DIRECT_REQUEST = re.compile(
+    r"(?:을|를)?교체(?:하는)?(?:방법|순서|과정|법)(?:을|를)?"
+    r"(?:(?:사진|이미지)(?:이랑|랑|과|와|도)?(?:함께|같이)?)?"
+    r"(?:알려|보여|설명해)(?:줘요?|주세요|주실래요)[.!?。]*"
+)
+
+
+def _explicit_request(text: str, guides: ReviewedGuides) -> bool:
+    value = "".join(text.split())
+    for guide in guides.guides:
+        if not guide.general_procedure or guide.required_confirmation or guide.operation != "replace":
+            continue
+        for alias in TARGET_BY_ID[guide.target_id].names:
+            name = "".join(alias.split())
+            if value.startswith(name) and _DIRECT_REQUEST.fullmatch(value[len(name):]):
+                return True
+    return False
+
+
 async def request_procedure(
     text: str, description: str, guides: ReviewedGuides, ollama: OllamaClient, system_context: SystemContext,
 ) -> ReviewedProcedure | None:
     """A category alone cannot supply a target. Symptoms and prior answers require diagnosis."""
     if (not text or not guides.guides or len(text.splitlines()) != 1
-            or _NONSTANDARD.search(description) or reports_symptom(description)):
+            or inaccessible(description) or _NONSTANDARD.search(description) or reports_symptom(description)):
         return None
     if not any(guide.general_procedure and not guide.required_confirmation
                and mentions_target(text, TARGET_BY_ID[guide.target_id]) for guide in guides.guides):
@@ -114,6 +135,9 @@ async def request_procedure(
         return None
     body = ChatRequest(messages=[ChatMessage(role="user", content=text)])
     question = analyze_question(body.messages)
+    if question.intent == "repair" and _explicit_request(question.text, guides):
+        context = repair_context(body, question, None, system_context)
+        return select_procedure(context, guides, ollama.settings.ollama_model)
     method = await classify_method(ollama, question, system_context, standalone=True)
     if not method.method or not method.target or not method.operation:
         return None

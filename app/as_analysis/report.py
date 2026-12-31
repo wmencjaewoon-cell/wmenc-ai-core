@@ -1558,7 +1558,8 @@ def complete_diagnosis_report(
                 manual = manual.model_copy(update={reconcile_field: matched})
                 logger.info("A/S supply_reconciled analysis_id=%s field=%s kept=%d removed=%d",
                             analysis_id, reconcile_field, len(matched), len(listed) - len(matched))
-        if surface_violation(diagnosis.get("decision"), manual.repair_steps):
+        if surface_violation(diagnosis.get("decision"), manual.repair_steps,
+                             notes=[*diagnosis["preconditions"], *manual.stop_conditions]):
             raise ManualValidationError("겉면 작업에 분해를 포함할 수 없습니다.", code="scope_disassembly")
         validate_self_repair(manual, diagnosis["allowed_scope"], replacement=kind == "self_replace")
         conditions = " / ".join(diagnosis["preconditions"])

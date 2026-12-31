@@ -349,7 +349,7 @@ async def complete_repair(
                 and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex"
                 and result.validation_failure_codes and not _PATCH_ISSUES.intersection(result.validation_failure_codes)
                 and (not draft.guide or eligible_scope(draft.guide, known))
-                and not {"unsafe_boundary", "unsafe_environment", "scope_evidence_missing",
+                and not {"unsafe_boundary", "unsafe_environment", "scope_disassembly", "scope_evidence_missing",
                          "scope_observation_missing", "scope_subject_missing"}.intersection(result.validation_failure_codes)):
             logger.info("chat_repair_retry code=%s", result.validation_failure_codes[-1])
             try:
@@ -878,7 +878,7 @@ def _validate_repair(
                               decision=draft.decision, unknown=unknown)
         failure = verdict.code or (guide_validation_error(guide, known, stop_conditions)
                                    if context.request_guide else "procedure_scope_unconfirmed")
-        if not failure and surface_violation(draft.decision, guide.steps):
+        if not failure and surface_violation(draft.decision, guide.steps, notes=stop_conditions):
             failure = "scope_disassembly"
         if not failure and (not facts.supports_parts(guide.model_dump_json()) or any(
             not facts.supports_parts(step.description) for step in guide.steps

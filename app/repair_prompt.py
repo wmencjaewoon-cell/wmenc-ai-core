@@ -24,6 +24,8 @@ value는 영문 snake_case, label은 쉬운 한국어 한 문장이다.
 
 DECISION_GUIDANCE = _QUESTION_CHECK + """
 decision.subject_quote는 사용자 원문에서 작업 대상 전체를 그대로 발췌한다. 없으면 빈 문자열이다.
+직접 작업은 그 부위 하나에 한정하며 작업 대상명은 subject_quote와 같은 표현을 쓴다.
+다른 물체의 접근 조건, 증상이나 손상 크기만으로 안전한 접근을 확인했다고 판단하지 않는다.
 작업 가능 범위를 품목명이나 가이드 존재 여부로 결정하지 않는다. 증상만 있어도 실제 동작·근거·안전이 충분하면 직접 수리를 검토한다.
 decision.boundary는 분해 없는 외부 표면 작업 surface, 사용자 관리가 가능한 외부 부속 user_serviceable, 정보 부족 unknown,
 전문 작업 professional 중 하나다. 내부 수리, 추락·감전·하중·가스·구조 위험은 professional이다.
