@@ -17,7 +17,7 @@ from app.as_analysis.diagnostics import AnalysisTrace, ModelAttempt
 from app.as_analysis.prompts import (
     DIAGNOSIS_SYSTEM_PROMPT, MANUAL_SYSTEM_PROMPTS, build_diagnosis_prompt, build_manual_prompt, manual_retry_feedback, prompt_scope,
 )
-from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError
+from app.as_analysis.repair_validation import ManualValidationError, RepairMethodError, supply_matches
 from app.as_analysis.report import (
     build_repair_referral_report,
     complete_diagnosis_report,
@@ -185,22 +185,57 @@ class AnalysisPipeline:
                                       selection=selection)
         report = diagnosis["report"]
 
-        card_in = report["clarification"]
         initial = parse_json(raw_diagnosis)
+        if diagnosis["scope_missing"] or diagnosis["unsafe_proposal"]:
+            logger.info("A/S scope_check analysis_id=%s missing=%s unsafe_proposal=%s targets=%d conditions=%d causes=%d",
+                        analysis_id, diagnosis["scope_missing"], diagnosis["unsafe_proposal"],
+                        len(initial.get("allowed_scope") or []), len(initial.get("preconditions") or []),
+                        len(report["possible_causes"]))
+        if (diagnosis["scope_retry"] and len(prior) >= 4 and not has_image and clarification_answer
+                and clarification_answer.get("value") != "unknown" and not report["hazards"]
+                and not report["safety_uncertain"] and diagnosis["purpose"]):
+            # One attempt to repair an incomplete low-risk proposal, with no new facts or extra user turn.
+            try:
+                async with asyncio.timeout_at(manual_deadline):
+                    revised_raw = await self._generate(
+                        build_diagnosis_prompt(description, False, clarification_answer, prior_answers=prior),
+                        system=DIAGNOSIS_SYSTEM_PROMPT + (
+                            "\n앞서 직접 조치를 제안했지만 대상·작업·적용 조건 또는 원인 후보가 빠졌다. "
+                            "관찰 내용만 재검토한다. 외부 작업을 뒷받침하는 근거가 충분할 때만 "
+                            "allowed_scope, preconditions, possible_causes를 완성한다. 내부 상태를 추측하거나 "
+                            "새 증상을 추가하지 않는다. 불충분하면 전문가가 확인할 지점과 근거를 설명한다."),
+                        schema=_DIAGNOSIS_SCHEMA, tokens=1536, queued=queued, num_ctx=num_ctx,
+                        analysis_id=analysis_id, stage="scope_review", attempt=1, trace=trace,
+                        system_context=system_context)
+                revised = process_diagnosis(revised_raw, description, False, clarification_answer=clarification_answer,
+                                            selection=selection)
+                candidate = revised["report"]
+                if (candidate["recommended_action"] != "self_repair" or (
+                        revised["information"] == "sufficient" and revised["purpose"] == diagnosis["purpose"]
+                        and candidate["risk_level"] == "low" and revised["assessment"] == diagnosis["model_assessment"]
+                        and not (candidate["hazards"] or candidate["safety_uncertain"] or revised["unsafe_proposal"]))):
+                    raw_diagnosis, initial = revised_raw, parse_json(revised_raw)
+                    diagnosis, report = revised, candidate
+            except (ApiError, ValueError, TimeoutError):
+                logger.info("A/S scope_review_unavailable analysis_id=%s", analysis_id)
+        card_in = report["clarification"]
         check = (diagnosis["assessment"] == "clarify_diagnosis" and card_in and
                  (generic_question(card_in) or card_in["question"] ==
                   (initial.get("clarification") or {}).get("question", "").strip()))
         safety_gap = (diagnosis["model_assessment"] == diagnosis["assessment"] == "safety_uncertain"
                       and not initial.get("safety_evidence") and not initial.get("clarification")
                       and initial.get("risk_level") != "high" and not has_image)
+        observation_gap = (diagnosis["model_assessment"] == "clarify_diagnosis" and not card_in
+                           and not initial.get("safety_evidence") and initial.get("risk_level") != "high"
+                           and diagnosis["assessment"] in {"expert_required", "safety_uncertain"} and not has_image)
         if (
-            (check or diagnosis["scope_missing"] or safety_gap)
+            (check or diagnosis["scope_missing"] or safety_gap or observation_gap)
             and diagnosis["purpose"] is not None
             and len(prior) < 4
             and (clarification_answer or {}).get("value") != "unknown"
             and not diagnosis["lighting_flow"]
             and not report["hazards"]
-            and (not report["safety_uncertain"] or safety_gap)
+            and (not report["safety_uncertain"] or safety_gap or observation_gap)
         ):
             accepted = False
             history = prior
@@ -415,11 +450,14 @@ class AnalysisPipeline:
                     )
                 if question_prompt and parse_json(raw_manual).get("status") != "cannot_generate":
                     raise ManualValidationError("추가 질문 형식 오류", code="clarification_invalid")
+                reconcile_field = None
                 if correction:
                     patch = parse_json(raw_manual)
                     if patch.get("status") == "ok" and set(patch) == {"status", field}:
                         if index is None:
                             previous[field] = patch[field]
+                            if field in {"tools", "parts"}:
+                                reconcile_field = field
                         else:
                             previous["repair_steps"][index - 1][field] = patch[field]
                         raw_manual = json.dumps(previous, ensure_ascii=False)
@@ -431,6 +469,7 @@ class AnalysisPipeline:
                         completed = complete_diagnosis_report(
                             diagnosis, raw_manual, description, has_image, clarification_answer=clarification_answer,
                             steps=candidate_steps, analysis_id=analysis_id,
+                            reconcile_field=reconcile_field if review_round == 1 else None,
                         )
                     except ManualValidationError as exc:
                         if review_round == 2:
@@ -452,6 +491,8 @@ class AnalysisPipeline:
                     if kind not in {"self_repair", "self_replace"}:
                         break
                     manual = parse_json(raw_manual)
+                    if not problem:
+                        manual.update(tools=completed["tools"], parts=completed["parts"])
                     steps = manual["repair_steps"]
                     if candidate_steps:
                         for item, checked in zip(steps, candidate_steps[1:], strict=True):
@@ -468,6 +509,7 @@ class AnalysisPipeline:
                     verdict = await semantic_review.review(
                         self.ollama, system_context, evidence, steps, deadline=manual_deadline, attempt=review_round,
                         issue=problem.code if problem else None, index=index, trace=trace, queued=queued, num_ctx=num_ctx,
+                        analysis_id=analysis_id,
                     )
                     if not verdict:
                         raise ManualValidationError("의미 검증에 실패했습니다.", code="semantic_unavailable")
@@ -603,6 +645,20 @@ class AnalysisPipeline:
                         correction = (parse_json(raw_manual), field, error.step)
                         schema = _correction_schema(schema, kind, field)
                         feedback = str(error)
+                        if field in {"tools", "parts"}:
+                            previous = correction[0]
+                            listed = [item for item in previous[field] if item and item.strip()]
+                            keep = supply_matches(field, listed, previous["repair_steps"])
+                            unmatched = [name for name in listed if name not in keep]
+                            logger.info("A/S supply_check analysis_id=%s field=%s matched=%d unmatched=%d",
+                                        analysis_id, field, len(keep), len(unmatched))
+                            phase = "repair 단계" if field == "parts" else "모든 단계"
+                            feedback += (f" {phase}의 detail에서 실제 사용하는 명사구만 그대로 복사한다. "
+                                         "동일한 물건은 본문 이름으로 통일하고 제목·부정문·추측 물품은 제외한다. "
+                                         "필수품을 빠뜨리지 않는다. 해당 물품이 전혀 없을 때만 빈 배열을 쓴다. "
+                                         + json.dumps({"본문일치": keep, "대조필요": unmatched}, ensure_ascii=False))
+                        elif field == "stop_conditions":
+                            feedback += " 관찰 가능한 구체적 이상 징후와 '작업을 중단하세요'를 한 문장에 넣는다."
                         tokens = 640
                         continue
 

@@ -18,14 +18,14 @@ from app.as_analysis.lighting import LightingFacts, lighting_assessment, lightin
 from app.as_analysis.diagnostics import ValidatedStep
 from app.as_analysis.prompts import LIGHT_FAILURE_SCOPE_CARD
 from app.as_analysis.repair_validation import (
-    BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, PASSIVE_OBSERVATION_CHECK, REPAIR_ACTIONS, ManualValidationError,
+    supply_matches, BARE_HANDS, HAZARDOUS_TARGET, INVASIVE_CHECK, MANIPULATION, PASSIVE_OBSERVATION_CHECK, REPAIR_ACTIONS, ManualValidationError,
     RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
     purchase_item, valid_store_type, validate_self_repair, validate_specifications,
 )
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_reference
 from app.chat_intent import reports_symptom
-from app.product_catalog import verified_item_store_types
+from app.product_catalog import RETAIL_TRADES, retail_trades, verified_item_store_types
 from app.repair_followup import SelectedOption
 from app.repair_schema import RepairResult
 from app.repair_safety import public_text
@@ -1179,6 +1179,14 @@ def process_diagnosis(
         assessment = "safety_uncertain"
         hazards = ["electrical"]
         seed["reason"] = "위험 징후가 있어 조명 사용을 중단하고 전기 안전 점검을 요청하세요."
+    elif (assessment == "clarify_diagnosis" and clarification and (unsafe_scope or unsafe_basis)
+          and not (lighting or grounded_safety_evidence or has_image or output.safety_evidence)
+          and observed_safety(facts.text) is None):
+        # Discard a model-proposed task. Only the already screened observation card can leave this branch.
+        seed["reason"] = "직접 작업하지 말고 이미 보신 상태만 알려 주세요."
+        seed["guide_key"] = None
+        safety_basis = seed["reason"]
+        information = "missing"
     elif (unsafe_scope or unsafe_basis) and not (lighting and clarification):
         assessment = "safety_uncertain"
         seed["reason"] = "제안된 작업 범위의 안전을 확인하지 못했습니다. 전문가 점검을 권장합니다."
@@ -1265,7 +1273,13 @@ def process_diagnosis(
             information = "missing"
             assessment = "expert_required"
             seed["problem_summary"] = "알려주신 내용만으로는 작업할 부위나 필요한 조치를 정하기 어렵습니다."
-            seed["reason"] = "현재 확인된 내용으로는 직접 해결할 수 있는 작업을 정하기 어려워 전문가 점검을 권장합니다."
+            seed["reason"] = ("직접 작업할 대상이나 방법이 확인되지 않았습니다." if not allowed_scope
+                              else "작업 전 확인할 조건이 명확하지 않습니다." if not preconditions
+                              else "관찰한 상태와 제안된 조치의 관련성을 확인하기 어렵습니다.")
+            if advice := facts.expert_context():
+                seed["reason"] = advice[0]
+            else:
+                seed["reason"] += " 점검을 통해 작업 범위를 먼저 확인해 주세요."
         elif has_replacement_scope:
             assessment = "self_replace"
 
@@ -1338,6 +1352,10 @@ def process_diagnosis(
         "allowed_scope": allowed_scope,
         "preconditions": preconditions,
         "scope_missing": scope_missing,
+        "scope_retry": bool(scope_missing and incomplete_scope and not (unconfirmed or unresolved)
+                            and output and output.information == "sufficient" and declared_risk == "low"
+                            and not (lighting or output.safety_evidence or unsafe_scope or unsafe_basis)),
+        "unsafe_proposal": bool(unsafe_scope or unsafe_basis),
         "lighting_flow": lighting_flow,
         "reviewed_only": bool(lighting and action == "self_repair"),
         "manual_required": action in MANUAL_ACTIONS and not (lighting and action == "expert_required"),
@@ -1390,6 +1408,11 @@ def _purchase_suggestions(
                 # A generic but unrelated retail trade can pass the text filter.
                 stores[item] = known
                 supplemented += 1
+            # Fill unused slots from the same retail taxonomy as Web. Never guess for unknown items.
+            if known and set(stores.get(item, ())).issubset(known):
+                labels = [RETAIL_TRADES[key].label for key in retail_trades(item)]
+                extra = [term for term in _search_terms(labels) if valid_store_type(term)]
+                stores[item] = list(dict.fromkeys([*stores.get(item, ()), *extra]))[:4]
     # Give actual parts priority over optional tools when the API's six slots fill up.
     suggestions = normalize_purchase_search([
         {"item": item, "store_types": stores[item]} for item in allowed if item in stores
@@ -1408,6 +1431,7 @@ def complete_diagnosis_report(
     *,
     clarification_answer: dict[str, str] | None = None,
     steps: list[ValidatedStep] | None = None,
+    reconcile_field: str | None = None,
     analysis_id: UUID | None = None,
 ) -> dict[str, Any]:
     """검증된 안내만 기존 report에 합친다. 실패하면 호출자가 한 번 재생성할 수 있다."""
@@ -1492,8 +1516,19 @@ def complete_diagnosis_report(
     validate_specifications("\n".join(instructions), evidence)
 
     if isinstance(manual, SelfRepairManual):
+        if reconcile_field in {"tools", "parts"}:
+            # Only reconcile a targeted retry, never hide a safety or categorization error.
+            listed = fields[reconcile_field]
+            matched = supply_matches(reconcile_field, listed, fields["repair_steps"])
+            if (matched and matched != listed
+                    and not any(HAZARDOUS_TARGET.search(x) for x in [*manual.tools, *manual.parts])
+                    and not {compact(x) for x in manual.tools}.intersection(compact(x) for x in manual.parts)):
+                fields[reconcile_field] = matched
+                manual = manual.model_copy(update={reconcile_field: matched})
+                logger.info("A/S supply_reconciled analysis_id=%s field=%s kept=%d removed=%d",
+                            analysis_id, reconcile_field, len(matched), len(listed) - len(matched))
         validate_self_repair(manual, diagnosis["allowed_scope"], replacement=kind == "self_replace")
-        conditions = " ".join(diagnosis["preconditions"])
+        conditions = " / ".join(diagnosis["preconditions"])
         fields["repair_steps"] = [
             f"작업 가능 조건 확인: {conditions} 조건을 확인할 수 없으면 작업을 시작하지 마세요.",
             *(f"{step.title}: {step.detail}" for step in manual.repair_steps),
@@ -1547,8 +1582,8 @@ def build_repair_referral_report(
         "limitations": [*report["limitations"], "상세 작업은 현장 확인이 필요합니다."],
         "safe_checks": [] if restricted else [PASSIVE_OBSERVATION_CHECK],
         "professional_checks": report["professional_checks"] or [
-            f"전문가가 {report['issue_area']}에서 증상이 나타나는 지점과 손상 범위를 확인합니다.",
-            "원인에 따라 보수와 교체 중 적합한 방법을 정하고, 조치 후 정상 작동 여부를 확인합니다.",
+            f"{report['issue_area']} 관련 증상이 나타난 위치와 손상 범위를 확인합니다.",
+            "보수와 교체 중 적합한 방법을 정하고 조치 후 같은 증상이 남아 있는지 확인합니다.",
         ],
         "service_search": filter_service_search(normalize_search_terms(service_search)),
         "repair_steps": [], "stop_conditions": [], "repair_overview": [], "purchase_search": [],

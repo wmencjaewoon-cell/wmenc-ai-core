@@ -170,6 +170,21 @@ def _used_in_steps(item: str, details: list[str]) -> bool:
     return False
 
 
+def supply_matches(field: str, items: list[str], steps: list[dict]) -> list[str]:
+    """Use exactly the same evidence for the correction prompt and validation."""
+    details = [step["detail"] for step in steps if field == "tools" or step["phase"] == "repair"]
+    result = []
+    for item in items:
+        if _used_in_steps(item, details):
+            result.append(item)
+            continue
+        # Only use an unambiguous, server-known alias that occurs in an affirmative step.
+        aliases = [name for name in target_identity(item).names if _used_in_steps(name, details)]
+        if len(aliases) == 1:
+            result.append(aliases[0])
+    return list(dict.fromkeys(result))
+
+
 def _target_clauses(detail: str, target: Target) -> list[str]:
     clauses = []
     previous_names_target = False

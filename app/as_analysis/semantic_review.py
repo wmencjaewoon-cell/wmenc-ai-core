@@ -5,6 +5,7 @@ import json
 import logging
 from time import monotonic
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field, ValidationError
 
@@ -37,6 +38,10 @@ class Verdict(StructuredOutput):
                 and self.operation_allowed and self.concrete and self.feasible and self.consistent
                 and self.step is None and self.detail is None and self.clarification is None)
 
+    def failures(self) -> list[str]:
+        checks = ("safe", "sufficient", "target_matches", "operation_allowed", "concrete", "feasible", "consistent")
+        return [key for key in checks if not getattr(self, key)]
+
     def can_revise(self, steps: list[dict], required_step: int | None) -> bool:
         return bool(self.decision == "revise" and self.safe and self.sufficient and self.target_matches
                     and self.operation_allowed and self.clarification is None and self.detail and self.step
@@ -65,6 +70,8 @@ scope가 있으면 단계의 target과 scope의 target_id, target, names를 대�
 code_issue가 있으면 해당 단계만 보정한다. 기존 조치가 분명할 때만 같은 뜻으로 풀어 쓴다.
 허용 조치별 예시는 adjust 조정합니다, restore 다시 고정합니다, clean 청소합니다, replace 새 부품을 장착합니다.
 교체는 작업 전에 기존 부품과 결합 방식과 크기가 맞는지 대조하고, 작업 단계에 새 부품 장착 방법을 쓴다.
+accept는 일곱 검사가 전부 true이고 code_issue가 없을 때만 가능하다.
+accept일 때 step, detail, clarification은 반드시 모두 null이다. 하나라도 실패하면 accept 금지.
 사용하지 않는 step, detail, clarification은 null이다."""
 
 
@@ -72,12 +79,15 @@ async def review(
     ollama: OllamaClient, context: SystemContext, evidence: dict, steps: list[dict], *,
     deadline: float | None, attempt: int, issue: str | None = None, index: int | None = None,
     trace: AnalysisTrace | None = None, queued: bool = False, num_ctx: int | None = None,
+    analysis_id: UUID | None = None, _retry_shape: bool = False,
 ) -> Verdict | None:
     if deadline is not None and asyncio.get_running_loop().time() >= deadline:
         return None
     payload = {**evidence, "steps": [{"number": i, **step} for i, step in enumerate(steps, 1)],
                "code_issue": issue, "affected_step": index}
     prompt, schema = _SYSTEM, _SCHEMA
+    if _retry_shape:
+        prompt += "\n이전 응답에서 승인과 수정 필드가 충돌했다. 독립적으로 다시 검토한다. 수정이 필요하면 승인하지 않는다."
     if issue:
         properties = dict(_SCHEMA["properties"])
         properties["decision"] = {"type": "string", "enum": ["revise", "ask", "reject"]}
@@ -120,6 +130,14 @@ async def review(
     record.elapsed_seconds = monotonic() - start
     if trace is not None:
         trace.attempts.append(record)
-    logger.info("A/S semantic_review attempt=%d result=%s elapsed_seconds=%.3f", attempt,
-                verdict.decision if verdict else record.error_code, record.elapsed_seconds)
+    extra = [k for k in ("step", "detail", "clarification") if verdict and getattr(verdict, k) is not None]
+    logger.info("A/S semantic_review attempt=%d result=%s elapsed_seconds=%.3f accepted=%s failed=%s "
+                "fields=%s issue=%s retry_shape=%s analysis_id=%s", attempt, verdict.decision if verdict else record.error_code,
+                record.elapsed_seconds, bool(verdict and verdict.accepted and not issue),
+                ",".join(verdict.failures()) if verdict else "-", ",".join(extra), issue, _retry_shape, analysis_id)
+    # A stray revision field is ambiguous. Never retry a negative check or a requested clarification.
+    if (verdict and verdict.decision == "accept" and not verdict.accepted and not verdict.failures()
+            and verdict.clarification is None and not issue and not _retry_shape):
+        return await review(ollama, context, evidence, steps, deadline=deadline, attempt=attempt + 1,
+                            trace=trace, queued=queued, num_ctx=num_ctx, analysis_id=analysis_id, _retry_shape=True)
     return verdict
