@@ -23,6 +23,7 @@ from app.as_analysis.repair_validation import (
     purchase_item, valid_store_type, validate_self_repair, validate_specifications,
 )
 from app.as_analysis.decision import service_choices
+from app.as_analysis.recovery import blocked_answer
 from app.as_analysis.work_scope import SURFACE_CONDITION, SURFACE_STOP, assess_work, surface_violation
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_identity, target_reference
@@ -1192,6 +1193,10 @@ def process_diagnosis(
     elif declared_risk == "high":
         assessment = "safety_uncertain"
         seed["reason"] = "위험도가 높아 직접 작업하지 마세요. " + safety_basis
+    elif blocked_answer((*prior[1::2], answer.get("label", ""))) and not lighting:
+        assessment = "safety_uncertain"
+        clarification = None
+        seed["reason"] = "알려주신 작업 조건에서는 직접 수리를 진행하기 어렵습니다. 전문가에게 점검을 요청해 주세요."
     elif lighting and lighting.warning:
         assessment = "safety_uncertain"
         hazards = ["electrical"]

@@ -11,7 +11,10 @@ from app.as_analysis import semantic_review
 from app.as_analysis.work_scope import (
     SURFACE_CONDITION, SURFACE_STOP, assess_work, exposed, review_scope, surface_violation,
 )
-from app.as_analysis.decision import checked_focus, focus_schema, service_choices
+from app.as_analysis.decision import focus_schema, service_choices
+from app.as_analysis.recovery import (
+    ANCHOR_PROMPT, anchored_schema, blocked_answer, decode_focus, focus_failure, observation_card, surface_anchor,
+)
 from app.as_analysis.analysis_schema import Operation
 from app.as_analysis.clarification import (
     HOUSEHOLD_FIXTURE, Observations, active_repair_turns, distinct_details, distinct_options, generic_question, insufficient,
@@ -293,6 +296,12 @@ async def complete_repair(
     evidence: str, excerpts: dict[int, str],
 ) -> RepairCompletion:
     model = ollama.settings.ollama_model
+    if not context.hazards and blocked_answer(context.answers[1::2]):
+        result = RepairResult(issue_area="작업 조건", problem_summary="직접 작업 조건이 맞지 않습니다.",
+                              risk_level="unknown", difficulty="unknown", recommended_action="complex",
+                              stop_conditions=["직접 작업을 진행하지 마세요."],
+                              professional_checks=["전문가에게 작업 가능 범위와 손상 상태를 확인해 달라고 요청하세요."])
+        return RepairCompletion(model, "observed_limit", result, _render_answer(result, "", {}))
     if not context.hazards and exposed(context.facts.text):
         result = RepairResult(issue_area="작업 위치", problem_summary="추락 위험이 있는 작업입니다.",
                               risk_level="high", difficulty="unknown", recommended_action="complex",
@@ -341,11 +350,36 @@ async def complete_repair(
         result.validation_failure_codes.append(error.detail.code)
     else:
         known = " ".join(context.observations or [context.latest_report])
+        anchor = None
+        if (draft.guide and context.request_guide and not (context.hazards or result.hazards)
+                and draft.risk_level == "low" and draft.information == "sufficient"
+                and result.validation_failure_codes in (["scope_subject_missing"], ["scope_unapproved_target"])
+                and not surface_violation(draft.decision, draft.guide.steps, notes=draft.stop_conditions)):
+            anchor = surface_anchor(draft.decision, context.facts, draft.guide.target, draft.guide.operation)
+        if anchor:
+            outcome = "unconfirmed"
+            try:
+                async with asyncio.timeout_at(deadline):
+                    name, stop, fresh = await _generate_draft(
+                        ollama, context, evidence, correction="scope_redraft", anchor=(anchor, draft.guide.operation))
+                revised = _validate_repair(fresh, context, search, images, excerpts)
+                if (revised.hazards or revised.clarification or fresh.risk_level == "high" or (
+                        revised.procedure_status == "validated" and stop == "stop"
+                        and fresh.purpose == draft.purpose and fresh.information == "sufficient"
+                        and fresh.decision and fresh.decision.subject_quote == anchor
+                        and fresh.decision.boundary == "surface" and fresh.decision.access == "conditional"
+                        and fresh.guide and fresh.guide.target == anchor
+                        and fresh.guide.operation == draft.guide.operation)):
+                    model, reason, draft, result = name, stop, fresh, revised
+                    outcome = result.recommended_action
+            except (ApiError, ValueError, TimeoutError) as exc:
+                outcome = focus_failure(exc)
+            logger.info("chat_scope_redraft result=%s", outcome)
         retry_allowed = (not context.selection and context.question.intent == "repair") or (
             context.selection and context.facts.part_replacement_confirmed and context.request_guide
             and result.validation_failure_codes == ["unconfirmed_detail"]
         )
-        if (retry_allowed and not context.needs_hinge_details and draft.recommended_action == "self_repair"
+        if (not anchor and retry_allowed and not context.needs_hinge_details and draft.recommended_action == "self_repair"
                 and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex"
                 and result.validation_failure_codes and not _PATCH_ISSUES.intersection(result.validation_failure_codes)
                 and (not draft.guide or eligible_scope(draft.guide, known))
@@ -381,7 +415,11 @@ async def complete_repair(
         generic_question({"question": current.question})
         or (draft.clarification and draft.clarification.question == current.question)
     ))
-    if draft and (scope_gap or review_card) and not result.hazards and result.risk_level != "high":
+    missing_card = bool(draft and draft.decision and draft.purpose and not current
+                        and draft.recommended_action == "needs_more_info" and not result.repair_steps
+                        and not result.validation_failure_codes and len(context.answers) < 6
+                        and not (context.selection and context.selection.value == "unknown"))
+    if draft and (scope_gap or review_card or missing_card) and not result.hazards and result.risk_level != "high":
         refined = None
         veto = False
         try:
@@ -392,7 +430,7 @@ async def complete_repair(
                     system_prompt=FOCUS, output_format=focus_schema(ClarificationDraft),
                     num_predict=440, think=False, system_context=context.system_context)
             if reply.done_reason == "stop":
-                reviewed = checked_focus(json.loads(reply.message.content))
+                reviewed = decode_focus(json.loads(reply.message.content), channel="chat")
                 veto = reviewed is None
                 if veto:
                     raise ValueError("no_new_observation")
@@ -402,15 +440,26 @@ async def complete_repair(
                         and focused_card_ok(checked.question, [o.model_dump() for o in checked.options],
                                             context.answers[::2], context.answers[1::2])):
                     refined = checked
-        except (ApiError, ValueError, TimeoutError):
-            logger.info("chat_focused_question_unavailable")
+        except (ApiError, ValueError, TimeoutError) as exc:
+            if not veto:
+                logger.info("chat_focused_question_unavailable reason=%s", focus_failure(exc))
         # Retain a previously validated, specific observation if the model timed out.
         if not veto and not refined and current and focused_card_ok(
             current.question, [o.model_dump() for o in current.options], context.answers[::2], context.answers[1::2]
         ):
             refined = current
+        if not refined and len(context.answers) < 6 and not (context.selection and context.selection.value == "unknown"):
+            backup = observation_card(draft.decision, draft.purpose, context.facts, context.answers,
+                                      safety=draft.risk_level == "unknown", rejected=current.question if current else "")
+            if backup:
+                checked = _clarification(ClarificationDraft.model_validate(backup), context)
+                if (checked and checked.question == backup["question"] and focused_card_ok(
+                        checked.question, [o.model_dump() for o in checked.options],
+                        context.answers[::2], context.answers[1::2])):
+                    refined = checked
+                    logger.info("chat_focus_result source=observation")
         result.clarification = refined
-        if refined and scope_gap:
+        if refined and (scope_gap or missing_card):
             result.recommended_action = "needs_more_info"
             result.difficulty = "unknown"
             result.procedure_status = None
@@ -488,7 +537,10 @@ async def _review_chat(
                 card = ClarificationDraft.model_validate(verdict.clarification.model_dump()) if verdict.clarification else None
             except ValidationError:
                 card = None
+            independent = card and focused_card_ok(
+                card.question, [o.model_dump() for o in card.options], context.answers[::2], context.answers[1::2])
             pending = draft.model_copy(update={"recommended_action": "needs_more_info", "information": "missing",
+                                               "decision": None if independent else draft.decision,
                                                "clarification": card, "guide": None, "stop_conditions": []})
             return _validate_repair(pending, context, search, images, excerpts)
         if attempt == 1 and issue == "procedure_stop_missing":
@@ -529,6 +581,7 @@ async def _review_chat(
 
 async def _generate_draft(
     ollama: OllamaClient, context: RepairContext, evidence: str, *, correction: str | None = None,
+    anchor: tuple[str, str] | None = None,
 ) -> tuple[str, str | None, RepairDraft]:
     prompt = REPAIR_SYSTEM_PROMPT if context.request_guide else ASSESSMENT_SYSTEM_PROMPT
     if context.request_guide and context.facts.part_replacement_confirmed:
@@ -553,9 +606,13 @@ async def _generate_draft(
             prompt += " 위험 작업을 빼면 안전한 해결 방법이 없는 경우 직접 작업을 안내하지 마세요."
         if correction == "procedure_water_supply_sequence":
             prompt += " 급수 차단과 물이 멎은 상태를 먼저 확인하고 조립을 마친 뒤에만 재급수와 누수 확인을 안내하세요."
+    schema = _RETRY_SCHEMA if correction else _response_schema(context)
+    if anchor:
+        prompt += ANCHOR_PROMPT
+        schema = anchored_schema(schema, *anchor)
     response = await ollama.structured(
         _repair_messages(context, evidence), system_prompt=prompt, temperature=0.15 if correction else 0.0,
-        repeat_penalty=1.13, output_format=_RETRY_SCHEMA if correction else _response_schema(context),
+        repeat_penalty=1.13, output_format=schema,
         num_predict=num_predict, think=False, system_context=context.system_context,
     )
     reason = response.done_reason if response.done_reason in {"stop", "length", "max_tokens"} else "other"

@@ -10,7 +10,7 @@ from uuid import UUID
 
 from app.as_analysis import semantic_review
 from app.as_analysis.analysis_schema import Clarification
-from app.as_analysis.clarification import focus_context, focused_card_ok, generic_question, repeats_answer
+from app.as_analysis.clarification import Observations, focus_context, focused_card_ok, generic_question, repeats_answer
 from app.as_analysis.analysis_schema import (
     MANUAL_ADAPTERS, MANUAL_MODELS, MAX_VISUAL_INPUTS, DiagnosisOutput, get_manual_kind, manual_response_schema,
 )
@@ -30,7 +30,10 @@ from app.as_analysis.report import (
 )
 from app.as_analysis.procedures import add_step_notes, request_procedure
 from app.as_analysis.reviewed_guides import ReviewedGuides, validate_guide_notes
-from app.as_analysis.decision import checked_focus, focus_schema
+from app.as_analysis.decision import focus_schema
+from app.as_analysis.recovery import (
+    ANCHOR_PROMPT, anchored_schema, blocked_answer, decode_focus, focus_failure, observation_card, surface_anchor,
+)
 from app.as_analysis.work_scope import review_scope
 from app.as_analysis.rules import diagnosis_service_terms, observed_safety
 from app.as_analysis.targets import approved_targets, target_identity
@@ -225,7 +228,47 @@ class AnalysisPipeline:
                         analysis_id, diagnosis["scope_missing"], diagnosis["unsafe_proposal"],
                         len(initial.get("allowed_scope") or []), len(initial.get("preconditions") or []),
                         len(report["possible_causes"]), diagnosis["scope_gap"])
-        if (diagnosis["review_name"] and clarification_answer and clarification_answer.get("value") != "unknown"
+        answers = (*prior[1::2], (clarification_answer or {}).get("label", ""))
+        limited = blocked_answer(answers)
+        anchor = None
+        if (not (has_image or limited or report["hazards"] or report["safety_uncertain"]
+                 or diagnosis["unsafe_proposal"] or diagnosis["lighting_flow"] or initial.get("safety_evidence"))
+                and diagnosis["model_assessment"] == "self_repair"
+                and (diagnosis["scope_missing"] or diagnosis["scope_gap"] == "target_unmatched")
+                and not initial.get("clarification") and not diagnosis["scope_retry"]
+                and initial.get("risk_level") == "low" and initial.get("information") == "sufficient"
+                and len(initial.get("allowed_scope") or []) == 1
+                and (clarification_answer or {}).get("value") != "unknown"):
+            item = initial["allowed_scope"][0]
+            anchor = surface_anchor(diagnosis["decision"], Observations("\n".join((original_description, *answers))),
+                                    item["target"], item["operation"])
+        if anchor:
+            outcome = "unconfirmed"
+            try:
+                async with asyncio.timeout_at(manual_deadline):
+                    fresh = await self._generate(
+                        build_diagnosis_prompt(description, False, clarification_answer, prior_answers=prior),
+                        system=DIAGNOSIS_SYSTEM_PROMPT + ANCHOR_PROMPT,
+                        schema=anchored_schema(_DIAGNOSIS_SCHEMA, anchor, item["operation"]),
+                        tokens=1536, queued=queued, num_ctx=num_ctx, analysis_id=analysis_id,
+                        stage="scope_redraft", attempt=1, trace=trace, system_context=system_context)
+                checked = process_diagnosis(fresh, description, False, clarification_answer=clarification_answer,
+                                            selection=selection)
+                result = checked["report"]
+                limits = checked["decision"]
+                if (result["recommended_action"] != "self_repair" or (
+                        checked["assessment"] == checked["model_assessment"] == "self_repair"
+                        and checked["information"] == "sufficient" and checked["purpose"] == diagnosis["purpose"]
+                        and limits and limits.subject_quote == anchor and limits.boundary == "surface"
+                        and limits.access == "conditional" and result["risk_level"] == "low"
+                        and checked["allowed_scope"] == [{"target": anchor, "operation": item["operation"]}]
+                        and not (result["hazards"] or result["safety_uncertain"] or checked["unsafe_proposal"]))):
+                    initial, raw_diagnosis, diagnosis, report = parse_json(fresh), fresh, checked, result
+                    outcome = result["recommended_action"]
+            except (ApiError, ValueError, TimeoutError) as exc:
+                outcome = focus_failure(exc)
+            logger.info("A/S scope_redraft analysis_id=%s result=%s", analysis_id, outcome)
+        if (not anchor and not limited and diagnosis["review_name"] and clarification_answer and clarification_answer.get("value") != "unknown"
                 and diagnosis["purpose"] and not report["safety_uncertain"] and not report["hazards"]):
             # Never regenerate the operation or preconditions. Only the original user text can supply a name.
             source_scope = initial["allowed_scope"][0]
@@ -255,7 +298,7 @@ class AnalysisPipeline:
             except (ApiError, ValueError, TimeoutError):
                 outcome = "unavailable"
             logger.info("A/S target_review analysis_id=%s result=%s", analysis_id, outcome)
-        if (diagnosis["scope_retry"] and len(prior) >= 4 and not has_image and clarification_answer
+        if (not anchor and not limited and diagnosis["scope_retry"] and len(prior) >= 4 and not has_image and clarification_answer
                 and clarification_answer.get("value") != "unknown" and not report["hazards"]
                 and not report["safety_uncertain"] and diagnosis["purpose"]):
             # One attempt to repair an incomplete low-risk proposal, with no new facts or extra user turn.
@@ -286,7 +329,10 @@ class AnalysisPipeline:
         check = (diagnosis["assessment"] == "clarify_diagnosis" and card_in and
                  (generic_question(card_in) or card_in["question"] ==
                   (initial.get("clarification") or {}).get("question", "").strip()))
-        safety_gap = (diagnosis["model_assessment"] == diagnosis["assessment"] == "safety_uncertain"
+        safety_gap = (diagnosis["model_assessment"] in {"safety_uncertain", "clarify_safety"}
+                      and (diagnosis["assessment"] == "safety_uncertain"
+                           or (diagnosis["assessment"] == "expert_required" and diagnosis["decision"]
+                               and initial.get("information") == "missing" and not diagnosis["unsafe_proposal"]))
                       and not initial.get("safety_evidence") and not initial.get("clarification")
                       and initial.get("risk_level") != "high" and not has_image)
         observation_gap = (diagnosis["model_assessment"] == "clarify_diagnosis" and not card_in
@@ -294,7 +340,7 @@ class AnalysisPipeline:
                            and diagnosis["assessment"] in {"expert_required", "safety_uncertain"} and not has_image)
         if (
             (check or diagnosis["scope_missing"] or safety_gap or observation_gap)
-            and diagnosis["purpose"] is not None
+            and not limited and diagnosis["purpose"] is not None
             and len(prior) < 4
             and (clarification_answer or {}).get("value") != "unknown"
             and not diagnosis["lighting_flow"]
@@ -323,54 +369,62 @@ class AnalysisPipeline:
                         system_context=system_context,
                     )
 
-                reviewed = checked_focus(json.loads(raw))
+                reviewed = decode_focus(json.loads(raw), channel="market", analysis_id=analysis_id)
                 veto = reviewed is None
-                if veto:
-                    raise ValueError("no_new_observation")
-                card = Clarification.model_validate(reviewed).model_dump()
+            except (ApiError, ValueError, TimeoutError) as exc:
+                logger.info("A/S focused_question_unavailable analysis_id=%s reason=%s",
+                            analysis_id, focus_failure(exc))
+                reviewed = None
 
-                data = {
-                    **initial,
-                    "decision": None,  # the replacement was independently checked above
-                    "clarification": card,
-                    "information": "missing",
-                }
-
-                checked = process_diagnosis(
-                    json.dumps(data),
-                    description,
-                    has_image,
-                    clarification_answer=clarification_answer,
-                    selection=selection,
-                )
-
+            def validate_observation(proposal):
+                card = Clarification.model_validate(proposal).model_dump()
+                data = {**initial, "decision": None, "clarification": card, "information": "missing"}
+                checked = process_diagnosis(json.dumps(data), description, has_image,
+                                            clarification_answer=clarification_answer, selection=selection)
                 new = checked["report"]["clarification"]
+                if (checked["assessment"] == ("clarify_safety" if safety_gap else "clarify_diagnosis")
+                        and checked["report"]["recommended_action"] == "needs_more_info"
+                        and new and new["question"] == card["question"].strip()
+                        and focused_card_ok(new["question"], new["options"], history[::2], history[1::2])):
+                    return checked
 
-                if (
-                    checked["assessment"] == ("clarify_safety" if safety_gap else "clarify_diagnosis")
-                    and new
-                    and new["question"] == card["question"].strip()
-                    and focused_card_ok(new["question"], new["options"], history[::2], history[1::2])
-                ):
+            keep = check and not veto and focused_card_ok(
+                card_in["question"], card_in["options"], history[::2], history[1::2])
+            for source in ("model", "observation"):
+                if source == "observation":
+                    if keep or has_image or diagnosis["unsafe_proposal"] or initial.get("safety_evidence"):
+                        break
+                    reviewed = observation_card(
+                        diagnosis["decision"], diagnosis["purpose"],
+                        Observations("\n".join((original_description, *answers)), history[::2]), history,
+                        safety=safety_gap, rejected=(card_in or {}).get("question", ""))
+                if not reviewed:
+                    continue
+                try:
+                    checked = validate_observation(reviewed)
+                except ValueError as exc:
+                    logger.info("A/S focus_invalid analysis_id=%s reason=%s", analysis_id, focus_failure(exc))
+                    continue
+                if checked:
+                    if source == "observation":
+                        checked["report"]["reason"] = (
+                            "이미 보신 상태를 기준으로 답해 주세요. 새로 조작할 필요는 없습니다. "
+                            "확인하기 어렵다면 ‘정확히 모르겠어요’를 선택해 주세요.")
                     diagnosis, report = checked, checked["report"]
                     accepted = True
+                    break
+            logger.info("A/S focus_result analysis_id=%s source=%s safety=%s", analysis_id,
+                        source if accepted else "retained" if keep else "none", safety_gap)
 
-            except (ApiError, ValueError, TimeoutError):
-                logger.info(
-                    "A/S focused_question_unavailable analysis_id=%s",
-                    analysis_id,
-                )
-
-            if (check and not accepted and (veto or not focused_card_ok(
-                card_in["question"], card_in["options"], history[::2], history[1::2]
-            ))):
+            if check and not accepted and not keep:
                 logger.info("A/S focused_question_rejected analysis_id=%s", analysis_id)
                 if trace is not None:
                     trace.information = "missing"
                     trace.diagnosis_type = "clarify_diagnosis"
                     trace.model_assessment = diagnosis["model_assessment"]
                     trace.validation_failure_codes.append("focused_question_rejected")
-                report.update(clarification=None, follow_up_questions=[])
+                report.update(clarification=None, follow_up_questions=[],
+                              reason="다음 조치를 정할 수 있는 추가 질문을 확인하지 못했습니다. 이미 보신 위치와 상태를 알려 주세요.")
                 return build_repair_referral_report(
                     diagnosis, diagnosis_service_terms(description, clarification_answer, []), missing=True)
         if clarification_answer is not None:
@@ -657,7 +711,18 @@ class AnalysisPipeline:
                             break
 
                         if card:
+                            try:
+                                card = Clarification.model_validate(card).model_dump()
+                            except ValueError:
+                                card = None
+                        if card:
                             original = parse_json(raw_diagnosis)
+                            # A later reviewer is asking a different question. Its answer
+                            # cannot authorize work. Recheck the new card independently.
+                            if original.get("decision") and focused_card_ok(
+                                    card["question"], card["options"],
+                                    (*prior[::2], (clarification_answer or {}).get("question", "")), answers):
+                                original["decision"] = None
                             original["clarification"] = card
                             original["information"] = "missing"
                             followup = process_diagnosis(
