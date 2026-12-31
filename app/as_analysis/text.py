@@ -8,6 +8,7 @@ from typing import get_args
 from pydantic import ValidationError
 
 from app.as_analysis import semantic_review
+from app.as_analysis.request_scope import goal_hint, unrelated_observation
 from app.as_analysis.work_scope import (
     SURFACE_CONDITION, SURFACE_STOP, assess_work, exposed, review_scope, surface_violation,
 )
@@ -423,7 +424,8 @@ async def complete_repair(
         refined = None
         veto = False
         try:
-            payload = focus_context(context.latest_report, draft.purpose, context.observations, context.answers)
+            payload = focus_context(context.latest_report, draft.purpose, context.observations, context.answers,
+                                    safety=draft.risk_level == "unknown")
             async with asyncio.timeout_at(deadline):
                 reply = await ollama.structured(
                     ChatRequest(messages=[ChatMessage(role="user", content=json.dumps(payload, ensure_ascii=False))]),
@@ -435,6 +437,11 @@ async def complete_repair(
                 if veto:
                     raise ValueError("no_new_observation")
                 candidate = ClarificationDraft.model_validate(reviewed)
+                if reason := unrelated_observation(context.latest_report, candidate.model_dump(),
+                                                    safety=draft.risk_level == "unknown", facts=context.facts.text):
+                    veto = True
+                    logger.info("chat_focus_invalid reason=%s", reason)
+                    raise ValueError("off_goal")
                 checked = _clarification(candidate, context)
                 if (checked and checked.question == candidate.question
                         and focused_card_ok(checked.question, [o.model_dump() for o in checked.options],
@@ -450,7 +457,8 @@ async def complete_repair(
             refined = current
         if not refined and len(context.answers) < 6 and not (context.selection and context.selection.value == "unknown"):
             backup = observation_card(draft.decision, draft.purpose, context.facts, context.answers,
-                                      safety=draft.risk_level == "unknown", rejected=current.question if current else "")
+                                      safety=draft.risk_level == "unknown", rejected=current.question if current else "",
+                                      request=context.latest_report)
             if backup:
                 checked = _clarification(ClarificationDraft.model_validate(backup), context)
                 if (checked and checked.question == backup["question"] and focused_card_ok(
@@ -639,6 +647,8 @@ def _repair_messages(context: RepairContext, evidence: str) -> ChatRequest:
         "location_already_reported": bool(_STATED_LOCATION.search(known.text)),
         "timing_already_reported": bool(_STATED_TIME.search(known.text)),
     }
+    if hint := goal_hint(context.latest_report, context.answers):
+        facts["requested_action"] = hint
     topic = known.text
     if context.request_guide and (names := known.reported_components):
         facts["reported_components"] = names
@@ -797,6 +807,8 @@ def _clarification(draft: ClarificationDraft | None, context: RepairContext) -> 
     fallback = facts.next_card(general=insufficient(context.latest_report) or draft is None)
     suggestion = ClarificationDraft.model_validate(fallback) if fallback else None
     for candidate in (draft, suggestion):
+        if candidate and unrelated_observation(context.latest_report, candidate.model_dump(), safety=False, facts=known):
+            continue
         if not candidate or not public_text(candidate.question, passive=True) or not facts.accepts_question(candidate.question):
             continue
         if (_LOCATION_QUESTION.search(candidate.question) and stated_location) or (_TIME_QUESTION.search(candidate.question) and stated_time):
@@ -932,7 +944,7 @@ def _validate_repair(
         ]
         verdict = assess_work(facts.text, [{"target": guide.target, "operation": guide.operation}],
                               risk=draft.risk_level, information=draft.information, hazards=bool(hazards),
-                              decision=draft.decision, unknown=unknown)
+                              decision=draft.decision, unknown=unknown, request=context.latest_report)
         failure = verdict.code or (guide_validation_error(guide, known, stop_conditions)
                                    if context.request_guide else "procedure_scope_unconfirmed")
         if not failure and surface_violation(draft.decision, guide.steps, notes=stop_conditions):

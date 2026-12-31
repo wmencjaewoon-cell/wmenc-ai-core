@@ -5,6 +5,7 @@ import json
 from app.as_analysis.clarification import Observations
 from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.rules import detect_domain
+from app.as_analysis.request_scope import goal_hint
 from app.as_analysis.targets import target_identity
 from app.repair_prompt import DECISION_GUIDANCE
 
@@ -140,6 +141,8 @@ def build_diagnosis_prompt(
         [description, *prior_answers[1::2], (clarification_answer or {}).get("label", "")]
     )), prior_answers[::2])
     instructions = [facts.guidance] if facts.guidance else []
+    if hint := goal_hint(description, prior_answers or clarification_answer):
+        instructions.append(hint)
     if facts.part_replacement_confirmed:
         instructions.append("확인된 교체 방식과 위험 근거를 대조한다. 실제 위험이 없고 외부 부품을 직접 "
                             "교체할 수 있으면 assessment=self_replace다. safety_basis와 판정이 모순되지 않게 한다.")

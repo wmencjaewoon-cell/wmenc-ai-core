@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from app.as_analysis.targets import compact, target_identity
+from app.as_analysis.request_scope import requested_goal, tool_ownership
 from app.work_guidance import observed_text
 
 if TYPE_CHECKING:
@@ -114,13 +115,15 @@ class Assessment:
 
 
 def assess_work(facts: str, scope: list[dict], *, risk: str | None, information: str | None,
-                hazards: bool, decision: Decision | None, unknown: bool = False) -> Assessment:
+                hazards: bool, decision: Decision | None, unknown: bool = False, request: str = "") -> Assessment:
     """Only a candidate can reach independent procedure checks. Never authorize work here."""
     facts = facts.replace("이전 선택:", "")
     if hazards or risk not in {None, "low"} or invasive(observed_text(facts)) or _NO_ACCESS.search(compact(facts)):
         return Assessment("professional", "unsafe_environment")
     if unknown:
         return Assessment("professional", "scope_unconfirmed")
+    if requested_goal(request) == "local_repair" and any(p["operation"] == "replace" for p in scope):
+        return Assessment("clarify", "scope_observation_missing")
     if decision:
         if risk != "low" or information != "sufficient":
             return Assessment("clarify", "scope_observation_missing")
@@ -132,7 +135,7 @@ def assess_work(facts: str, scope: list[dict], *, risk: str | None, information:
             return Assessment("clarify", "scope_observation_missing")
         if decision.access == "observed":
             quote = compact(decision.access_quote)
-            if (len(quote) < 3 or quote == compact(decision.subject_quote)
+            if (len(quote) < 3 or tool_ownership(quote) or quote == compact(decision.subject_quote)
                     or not any(quote in compact(line) for line in facts.splitlines())):
                 return Assessment("clarify", "scope_evidence_missing")
         # A quote about a second object in the same message proves nothing

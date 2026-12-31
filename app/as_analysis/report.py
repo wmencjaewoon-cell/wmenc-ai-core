@@ -24,6 +24,7 @@ from app.as_analysis.repair_validation import (
 )
 from app.as_analysis.decision import service_choices
 from app.as_analysis.recovery import blocked_answer
+from app.as_analysis.request_scope import unrelated_observation
 from app.as_analysis.work_scope import SURFACE_CONDITION, SURFACE_STOP, assess_work, surface_violation
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_identity, target_reference
@@ -1106,7 +1107,7 @@ def process_diagnosis(
     }
     work = assess_work(facts.text, allowed_scope, risk=declared_risk, information=information,
                        hazards=bool(hazards or emergency), decision=output.decision if output else None,
-                       unknown=answer.get("value") == "unknown" and not has_image)
+                       unknown=answer.get("value") == "unknown" and not has_image, request=description)
     if (proposed_diy and work.route == "candidate" and output and output.decision
             and output.decision.access == "conditional"):
         preconditions = [SURFACE_CONDITION, SURFACE_STOP, *preconditions]
@@ -1119,6 +1120,10 @@ def process_diagnosis(
     if (output and not final_answer and not (hazards or emergency or declared_risk == "high")
             and (not grounded_safety_evidence or scope_only)):
         card = _safe_clarification(seed.get("clarification"), safety_question=assessment in {"clarify_safety", "safety_uncertain"})
+        if (card and not (grounded_safety_evidence or lighting_subject(description)) and
+                unrelated_observation(description, card, safety=assessment in {"clarify_safety", "safety_uncertain"},
+                                      facts=facts.text)):
+            card = None
         if (card and output.decision and assessment not in {"clarify_safety", "safety_uncertain"}
                 and not output.decision.question_check.useful):
             card = None

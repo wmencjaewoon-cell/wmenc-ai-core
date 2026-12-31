@@ -31,6 +31,7 @@ from app.as_analysis.report import (
 from app.as_analysis.procedures import add_step_notes, request_procedure
 from app.as_analysis.reviewed_guides import ReviewedGuides, validate_guide_notes
 from app.as_analysis.decision import focus_schema
+from app.as_analysis.request_scope import requested_goal, unrelated_observation
 from app.as_analysis.recovery import (
     ANCHOR_PROMPT, anchored_schema, blocked_answer, decode_focus, focus_failure, observation_card, surface_anchor,
 )
@@ -329,11 +330,23 @@ class AnalysisPipeline:
         check = (diagnosis["assessment"] == "clarify_diagnosis" and card_in and
                  (generic_question(card_in) or card_in["question"] ==
                   (initial.get("clarification") or {}).get("question", "").strip()))
-        safety_gap = (diagnosis["model_assessment"] in {"safety_uncertain", "clarify_safety"}
+        is_safety = diagnosis["model_assessment"] in {"safety_uncertain", "clarify_safety"}
+        focus_facts = "\n".join((original_description, *answers))
+        original_card = initial.get("clarification")
+        off_goal = (unrelated_observation(original_description, original_card, safety=is_safety, facts=focus_facts)
+                    if isinstance(original_card, dict) and diagnosis["model_assessment"] != "invalid" else None)
+        if is_safety:
+            limits = diagnosis.get("decision")
+            logger.info("A/S safety_review analysis_id=%s goal=%s answers=%d evidence=%d boundary=%s access=%s "
+                        "unsafe_proposal=%s question_issue=%s", analysis_id, requested_goal(original_description),
+                        sum(bool(label) for label in answers), len(initial.get("safety_evidence") or []),
+                        limits.boundary if limits else "unknown", limits.access if limits else "unknown",
+                        diagnosis["unsafe_proposal"], off_goal or "none")
+        safety_gap = (is_safety
                       and (diagnosis["assessment"] == "safety_uncertain"
                            or (diagnosis["assessment"] == "expert_required" and diagnosis["decision"]
                                and initial.get("information") == "missing" and not diagnosis["unsafe_proposal"]))
-                      and not initial.get("safety_evidence") and not initial.get("clarification")
+                      and not initial.get("safety_evidence") and (not original_card or (bool(off_goal) and not card_in))
                       and initial.get("risk_level") != "high" and not has_image)
         observation_gap = (diagnosis["model_assessment"] == "clarify_diagnosis" and not card_in
                            and not initial.get("safety_evidence") and initial.get("risk_level") != "high"
@@ -378,6 +391,9 @@ class AnalysisPipeline:
 
             def validate_observation(proposal):
                 card = Clarification.model_validate(proposal).model_dump()
+                if reason := unrelated_observation(original_description, card, safety=bool(safety_gap), facts=focus_facts):
+                    logger.info("A/S focus_invalid analysis_id=%s reason=%s", analysis_id, reason)
+                    return None
                 data = {**initial, "decision": None, "clarification": card, "information": "missing"}
                 checked = process_diagnosis(json.dumps(data), description, has_image,
                                             clarification_answer=clarification_answer, selection=selection)
@@ -397,7 +413,7 @@ class AnalysisPipeline:
                     reviewed = observation_card(
                         diagnosis["decision"], diagnosis["purpose"],
                         Observations("\n".join((original_description, *answers)), history[::2]), history,
-                        safety=safety_gap, rejected=(card_in or {}).get("question", ""))
+                        safety=bool(safety_gap), rejected=(card_in or {}).get("question", ""), request=original_description)
                 if not reviewed:
                     continue
                 try:

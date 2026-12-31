@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from app.as_analysis.clarification import Observations, focused_card_ok, repeated_question
 from app.as_analysis.decision import Decision, QuestionCheck, checked_focus
 from app.as_analysis.targets import compact
+from app.as_analysis.request_scope import access_known, requested_goal
 from app.as_analysis.work_scope import grounded_target, inaccessible, invasive
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ _CONDITION = (
 
 
 def observation_card(decision: Decision | None, purpose: str | None, facts: Observations,
-                     history: tuple[str, ...], *, safety: bool, rejected: str = "") -> dict | None:
+                     history: tuple[str, ...], *, safety: bool, rejected: str = "", request: str = "") -> dict | None:
     if (not decision or decision.access == "unsafe" or decision.boundary == "professional"
             or purpose not in {"diagnose", "replace", "install", "maintain", "clean", "use"}
             or not grounded_target(decision.subject_quote, facts.text)
@@ -60,7 +61,10 @@ def observation_card(decision: Decision | None, purpose: str | None, facts: Obse
             or any(q == card[0] for q in history[::2] for card in (_ACCESS, _SERVICE, _CONDITION))):
         return None
     # Never invent a fastener, diagnosis, component or material from a hypothesis.
-    if purpose == "replace" and decision.boundary != "surface":
+    goal = requested_goal(request or facts.text.partition("\n")[0])
+    if goal == "local_repair":
+        row = _CONDITION if access_known(facts.text) else _ACCESS
+    elif (purpose == "replace" or goal == "replacement") and decision.boundary != "surface":
         row = _SERVICE
     elif safety or decision.access == "unknown":
         row = _ACCESS
@@ -70,7 +74,8 @@ def observation_card(decision: Decision | None, purpose: str | None, facts: Obse
     if repeated_question(question, rejected) or not facts.accepts_question(question):
         return None
     known = compact(facts.text + " " + " ".join(history[::2]))
-    if row == _ACCESS and (decision.access == "observed" or re.search("손이?닿|접근가능", known)):
+    if row == _ACCESS and ((decision.access == "observed" and goal == "open")
+                           or re.search("손이?닿|접근가능", known)):
         return None
     if row == _SERVICE and re.search("사용자(?:가)?(?:직접)?교체|전문가만교체", known):
         return None

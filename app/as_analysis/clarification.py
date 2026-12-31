@@ -615,7 +615,12 @@ def focused_card_ok(
 
 def focus_context(description: str, purpose: str | None, observations: list[str],
                   history: tuple[str, ...], *, safety: bool = False) -> dict:
-    return {"description": description, "purpose": purpose, "observations": observations,
+    from app.as_analysis.request_scope import goal_hint, original_request, requested_goal
+    instruction = goal_hint(description, history)
+    if purpose == "replace" and requested_goal(description) == "local_repair":
+        purpose = "diagnose"
+    return {"description": original_request(description), "purpose": purpose, "observations": observations,
+            **({"requested_action": instruction} if instruction else {}),
             "avoid_questions": list(history[::2]), "previous_answers": list(history[1::2]),
             "answer": history[-1] if history else None, "safety_question": safety}
 
