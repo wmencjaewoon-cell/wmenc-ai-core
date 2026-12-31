@@ -23,7 +23,7 @@ from app.as_analysis.repair_validation import (
     purchase_item, valid_store_type, validate_self_repair, validate_specifications,
 )
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
-from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_reference
+from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_identity, target_reference
 from app.chat_intent import reports_symptom
 from app.product_catalog import RETAIL_TRADES, retail_trades, verified_item_store_types
 from app.repair_followup import SelectedOption
@@ -1061,11 +1061,12 @@ def process_diagnosis(
     facts = Observations("\n".join([description, *prior[1::2], answer.get("label", ""),
                                     *(seed.get("observations", []) if has_image else [])]),
                          (*prior[::2], answer["question"]) if answer.get("question") else ())
-    unconfirmed = any(not facts.compatible(item["target"]) or (
-        information is not None and not facts.names_target(item["target"])
-    ) for item in allowed_scope) or any(
-        not facts.supports_parts(condition) for condition in preconditions
-    )
+    conflicting_target = any(not facts.compatible(item["target"]) for item in allowed_scope)
+    unnamed_target = information is not None and any(not facts.names_target(item["target"]) for item in allowed_scope)
+    unsupported_condition = any(not facts.supports_parts(condition) for condition in preconditions)
+    unconfirmed = conflicting_target or unnamed_target or unsupported_condition
+    gap = ("target_conflict" if conflicting_target else "condition_unsupported" if unsupported_condition
+           else "target_unmatched" if unnamed_target else None)
     if output and not (emergency or hazards):
         if re.fullmatch(r"[a-z][a-z0-9_]+", output.issue_area):
             target = TARGET_BY_ID.get(output.issue_area)
@@ -1260,7 +1261,10 @@ def process_diagnosis(
     elif unconfirmed and assessment in {"self_repair", "self_replace"}:
         scope_missing = declared_risk == "low"
         assessment = "expert_required"
-        seed["reason"] = "대상 부품의 유무와 고정 방식을 확인할 수 없어 직접 분리하는 방법은 안내하기 어렵습니다."
+        seed["reason"] = ("말씀하신 부위와 수리할 부위가 같은 곳인지 확인되지 않았습니다. "
+                          "증상이 보인 위치와 주변 상태를 알려 주세요." if gap == "target_unmatched" else
+                          "말씀하신 상태에서 제안된 작업을 할 수 있는지 확인되지 않았습니다. "
+                          "전문가에게 해당 부위의 상태와 작업 범위를 확인해 주세요.")
     elif assessment in {"self_repair", "self_replace"}:
         if declared_risk in {"medium", "unknown"}:
             assessment = "safety_uncertain"
@@ -1352,6 +1356,14 @@ def process_diagnosis(
         "allowed_scope": allowed_scope,
         "preconditions": preconditions,
         "scope_missing": scope_missing,
+        "scope_gap": gap,
+        "review_name": bool(scope_missing and gap == "target_unmatched" and not (incomplete_scope or unresolved)
+                            and output and output.information == "sufficient" and len(output.allowed_scope) == 1
+                            and output.assessment == "self_repair" and output.allowed_scope[0].operation != "replace"
+                            and not any(compact(alias) in compact(facts.text)
+                                        for alias in target_identity(output.allowed_scope[0].target).names)
+                            and not (output.safety_evidence or unsafe_scope or unsafe_basis or lighting or has_image)
+                            and not (hazards or emergency or grounded_safety_evidence or final_answer)),
         "scope_retry": bool(scope_missing and incomplete_scope and not (unconfirmed or unresolved)
                             and output and output.information == "sufficient" and declared_risk == "low"
                             and not (lighting or output.safety_evidence or unsafe_scope or unsafe_basis)),

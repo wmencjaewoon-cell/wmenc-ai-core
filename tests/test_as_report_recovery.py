@@ -85,7 +85,7 @@ class ReportRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIn("철물점", result[0]["store_types"])
         self.assertLessEqual(len(result[0]["store_types"]), 4)
 
-    async def test_wallpaper_only_grounded_tools_and_materials_reach_shopping(self):
+    def wallpaper(self):
         raw = diagnosis(issue_area="벽지 이음새", problem_summary="벽지 이음새가 벌어졌어요.",
                         observations=[], guide_key=None, possible_causes=["가장자리 접착력이 약해졌을 수 있습니다."],
                         safety_basis="마른 표면의 좁은 외부 이음새만 다룹니다.", purpose="diagnose",
@@ -104,7 +104,11 @@ class ReportRecovery(unittest.IsolatedAsyncioTestCase):
                      detail="벽지 이음새에 작은 붓으로 벽지 접착제를 얇게 도포합니다. 가장자리를 맞춰 누릅니다."),
                 dict(phase="verify", target=None, title="마감 확인",
                      detail="제품에서 정한 건조 후 가장자리가 들뜨지 않았는지 확인합니다.")])
-        client = model(raw, manual, dict(status="ok", tools=tools), review_verdict())
+        return raw, manual
+
+    async def test_wallpaper_only_grounded_tools_and_materials_reach_shopping(self):
+        raw, manual = self.wallpaper()
+        client = model(raw, manual, dict(status="ok", tools=manual["tools"]), review_verdict())
         out = await AnalysisPipeline(client).for_market("벽지 이음새가 벌어졌어요.",
             clarification_answer=dict(question="어떤 상태였나요?", label="마른 가장자리만 들떠요", value="edge"))
         self.assertEqual(out["tools"], ["작은 붓"])
@@ -162,3 +166,53 @@ class ReportRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.structured.await_count, 3)
         self.assertIn("배수 경로", out["reason"])
         self.assertFalse(out["repair_steps"] or out["clarification"] or out["purchase_search"])
+
+    async def test_original_seam_word_is_recovered_after_two_answers(self):
+        answer = dict(question="표면이 평평한가요?", label="네, 평평합니다.", value="flat")
+        selection = SelectedOption(**answer, prior_values=("접착제 종류는 무엇인가요?", "벽지 전용 접착제"), flow="repair")
+        for proposed in ("벽지 이음매", "벽지 이음부"):
+            raw, manual = self.wallpaper()
+            raw["allowed_scope"][0]["target"] = proposed
+            client = model(raw, dict(same_site=True, quote="벽지 이음새"), manual,
+                           dict(status="ok", tools=["작은 붓"]), review_verdict())
+            out = await AnalysisPipeline(client).for_market("사용자 설명: 벽지 이음새가 벌어졌어요.",
+                clarification_answer=answer, selection=selection)
+            self.assertEqual(out["recommended_action"], "self_repair")
+            self.assertTrue(out["repair_steps"] and out["parts"] and out["tools"] and out["purchase_search"])
+            last = json.loads(client.structured.await_args.args[0].messages[-1].content)
+            self.assertEqual(last["scope"][0]["target"], "벽지 이음새")
+            self.assertEqual(last["answer"]["label"], answer["label"])
+            self.assertEqual(last["previous"][0]["label"], "벽지 전용 접착제")
+
+    async def test_site_review_cannot_override_manual_veto(self):
+        raw, manual = self.wallpaper()
+        raw["allowed_scope"][0]["target"] = "벽지 접합부"
+        manual["tools"] = ["작은 붓"]
+        client = model(raw, dict(same_site=True, quote="벽지 이음새"), manual,
+                       review_verdict(decision="reject", safe=False))
+        answer = dict(question="표면이 평평한가요?", label="네, 평평합니다.", value="flat")
+        selection = SelectedOption(**answer, prior_values=("접착제 종류는 무엇인가요?", "벽지 전용 접착제"), flow="repair")
+        out = await AnalysisPipeline(client).for_market("벽지 이음새가 벌어졌어요.",
+            clarification_answer=answer, selection=selection)
+        self.assertFalse(out["repair_steps"] or out["purchase_search"])
+        self.assertEqual(client.structured.await_count, 4)
+
+    def test_site_quote_must_be_grounded_and_cannot_collapse_to_a_product(self):
+        from app.as_analysis.analysis_pipeline import _quoted_site
+        def match(quote, same=True):
+            return _quoted_site(dict(same_site=same, quote=quote), "벽지 이음새가 벌어졌어요.", "벽지 이음매")
+        for text in ("벽지", "벽지 전용 접착제", "벽지 이음", "이음새", "벽지 배선", "벽지 안쪽"):
+            self.assertIsNone(match(text))
+        self.assertIsNone(match("벽지 이음새", False))
+        self.assertEqual(_quoted_site(dict(same_site=True, quote="수납장 손잡이"),
+                         "수납장 손잡이가 움직여요.", "수납장 핸들"), "수납장 손잡이")
+
+    def test_conflict_or_hazard_is_never_relabelled(self):
+        raw, _ = self.wallpaper()
+        raw["allowed_scope"][0]["target"] = "벽지 접합부"
+        for change in (dict(hazards=["electrical"]), dict(risk_level="high"), dict(information="missing"),
+                       dict(preconditions=["레일 부품이 보이는 상황"]), dict(safety_evidence=["위험 징후가 있음"])):
+            result = process_diagnosis(json.dumps({**raw, **change}), "벽지 이음새가 벌어졌어요.", False,
+                clarification_answer=dict(question="표면이 평평한가요?", label="네, 평평합니다.", value="flat"))
+            self.assertFalse(result["review_name"])
+            self.assertFalse(result["report"]["repair_steps"])
