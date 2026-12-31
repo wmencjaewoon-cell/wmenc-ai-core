@@ -10,6 +10,7 @@ from app.as_analysis.repair_validation import ManualValidationError
 from app.as_analysis.report import complete_diagnosis_report
 from app.as_analysis.reviewed_guides import ReviewedGuide, ReviewedGuides, validate_guide_notes
 from app.as_analysis.targets import TARGETS, TARGET_BY_ID, mentions_target, target_identity
+from app.as_analysis.work_scope import exposed
 from app.as_analysis.text import (
     MethodIntent, RepairCompletion, RepairContext, assessment_summary, classify_method, repair_context,
 )
@@ -40,7 +41,7 @@ def select_procedure(
     method: MethodIntent | None = None,
 ) -> ReviewedProcedure | None:
     question = context.question
-    if context.hazards or _NONSTANDARD.search(question.text):
+    if context.hazards or exposed(context.facts.text) or _NONSTANDARD.search(question.text):
         return None
     assessment = None
     confirmation = None

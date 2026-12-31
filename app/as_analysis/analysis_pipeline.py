@@ -30,11 +30,14 @@ from app.as_analysis.report import (
 )
 from app.as_analysis.procedures import add_step_notes, request_procedure
 from app.as_analysis.reviewed_guides import ReviewedGuides, validate_guide_notes
+from app.as_analysis.decision import checked_focus, focus_schema
+from app.as_analysis.work_scope import review_scope
 from app.as_analysis.rules import diagnosis_service_terms, observed_safety
 from app.as_analysis.targets import approved_targets, target_identity
 from app.as_analysis.text import RepairCompletion, RepairContext, complete_repair
 from app.errors import ApiError
 from app.ollama import OllamaClient
+from app.product_catalog import product_kind
 from app.repair_followup import SelectedOption
 from app.repair_prompt import FOCUS
 from app.schemas import ChatMessage, ChatRequest, ImageSearchMetadata, SearchMetadata
@@ -299,6 +302,7 @@ class AnalysisPipeline:
             and (not report["safety_uncertain"] or safety_gap or observation_gap)
         ):
             accepted = False
+            veto = False
             history = prior
             if clarification_answer:
                 history += (clarification_answer.get("question", ""), clarification_answer.get("label", ""))
@@ -308,8 +312,8 @@ class AnalysisPipeline:
                         json.dumps(focus_context(description, diagnosis["purpose"], report["observations"],
                                                  history, safety=safety_gap), ensure_ascii=False),
                         system=FOCUS,
-                        schema=Clarification.model_json_schema(),
-                        tokens=320,
+                        schema=focus_schema(Clarification),
+                        tokens=440,
                         queued=queued,
                         num_ctx=num_ctx,
                         analysis_id=analysis_id,
@@ -319,10 +323,15 @@ class AnalysisPipeline:
                         system_context=system_context,
                     )
 
-                card = Clarification.model_validate_json(raw).model_dump()
+                reviewed = checked_focus(json.loads(raw))
+                veto = reviewed is None
+                if veto:
+                    raise ValueError("no_new_observation")
+                card = Clarification.model_validate(reviewed).model_dump()
 
                 data = {
                     **initial,
+                    "decision": None,  # the replacement was independently checked above
                     "clarification": card,
                     "information": "missing",
                 }
@@ -352,9 +361,9 @@ class AnalysisPipeline:
                     analysis_id,
                 )
 
-            if (check and not accepted and not focused_card_ok(
+            if (check and not accepted and (veto or not focused_card_ok(
                 card_in["question"], card_in["options"], history[::2], history[1::2]
-            )):
+            ))):
                 logger.info("A/S focused_question_rejected analysis_id=%s", analysis_id)
                 if trace is not None:
                     trace.information = "missing"
@@ -379,6 +388,9 @@ class AnalysisPipeline:
             trace.information = diagnosis["information"]
             trace.model_assessment = diagnosis["model_assessment"]
             trace.target_ids = list(targets)
+            # Aliases are resolved locally. The trace never needs to expose the original target.
+            trace.product_names = {key: kind.name for key, target in targets.items()
+                                   if (kind := product_kind(target.name))}
             for permission in diagnosis["allowed_scope"]:
                 target_id = target_identity(permission["target"]).id
                 trace.target_operations.setdefault(target_id, []).append(permission["operation"])
@@ -564,6 +576,7 @@ class AnalysisPipeline:
                         "answer": clarification_answer, "observations": report["observations"],
                         "summary": report["problem_summary"], "causes": report["possible_causes"],
                         "scope": prompt_scope(diagnosis["allowed_scope"]), "conditions": diagnosis["preconditions"],
+                        "limits": review_scope(diagnosis.get("decision")),
                         "risk": report["risk_level"], "difficulty": diagnosis["difficulty"],
                         **{key: manual[key] for key in ("tools", "parts", "stop_conditions")},
                     }

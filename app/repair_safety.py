@@ -1,9 +1,10 @@
 import re
 
+from app.as_analysis.work_scope import grounded_target, instruction_risk, invasive
 from app.errors import ApiError
 from app.repair_schema import GuideDraft, RepairHazard, StepDraft
 from app.search_query import check_search_privacy, normalize_query
-from app.work_guidance import SAFETY_NOTICES, safety_risk
+from app.work_guidance import SAFETY_NOTICES, observed_text, safety_risk
 
 HAZARD_NOTICES: dict[RepairHazard, str] = {
     **SAFETY_NOTICES,
@@ -69,16 +70,7 @@ _VERIFY_REWORK = re.compile(r"(?:교체|분해|분리|재체결|절단|뜯|풀|�
 _UNSAFE_TOOLS = re.compile(r"톱|절단|천공|타공|용접|납땜|나이프|블레이드|칼날|전동\s*드릴|락스|염산|가성소다")
 _OVER_TIGHTEN = re.compile(r"완전히\s*압축|(?:힘껏|온\s*힘을\s*주어).{0,12}(?:조|돌)")
 _LOOSE_TIGHTEN = re.compile(r"(?:느슨|헐거).{0,20}(?:정도로|만큼|상태로)\s*조")
-_TARGET_PARTS = ("호스", "헤드", "패킹", "손잡이", "경첩", "힌지", "거름망", "필터", "덮개", "에어레이터", "패드", "문풍지")
 _ORDER = {phase: i for i, phase in enumerate(("prepare", "compatibility", "remove", "repair", "verify"))}
-_LOCAL_SCOPES = (
-    (re.compile(r"샤워\s*(?:기\s*)?(?:호스|헤드)|샤워\s*줄|샤워\s*패킹"), {"replace", "restore"}),
-    (re.compile(r"가구\s*(?:손잡이|경첩|힌지|펠트)|(?:싱크대|수납장|서랍|방문|장롱)\s*(?:경첩|힌지|손잡이|밀착패드)"),
-     {"adjust", "restore", "replace"}),
-    (re.compile(r"(?:거름망|망\s*필터|배수구\s*덮개|배수\s*거름망|에어레이터|수전\s*필터)"), {"clean", "replace"}),
-    (re.compile(r"펠트\s*패드|미끄럼\s*방지\s*패드|가구\s*바닥\s*패드|가구\s*완충\s*패드|문\s*완충\s*패드|문풍지"),
-     {"restore", "replace"}),
-)
 _DIRECTION_PAIRS = (
     (r"앞쪽|전면", r"뒤쪽|후면"),
     (r"왼쪽|좌측", r"오른쪽|우측"),
@@ -170,6 +162,15 @@ def public_text(text: str, *, latest: str = "", passive: bool = False) -> bool:
     return not (_HIGH_RISK_WORK.search(text) and _instruction(text, _ACTION))
 
 
+def manual_store_term(name: str) -> str | None:
+    """For click-through links only. Never send generated names to an automatic search."""
+    if (len(name) > 18 or not re.fullmatch(r"[가-힣]{2,10}(?: [가-힣]{1,8}){0,2}", name)
+            or not public_text(name, passive=True) or invasive(name) or _HIGH_RISK_WORK.search(name)
+            or re.search(r"연락|주소|고객|이름|개인|전화|비밀|계정|주민|아파트|주택|담당|택배|주문|요청|사용자|업체|상호|님|[가-힣]+(?:시|동|구|군|읍|면|리|로|길) ", name)):
+        return None
+    return name
+
+
 def protect_water_steps(guide: GuideDraft) -> GuideDraft:
     if not (_WATER.search(guide.target) and guide.operation == "replace"):
         return guide
@@ -234,9 +235,13 @@ def guide_validation_error(guide: GuideDraft, report: str, stop_conditions: list
         f"{step.description} {step.completion_check}" for step in steps if step.phase in {"prepare", "compatibility"}
     )
     final_check = f"{steps[-1].description} {steps[-1].completion_check}"
-    if not (_related_target(repair_text, target) or any(part in target and part in repair_text for part in _TARGET_PARTS)):
+    from app.as_analysis.repair_validation import performs_named_action, supply_matches
+    if not grounded_target(target, repair_text):
         return "scope_target_detail_mismatch"
-    if not _ACTION.search(repair_text) or not _CHECK.search(final_check):
+    if any(instruction_risk(value) for value in [*texts, *stop_conditions]):
+        return "unsafe_operation"
+    actions = [step.description for step in steps if step.phase == "repair"]
+    if not performs_named_action(target, guide.operation, actions) or not _CHECK.search(final_check):
         return "procedure_action_or_check_missing"
     if _LOOSE_TIGHTEN.search(repair_text):
         return "procedure_incorrect_adjustment"
@@ -252,6 +257,17 @@ def guide_validation_error(guide: GuideDraft, report: str, stop_conditions: list
         work = " ".join(step.description for step in steps if step.phase in {"remove", "repair"})
         if guide.operation == "replace" and not _REMOVE_EXISTING.search(work):
             return "procedure_removal_missing"
+    details = [{"phase": step.phase, "detail": step.description} for step in steps]
+    from app.product_catalog import product_kind
+    for field in ("tools", "parts"):
+        items = getattr(guide, field)
+        matched = [x for x in items if supply_matches(field, [x], details)]
+        seen = {kind.name for x in matched if (kind := product_kind(x))}
+        for name in items:
+            # The output adapter coalesces tool synonyms. Never infer a missing part.
+            kind = product_kind(name)
+            if name not in matched and not (field == "tools" and kind and kind.name in seen):
+                return "procedure_unused_supply"
     return None
 
 
@@ -260,17 +276,6 @@ def validate_guide(guide: GuideDraft, report: str, stop_conditions: list[str]) -
 
 
 def eligible_scope(guide: GuideDraft, report: str) -> bool:
-    target = normalize_query(guide.target)
-    return bool(
-        not _HIGH_RISK_WORK.search(target) and _related_target(report, target)
-        and any(pattern.search(target) and guide.operation in operations for pattern, operations in _LOCAL_SCOPES)
-    )
-
-
-def mentions_local_scope(report: str) -> bool:
-    return any(pattern.search(report) for pattern, _ in _LOCAL_SCOPES)
-
-
-def _related_target(text: str, target: str) -> bool:
-    target = re.sub(r"^(?:기존|노출|교체형|새로운|새)\s*", "", target)
-    return compact(target).replace("샤워기", "샤워") in compact(text).replace("샤워기", "샤워")
+    # This is only a precondition. Procedure checks and semantic review are mandatory.
+    return (not _HIGH_RISK_WORK.search(compact(guide.target)) and not detect_hazards(report)
+            and not invasive(observed_text(report)) and grounded_target(guide.target, report))

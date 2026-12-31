@@ -22,6 +22,8 @@ from app.as_analysis.repair_validation import (
     RepairMethodError, compact, contains_unsafe_work, filter_service_search, validate_professional_advice,
     purchase_item, valid_store_type, validate_self_repair, validate_specifications,
 )
+from app.as_analysis.decision import service_choices
+from app.as_analysis.work_scope import SURFACE_CONDITION, SURFACE_STOP, assess_work, surface_violation
 from app.as_analysis.rules import diagnosis_service_terms, light_failure, lighting_subject, observed_safety
 from app.as_analysis.targets import TARGET_BY_ID, approved_targets, target_identity, target_reference
 from app.chat_intent import reports_symptom
@@ -1022,7 +1024,7 @@ def process_diagnosis(
     else:
         assessment = output.assessment
         safety_basis = output.safety_basis
-        seed = output.model_dump(exclude={"assessment", "safety_basis", "safety_evidence", "allowed_scope", "preconditions"})
+        seed = output.model_dump(exclude={"decision", "assessment", "safety_basis", "safety_evidence", "allowed_scope", "preconditions"})
         allowed_scope = [permission.model_dump() for permission in output.allowed_scope]
         preconditions = output.preconditions
         for field in ("observations", "possible_causes", "limitations"):
@@ -1101,6 +1103,14 @@ def process_diagnosis(
         "self_repair",
         "self_replace",
     }
+    work = assess_work(facts.text, allowed_scope, risk=declared_risk, information=information,
+                       hazards=bool(hazards or emergency), decision=output.decision if output else None,
+                       unknown=answer.get("value") == "unknown" and not has_image)
+    if (proposed_diy and work.route == "candidate" and output and output.decision
+            and output.decision.access == "conditional"):
+        preconditions = [SURFACE_CONDITION, SURFACE_STOP, *preconditions]
+    if proposed_diy and work.code in {"unsafe_environment", "unsafe_boundary"} and not lighting_subject(description):
+        unsafe_scope = True
     # A verbatim symptom in safety_evidence can still leave the affected area unknown.
     # Only allow an observation question here, never use this exception to approve work.
     scope_only = (grounded_safety_evidence and not has_image and not answer
@@ -1108,6 +1118,9 @@ def process_diagnosis(
     if (output and not final_answer and not (hazards or emergency or declared_risk == "high")
             and (not grounded_safety_evidence or scope_only)):
         card = _safe_clarification(seed.get("clarification"), safety_question=assessment in {"clarify_safety", "safety_uncertain"})
+        if (card and output.decision and assessment not in {"clarify_safety", "safety_uncertain"}
+                and not output.decision.question_check.useful):
+            card = None
         if card:
             choices = [item for item in card["options"] if facts.accepts_option(item["label"])]
             card = normalize_clarification({**card, "options": choices}) if facts.accepts_question(card["question"]) else None
@@ -1120,6 +1133,9 @@ def process_diagnosis(
                     not answer
                     and not has_image
                     and insufficient(description)
+                    and not (proposed_diy and declared_risk == "low" and information == "sufficient"
+                             and output.decision and work.route == "candidate" and not missing
+                             and not facts.contact and not facts.drainage and not facts.panel_alignment)
                     and (
                         information is None
                         or purpose == "diagnose"
@@ -1272,7 +1288,7 @@ def process_diagnosis(
         elif not has_image and (clarification_answer or {}).get("value") == "unknown":
             assessment = "expert_required"
             seed["reason"] = "추가 확인에서 작업 조건을 확정하기 어려워 전문가 점검을 권장합니다."
-        elif incomplete_scope:
+        elif incomplete_scope or work.route != "candidate":
             scope_missing = True
             information = "missing"
             assessment = "expert_required"
@@ -1350,6 +1366,7 @@ def process_diagnosis(
                        else "unknown" if uncertain or (facts.panel_alignment and action in {"complex", "expert_required"}
                                                        and output and output.difficulty == "easy")
                        else output.difficulty if output else None),
+        "decision": output.decision if output else None,
         "previous_clarifications": [{"question": q, "label": label}
                                     for q, label in zip(prior[::2], prior[1::2])],
         "safety_basis": safety_basis,
@@ -1473,6 +1490,8 @@ def complete_diagnosis_report(
             service = _service_suggestions(
                 raw_service, diagnosis["allowed_scope"], report["hazards"], description, clarification_answer, facts,
             )
+            if not report["hazards"] and not report["safety_uncertain"] and report["risk_level"] != "high":
+                service = filter_service_search(service_choices(diagnosis.get("decision"), description, service))
             payload["service_search"] = service
             if raw_service != service:
                 logger.info("A/S service_metadata analysis_id=%s kept=%d", analysis_id, len(service))
@@ -1539,6 +1558,8 @@ def complete_diagnosis_report(
                 manual = manual.model_copy(update={reconcile_field: matched})
                 logger.info("A/S supply_reconciled analysis_id=%s field=%s kept=%d removed=%d",
                             analysis_id, reconcile_field, len(matched), len(listed) - len(matched))
+        if surface_violation(diagnosis.get("decision"), manual.repair_steps):
+            raise ManualValidationError("겉면 작업에 분해를 포함할 수 없습니다.", code="scope_disassembly")
         validate_self_repair(manual, diagnosis["allowed_scope"], replacement=kind == "self_replace")
         conditions = " / ".join(diagnosis["preconditions"])
         fields["repair_steps"] = [

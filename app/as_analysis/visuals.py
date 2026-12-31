@@ -14,7 +14,7 @@ from app.as_analysis.repair_validation import HAZARDOUS_TARGET, contains_unsafe_
 from app.as_analysis.reviewed_guides import AssetKind, ReviewedGuide, ReviewedGuides, public_https
 from app.as_analysis.targets import TARGET_BY_ID, compact, mentions_target
 from app.errors import ApiError
-from app.product_catalog import ProductKind, product_kind
+from app.product_catalog import KINDS, ProductKind, product_kind
 from app.repair_schema import ImageLinks, RepairItem, RepairResult, RepairStep
 from app.schemas import ImageGroup, ImageResult, ImageSearchMetadata
 from app.search_results import authoritative_domain, url_key
@@ -34,6 +34,8 @@ _REVIEWED_PHASES = {
 
 class SpecialistStep(ValidatedStep, ImageLinks):
     step_id: str
+    precautions: str | None = None
+    completion_check: str | None = None
 
 
 class RepairImage(BaseModel):
@@ -79,11 +81,14 @@ class ImagePlan:
         return f"{self.subject} {suffix}"
 
 
-def _step_plans(target_id: str, operation: str, steps: list[SpecialistStep] | list[RepairStep]) -> list[ImagePlan]:
+def _step_plans(target_id: str, operation: str, steps: list[SpecialistStep] | list[RepairStep],
+                product_name: str | None = None) -> list[ImagePlan]:
     """Only catalog nouns and phase verbs leave Core. Free-text titles stay local."""
     target = TARGET_BY_ID.get(target_id)
-    if not target or operation not in _ACTIONS:
+    product = None if target else next((p for p in KINDS if p.name == product_name), None)
+    if not (target or product) or operation not in _ACTIONS:
         return []
+    subject = target.name if target else product.name
     plans = []
     # When queries are capped, prioritise the actual repair over preparation.
     for phase in ("repair", "compatibility", "remove"):
@@ -94,8 +99,8 @@ def _step_plans(target_id: str, operation: str, steps: list[SpecialistStep] | li
             words = frozenset(re.findall(r"[가-힣A-Za-z]{2,}", step.title)) - _GENERIC_TERMS
             if words:
                 specific = words.difference(actions)
-                plans.append(ImagePlan("repair_step", target.name, (step.step_id,), target_id,
-                                       actions, specific or words))
+                plans.append(ImagePlan("repair_step", subject, (step.step_id,), target_id,
+                                       actions, specific or words, product=product))
     return plans
 
 
@@ -104,12 +109,13 @@ def _plans(visuals: RepairVisuals, trace: AnalysisTrace) -> list[ImagePlan]:
     for target_id in trace.target_ids:
         target = TARGET_BY_ID.get(target_id)
         steps = [step for step in visuals.steps if step.target_id == target_id]
-        if target is None or not steps:
+        if not steps:
             continue
         operations = set(trace.target_operations.get(target_id, ()))
         if len(operations) == 1:
-            plans.extend(_step_plans(target_id, next(iter(operations)), steps))
-        plans.append(ImagePlan("target", target.name, tuple(step.step_id for step in steps), target_id))
+            plans.extend(_step_plans(target_id, next(iter(operations)), steps, trace.product_names.get(target_id)))
+        if target:
+            plans.append(ImagePlan("target", target.name, tuple(step.step_id for step in steps), target_id))
     for kind, items in (("tool", visuals.tools), ("part", visuals.parts)):
         for item in items:
             product = product_kind(item.name)
@@ -163,8 +169,9 @@ def _matches(plan: ImagePlan, image: ImageResult, trusted_domains: frozenset[str
             return named and any(word in title for word in plan.action_words if word != "교체")
         return False
     if plan.product:
-        return plan.product.aliases.search(text) is not None
-    if not plan.target_id or not mentions_target(text, TARGET_BY_ID[plan.target_id]):
+        if not plan.product.aliases.search(text):
+            return False
+    elif not (target := TARGET_BY_ID.get(plan.target_id or "")) or not mentions_target(text, target):
         return False
     if plan.kind != "repair_step":
         return True
@@ -183,6 +190,10 @@ async def build_visuals(
         tools=[RepairItem(id=f"tool-{index}", name=name) for index, name in enumerate(report["tools"], 1)],
         parts=[RepairItem(id=f"part-{index}", name=name) for index, name in enumerate(report["parts"], 1)],
     )
+    guide = next((entry for entry in guides.guides if entry.id == trace.guide_id), None)
+    if guide and guide.step_notes and len(visuals.steps) == len(guide.step_notes) + 1:
+        for step, note in zip(visuals.steps[1:], guide.step_notes, strict=True):
+            step.precautions, step.completion_check = note.precautions, note.completion_check
     if (not include_images or not visuals.steps or report["recommended_action"] != "self_repair"
             or report["risk_level"] != "low" or report["safety_uncertain"] or report["hazards"]):
         return visuals
@@ -203,7 +214,6 @@ async def build_visuals(
             item.image_ids.append(image_id)
         return True
 
-    guide = next((entry for entry in guides.guides if entry.id == trace.guide_id), None)
     if guide:
         guide_steps = visuals.steps[1:]
         for asset in guide.images:
@@ -263,13 +273,14 @@ async def _link_plans(plans: list[ImagePlan], searxng: SearXNGClient,
 
 
 async def link_chat_steps(result: RepairResult, scope: tuple[str, str] | None,
-                          images: ImageSearchMetadata, searxng: SearXNGClient) -> None:
+                          images: ImageSearchMetadata, searxng: SearXNGClient,
+                          product_name: str | None = None) -> None:
     """Supplement validated chat steps within the original search and asset limits."""
     if (scope is None or result.procedure_status != "validated" or result.recommended_action != "self_repair"
             or result.hazards or result.clarification or result.risk_level != "low" or not result.repair_steps
             or not searxng.image_enabled or not searxng.settings.as_image_trusted_domains):
         return
-    plans = [plan for plan in _step_plans(*scope, result.repair_steps) if plan.query not in images.image_queries]
+    plans = [plan for plan in _step_plans(*scope, result.repair_steps, product_name) if plan.query not in images.image_queries]
     budget = searxng.settings.image_search_max_queries - len(images.image_queries)
     if not plans or budget <= 0 or len(images.images) >= searxng.settings.image_search_max_total:
         return

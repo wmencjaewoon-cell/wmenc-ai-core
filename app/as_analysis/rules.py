@@ -4,6 +4,7 @@ import re
 from typing import get_args
 
 from app.as_analysis.analysis_schema import Hazard
+from app.as_analysis.work_scope import exposed
 from app.as_analysis.targets import TARGETS, mentions_target
 from app.repair_safety import HAZARD_NOTICES, detect_hazards
 from app.search_query import normalize_query
@@ -139,6 +140,11 @@ def observed_safety(text: str) -> dict | None:
     if electrical_danger and "electrical" not in flags:
         flags.append("electrical")
     emergency = bool(_EMERGENCY.search(text))
+    if not flags and not emergency and exposed(text):
+        return {"issue_area": "작업 위치", "problem_summary": "추락 위험이 있는 작업입니다.",
+                "risk_level": "high", "safety_uncertain": True, "recommended_action": "expert_required",
+                "reason": "높은 곳에 올라가거나 몸을 밖으로 내밀지 말고 전문가에게 점검을 요청하세요.",
+                "professional_checks": ["전문가가 현장 접근 방법과 안전 장비를 확인합니다."]}
     if not flags and not emergency:
         return None
     notices = [HAZARD_NOTICES[flag] for flag in flags]

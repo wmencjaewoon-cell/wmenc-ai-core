@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, computed_field, field_validator
 
 from app.as_analysis.analysis_schema import AssessmentFields, PurchaseSearch, unique_text_entries
 
@@ -74,6 +74,7 @@ class StepDraft(RepairData):
 class GuideDraft(RepairData):
     _clean_lists = field_validator("tools", "parts", mode="before")(unique_text_entries)
 
+    purchase_search: list[PurchaseSearch] = Field(default_factory=list, max_length=6)
     target: Name
     operation: RepairOperation
     tools: Annotated[list[Name], Field(max_length=5)] = Field(default_factory=list)
@@ -151,16 +152,23 @@ class RepairResult(RepairData):
     sources: list[RepairSource] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
 
+    _store_hints: dict[str, list[str]] = PrivateAttr(default_factory=dict)
+
     @computed_field
     @property
     def purchase_search(self) -> list[PurchaseSearch]:
         if self.recommended_action != "self_repair" or self.hazards or not self.repair_steps:
             return []
-        from app.product_catalog import verified_item_store_types
+        from app.product_catalog import RETAIL_TRADES, verified_item_store_types
 
-        items = dict.fromkeys(item.name for item in [*self.parts, *self.tools])
-        return [PurchaseSearch(item=name, store_types=list(types))
-                for name in items if (types := verified_item_store_types(name))][:6]
+        labels = {trade.label for trade in RETAIL_TRADES.values()}
+        rows = []
+        for name in dict.fromkeys(item.name for item in [*self.parts, *self.tools]):
+            hints = [label for label in self._store_hints.get(name, []) if label in labels]
+            types = verified_item_store_types(name) or hints
+            if types:
+                rows.append(PurchaseSearch(item=name, store_types=list(dict.fromkeys(types))[:4]))
+        return rows[:6]
 
     @computed_field
     @property

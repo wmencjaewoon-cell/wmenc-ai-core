@@ -11,6 +11,7 @@ from app.as_analysis.analysis_schema import (
     SelfRepairManual,
 )
 from app.as_analysis.targets import Target, approved_targets, compact, mentions_target, target_identity, target_reference
+from app.as_analysis.work_scope import instruction_risk
 from app.repair_safety import unsafe_electrical_instruction, valid_supply_sequence
 from app.work_guidance import safety_risk, unsafe_guidance
 
@@ -62,12 +63,12 @@ REPAIR_ACTIONS = {
         rf"(?:조정|조절|체결|재체결){PERFORM}|{TIGHTEN_ACTION}|맞춥니다|맞춰\s*(?:주세요|주십시오|줍니다)"
     ),
     "clean": re.compile(
-        rf"(?:청소|세척|제거){PERFORM}|(?:씻어|닦아|긁어|걷어)\s*냅니다|건져\s*냅니다|씻어\s*내세요"
+        rf"(?:청소|세척|제거){PERFORM}|(?:씻어|닦아|긁어|걷어)\s*냅니다|건져\s*냅니다|씻어\s*내세요|닦습니다|닦아\s*(?:주세요|줍니다|내세요)"
     ),
     "restore": re.compile(
         rf"(?:보수|복구|도포|재부착|재연결|재체결|고정|재고정|충전|도장|밀봉|재설정|리셋|초기화){PERFORM}|"
         rf"{ATTACH_ACTION}|(?:다시|제자리에|원래\s*위치에)[^.!?\n]{{0,30}}{TIGHTEN_ACTION}|"
-        r"(?:채웁|메웁|붙입|꽂습|발라\s*줍|펴\s*바릅|펴\s*줍)니다|꽂아\s*(?:주세요|주십시오|줍니다)|다시\s*붙이세요|발라\s*주세요"
+        r"(?:채웁|메웁|붙입|꽂습|발라\s*줍|펴\s*바릅|펴\s*줍)니다|꽂아\s*(?:주세요|주십시오|줍니다)|붙이세요|(?:붙여|덧대|발라)\s*(?:주세요|줍니다)|덧댑니다"
     ),
     "replace": REPLACE_ACTION,
 }
@@ -200,8 +201,21 @@ def _performs_action(pattern: re.Pattern, text: str) -> bool:
     return any(not NON_ACTION_FOLLOWING.match(text[match.end():]) for match in pattern.finditer(text))
 
 
+def performs_named_action(target: str, operation: str, details: list[str]) -> bool:
+    """Bind a chat action to its object with the same clause checks as the specialist."""
+    identity = target_identity(target)
+    for detail in details:
+        if operation != "replace" and _performs_action(REPLACE_ACTION, detail):
+            return False
+    return any(_performs_action(REPAIR_ACTIONS[operation], clause)
+               for detail in details for clause in _target_clauses(detail, identity))
+
+
 def validate_self_repair(manual: SelfRepairManual, allowed_scope: list[dict], *, replacement: bool) -> None:
     steps = manual.repair_steps
+    if any(instruction_risk(value) for value in [
+            *manual.tools, *manual.parts, *(step.detail for step in steps), *(step.title for step in steps)]):
+        raise ManualValidationError("위험한 작업이나 공구가 포함돼 있습니다.", code="unsafe_operation")
     if steps[0].phase != "prepare" or steps[-1].phase != "verify":
         raise ManualValidationError("repair_steps는 작업 준비로 시작하고 정상 작동 확인으로 끝내세요.", code="procedure_phase_order")
     for index, step in enumerate(steps, 1):

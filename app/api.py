@@ -16,6 +16,7 @@ from app.as_analysis.clarification import standalone_report
 from app.as_analysis.lighting import lighting_facts, resume_reviewed_lighting
 from app.as_analysis.rules import SERVICE_TRADES
 from app.as_analysis.visuals import link_chat_steps
+from app.as_analysis.resources import supply, supply_keys
 from app.as_analysis.procedures import ReviewedProcedure, complete_procedure, reviewed_step_image, select_procedure
 from app.as_analysis.text import (
     RepairCompletion, RepairContext, classify_method, is_repair_question, repair_context, safety_prefix,
@@ -36,7 +37,8 @@ from app.nearby import NearbySearch, NearbySearchRequest, nearby_answer, request
 from app.news import news_answer, news_notice
 from app.ollama import OllamaChat, OllamaClient
 from app.product_catalog import (
-    ProductCriteria, online_purchase_requested, product_kind, product_recall, recall_field, repeat_lookup, retail_trades,
+    RETAIL_TRADES,
+    ProductCriteria, online_purchase_requested, product_kind, product_recall, recall_field, repeat_lookup,
 )
 from app.product_schema import ProductSearchMetadata, ProductSearchResponse
 from app.product_search import ProductSearchService, purchase_answer
@@ -227,6 +229,7 @@ class PreparedRepair(PreparedResponse):
                 or not self.allow_auto_search or report.hazards or report.clarification or report.risk_level == "high"):
             return completion
 
+        keys = ()
         # The wire contract has one nearby slot. Explicit searches take precedence.
         if report.recommended_action == "complex":
             trade = next((term for term in report.service_search if term in SERVICE_TRADES), None)
@@ -235,17 +238,23 @@ class PreparedRepair(PreparedResponse):
             query, kind, label = trade, "repair_service", f"{trade} 업체"
         elif (report.recommended_action == "self_repair" and report.risk_level == "low"
               and report.procedure_status in {"reviewed", "validated"} and report.repair_steps):
-            item = next((product.name for part in report.parts if not part.purchase_condition
-                         and (product := product_kind(part.name, report.issue_area)) and retail_trades(product.name)), None)
-            if not item:
+            stores = {row.item: row.store_types for row in report.purchase_search}
+            entries = [supply(item.name, item.id or "", category, report.issue_area,
+                              item.purchase_condition, stores.get(item.name, []), False)
+                       for category, items in (("part", report.parts), ("tool", report.tools)) for item in items]
+            keys = supply_keys(entries)
+            if not keys:
                 return completion
-            query, kind, label = item, "product_store", f"{item} 판매점"
+            first = next(row for row in entries if supply_keys([row]))
+            product = product_kind(first.name, report.issue_area)
+            query = product.name if product else RETAIL_TRADES[keys[0]].query
+            kind, label = "product_store", f"{query} 판매점"
         else:
             return completion
         request = NearbySearchRequest(query=query, location=body.location, home_id=body.home_id,
                                       radius_m=body.nearby_radius_m)
         try:
-            nearby = await self.execution.run("nearby", lambda: self.nearby_search.search(request, self.user),
+            nearby = await self.execution.run("nearby", lambda: self.nearby_search.search(request, self.user, supply_trades=keys),
                                               lambda result: result.status)
         except ApiError as error:
             if error.status_code == 401:
@@ -281,7 +290,8 @@ class PreparedRepair(PreparedResponse):
             self.context, self.search, self.images, self.evidence, self.excerpts,
         ), lambda result: result.result.procedure_status or result.result.analysis_status)
         if self.allow_repair_images:
-            await link_chat_steps(completion.result, completion.visual_scope, self.images, self.search_client)
+            await link_chat_steps(completion.result, completion.visual_scope, self.images, self.search_client,
+                                  completion.visual_product)
         return completion
 
     async def find_products(self, report: RepairResult) -> ProductSearchMetadata:

@@ -8,6 +8,10 @@ from typing import get_args
 from pydantic import ValidationError
 
 from app.as_analysis import semantic_review
+from app.as_analysis.work_scope import (
+    SURFACE_CONDITION, SURFACE_STOP, assess_work, exposed, review_scope, surface_violation,
+)
+from app.as_analysis.decision import checked_focus, focus_schema, service_choices
 from app.as_analysis.analysis_schema import Operation
 from app.as_analysis.clarification import (
     HOUSEHOLD_FIXTURE, Observations, active_repair_turns, distinct_details, distinct_options, generic_question, insufficient,
@@ -26,7 +30,7 @@ from app.repair_followup import SelectedOption, issue_clarification
 from app.repair_prompt import ASSESSMENT_SYSTEM_PROMPT, REPAIR_SYSTEM_PROMPT, FOCUS
 from app.repair_safety import (
     HAZARD_NOTICES, WATER_REPLACEMENT_STOP, compact, contradictory_location, detect_hazards, eligible_scope,
-    guide_validation_error, mentions_local_scope, protect_water_steps, public_text, unsafe_electrical_instruction,
+    guide_validation_error, protect_water_steps, public_text, unsafe_electrical_instruction,
 )
 from app.repair_schema import (
     ChoiceDraft, Clarification, ClarificationDraft, GuideDraft, PossibleCause, RepairDraft, RepairHazard,
@@ -143,14 +147,19 @@ class RepairContext:
     def request_guide(self) -> bool:
         if self.hazards or self.needs_hinge_details:
             return False
-        if self.selection is None:
-            return self.question.intent == "repair" or (
-                self.question.intent == "symptom" and not insufficient(self.latest_report)
-                and mentions_local_scope(self.latest_report)
-            )
-        # A choice is evidence, not permission to work on an arbitrary target.
-        known = " ".join(self.observations or [self.latest_report])
-        return self.selection.value != "unknown" and mentions_local_scope(known)
+        if self.selection and self.selection.value == "unknown":
+            return False
+        facts = self.facts
+        if self.needs_issue_area or exposed(facts.text):
+            return False
+        # Only defer unresolved symptoms. Item identity is never a permission.
+        if self.question.intent != "repair" and facts.unresolved_observation() is not None:
+            return False
+        if facts.contact and not self.selection:
+            return False
+        if facts.contact and self.selection and len(self.answers) < 4:
+            return False
+        return True
 
 
 @dataclass(slots=True)
@@ -161,6 +170,7 @@ class RepairCompletion:
     answer: str
     guide_images: ImageSearchMetadata | None = None
     visual_scope: tuple[str, str] | None = None
+    visual_product: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +293,12 @@ async def complete_repair(
     evidence: str, excerpts: dict[int, str],
 ) -> RepairCompletion:
     model = ollama.settings.ollama_model
+    if not context.hazards and exposed(context.facts.text):
+        result = RepairResult(issue_area="작업 위치", problem_summary="추락 위험이 있는 작업입니다.",
+                              risk_level="high", difficulty="unknown", recommended_action="complex",
+                              stop_conditions=["높은 곳에 올라가거나 몸을 밖으로 내밀지 마세요."],
+                              professional_checks=["안전 장비를 갖춘 전문가에게 접근 방법과 작업 범위 확인을 요청하세요."])
+        return RepairCompletion(model, "observed_safety", result, _render_answer(result, "", {}))
     if "electrical" in context.hazards and (
         observed_lighting_warning(context.latest_report)
         or (context.lighting is not None and context.lighting.warning)
@@ -332,7 +348,9 @@ async def complete_repair(
         if (retry_allowed and not context.needs_hinge_details and draft.recommended_action == "self_repair"
                 and draft.risk_level == "low" and not result.hazards and result.recommended_action == "complex"
                 and result.validation_failure_codes and not _PATCH_ISSUES.intersection(result.validation_failure_codes)
-                and (eligible_scope(draft.guide, known) if draft.guide else mentions_local_scope(known))):
+                and (not draft.guide or eligible_scope(draft.guide, known))
+                and not {"unsafe_boundary", "unsafe_environment", "scope_evidence_missing",
+                         "scope_observation_missing", "scope_subject_missing"}.intersection(result.validation_failure_codes)):
             logger.info("chat_repair_retry code=%s", result.validation_failure_codes[-1])
             try:
                 # A correction shares the first request's deadline.
@@ -353,8 +371,10 @@ async def complete_repair(
                             or (len(result.validation_failure_codes) == 1
                                 and result.validation_failure_codes[0] in _PATCH_ISSUES)):
             result = await _review_chat(ollama, context, draft, result, search, images, excerpts, deadline)
-    scope_gap = (result.validation_failure_codes == ["scope_unapproved_target"]
-                 and not context.selection and not context.hazards and not result.repair_steps
+    scope_gap = (len(result.validation_failure_codes) == 1
+                 and result.validation_failure_codes[0] in {"scope_unapproved_target", "scope_observation_missing",
+                                                           "scope_evidence_missing", "scope_subject_missing"}
+                 and len(context.answers) < 6 and not context.hazards and not result.repair_steps
                  and draft is not None and draft.risk_level == "low" and not context.facts.replacement_blocked)
     current = result.clarification
     review_card = (current and draft and draft.purpose and (
@@ -363,15 +383,20 @@ async def complete_repair(
     ))
     if draft and (scope_gap or review_card) and not result.hazards and result.risk_level != "high":
         refined = None
+        veto = False
         try:
             payload = focus_context(context.latest_report, draft.purpose, context.observations, context.answers)
             async with asyncio.timeout_at(deadline):
                 reply = await ollama.structured(
                     ChatRequest(messages=[ChatMessage(role="user", content=json.dumps(payload, ensure_ascii=False))]),
-                    system_prompt=FOCUS, output_format=ClarificationDraft.model_json_schema(),
-                    num_predict=320, think=False, system_context=context.system_context)
+                    system_prompt=FOCUS, output_format=focus_schema(ClarificationDraft),
+                    num_predict=440, think=False, system_context=context.system_context)
             if reply.done_reason == "stop":
-                candidate = ClarificationDraft.model_validate_json(reply.message.content)
+                reviewed = checked_focus(json.loads(reply.message.content))
+                veto = reviewed is None
+                if veto:
+                    raise ValueError("no_new_observation")
+                candidate = ClarificationDraft.model_validate(reviewed)
                 checked = _clarification(candidate, context)
                 if (checked and checked.question == candidate.question
                         and focused_card_ok(checked.question, [o.model_dump() for o in checked.options],
@@ -380,7 +405,7 @@ async def complete_repair(
         except (ApiError, ValueError, TimeoutError):
             logger.info("chat_focused_question_unavailable")
         # Retain a previously validated, specific observation if the model timed out.
-        if not refined and current and focused_card_ok(
+        if not veto and not refined and current and focused_card_ok(
             current.question, [o.model_dump() for o in current.options], context.answers[::2], context.answers[1::2]
         ):
             refined = current
@@ -411,15 +436,21 @@ async def complete_repair(
     if result.recommended_action in {"complex", "self_repair"}:
         selected = {"label": context.selection.label} if context.selection else None
         result.service_search = diagnosis_service_terms(context.latest_report, selected, result.hazards)
+        if draft and not result.hazards and result.risk_level != "high":
+            result.service_search = service_choices(draft.decision, context.facts.text, result.service_search)
         if not result.service_search:
             result.service_search = diagnosis_service_terms(result.issue_area, None, result.hazards)
         if result.recommended_action == "complex" and not result.professional_checks:
             result.professional_checks = [f"전문가가 {result.issue_area}의 증상 발생 위치와 손상 범위를 확인합니다."]
     notice = context.safety_notice or " ".join(HAZARD_NOTICES[item] for item in result.hazards)
     visual_scope = None
+    visual_product = None
     if result.procedure_status == "validated" and draft and draft.guide:
         visual_scope = (target_identity(draft.guide.target).id, draft.guide.operation)
-    return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts), visual_scope=visual_scope)
+        if product := product_kind(draft.guide.target):
+            visual_product = product.name
+    return RepairCompletion(model, reason, result, _render_answer(result, notice, excerpts),
+                            visual_scope=visual_scope, visual_product=visual_product)
 
 
 async def _review_chat(
@@ -438,6 +469,7 @@ async def _review_chat(
             "observations": context.observations,
             "causes": [cause.model_dump() for cause in result.possible_causes],
             "target": guide.target, "operation": guide.operation, "risk": draft.risk_level,
+            "limits": review_scope(draft.decision), "conditions": result.applicability,
             "difficulty": draft.difficulty, "tools": guide.tools, "parts": guide.parts,
             "stop_conditions": result.stop_conditions if not issue else draft.stop_conditions,
         }
@@ -618,7 +650,7 @@ def _clean_details(items: list[str], context: RepairContext) -> list[str]:
 
 def _possible_causes(draft: RepairDraft, context: RepairContext) -> list[PossibleCause]:
     facts = context.facts
-    if context.question.intent == "repair" and not (context.hazards or facts.drainage or facts.contact or _FAULT_REPORT.search(facts.text)):
+    if context.question.intent == "repair" and not (context.hazards or facts.drainage or facts.contact or PHYSICAL_FAULT.search(facts.text) or _FAULT_REPORT.search(facts.text)):
         return []
     return [
         PossibleCause(**cause.model_dump())
@@ -810,7 +842,10 @@ def _validate_repair(
     if ((draft.clarification and not ready) or draft.recommended_action == "needs_more_info" or (context.needs_issue_area and not context.selection)
             or context.needs_hinge_details or unanswered or needs_observation) and draft.risk_level != "high" and not unknown:
         result.recommended_action = "needs_more_info"
-        result.clarification = _clarification(draft.clarification, context)
+        proposal = draft.clarification
+        if draft.decision and not draft.decision.question_check.useful:
+            proposal = None
+        result.clarification = _clarification(proposal, context)
         if result.clarification is not None:
             if draft.information is None:
                 result.risk_level = "unknown"
@@ -838,7 +873,13 @@ def _validate_repair(
             if len(item) >= 12 and re.search(r"(?:갈라|파손|손상|헛돌|않|없|고착|흔들).{0,24} 경우[.]?$", item) else item
             for item in stop_conditions
         ]
-        failure = guide_validation_error(guide, known, stop_conditions) if context.request_guide else "procedure_scope_unconfirmed"
+        verdict = assess_work(facts.text, [{"target": guide.target, "operation": guide.operation}],
+                              risk=draft.risk_level, information=draft.information, hazards=bool(hazards),
+                              decision=draft.decision, unknown=unknown)
+        failure = verdict.code or (guide_validation_error(guide, known, stop_conditions)
+                                   if context.request_guide else "procedure_scope_unconfirmed")
+        if not failure and surface_violation(draft.decision, guide.steps):
+            failure = "scope_disassembly"
         if not failure and (not facts.supports_parts(guide.model_dump_json()) or any(
             not facts.supports_parts(step.description) for step in guide.steps
         )):
@@ -847,6 +888,9 @@ def _validate_repair(
             result.recommended_action = "self_repair"
             result.procedure_status = "validated"
             result.stop_conditions = stop_conditions
+            if draft.decision and draft.decision.access == "conditional":
+                result.applicability = [SURFACE_CONDITION]
+                result.stop_conditions = [SURFACE_STOP, *stop_conditions]
             _attach_guide(result, guide, draft.source_ids, search, images, excerpts)
             result.limitations.append(_CONDITIONAL)
             if not result.sources:
@@ -899,6 +943,7 @@ def _attach_guide(
     result: RepairResult, guide: GuideDraft, source_ids: list[int], search: SearchMetadata,
     images: ImageSearchMetadata, excerpts: dict[int, str],
 ) -> None:
+    result._store_hints = {row.item: row.store_types for row in guide.purchase_search}
     parts = {compact(item): item for item in guide.parts}
     part_kinds = {kind.name for item in parts.values() if (kind := product_kind(item))}
     tools = {}
@@ -962,7 +1007,7 @@ def _render_answer(result: RepairResult, notice: str, excerpts: dict[int, str]) 
         if question.photo_requested:
             sections.append("안전한 곳에서 이미 찍은 외관이나 제품 설명서 사진이 있으면 전문 A/S 사진 분석에 첨부할 수 있습니다.")
     if result.repair_steps:
-        sections.append(_CONDITIONAL)
+        sections.extend(result.applicability or [_CONDITIONAL])
         for heading, items in (("공구", result.tools), ("부품", result.parts)):
             if items:
                 sections.append(f"**{heading}** — " + ", ".join(

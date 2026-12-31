@@ -20,7 +20,7 @@ from app.product_schema import (
     MerchantSearchLink, ProductGroup, ProductResult, ProductSearchAttempt, ProductSearchMetadata, ProductSearchResponse,
     ProductStatus,
 )
-from app.repair_safety import detect_hazards
+from app.repair_safety import detect_hazards, manual_store_term
 from app.repair_schema import RepairItem, RepairResult
 from app.schemas import ChatRequest
 from app.search_query import MAX_QUERY_LENGTH, check_search_privacy, local_only, validate_public_query
@@ -419,7 +419,22 @@ class ProductSearchService:
         except ApiError as exc:
             return ProductSearchMetadata(product_search_status="blocked" if exc.detail.code == "web_search_blocked" else "no_query")
         if not targets:
-            return ProductSearchMetadata(product_search_status="no_query")
+            metadata = ProductSearchMetadata(product_search_status="no_query")
+            if (report and report.procedure_status == "validated" and not report.clarification
+                    and not report.validation_failure_codes and not (online and direct_criteria(text)[1])):
+                # Unknown items remain local. Only a user action opens the marketplace.
+                for item in [*report.parts, *report.tools]:
+                    if item.purchase_condition or not (term := manual_store_term(item.name)):
+                        continue
+                    if not any(term in step.description for step in report.repair_steps):
+                        continue
+                    metadata.merchant_search_links = [
+                        MerchantSearchLink(merchant_id=key, merchant=MERCHANTS[key].name,
+                                           url=url, product_title=term)
+                        for key in MAIN_MARKETPLACES[:2] if (url := merchant_search_url(key, term))
+                    ]
+                    break
+            return metadata
         for target in targets:
             target.search_images = search_images
         if self.enabled:

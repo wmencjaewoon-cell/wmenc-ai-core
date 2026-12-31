@@ -201,15 +201,16 @@ class NearbySearch:
         async with self._slots:
             return await self._kakao.search(query, point, radius)
 
-    async def search(self, payload: NearbySearchRequest, session: SupabaseSession | None) -> NearbyResult:
+    async def search(self, payload: NearbySearchRequest, session: SupabaseSession | None, *,
+                     supply_trades: tuple[str, ...] = ()) -> NearbyResult:
         text = normalize_query(payload.query)
         # An internal trade label contains no place. In particular the suffix of
         # 수리 must never become a Korean administrative area ending in 리.
-        location_text = "" if text in SERVICE_TRADES else text
+        location_text = "" if supply_trades or text in SERVICE_TRADES else text
         needs_home = payload.scope == "home" or payload.home_id is not None or (payload.scope is None and requests_home(text))
         if needs_home and session is None and named_search_region(location_text) is None:
             raise auth_required()
-        plan = _queries(text)
+        plan = _product_plan(supply_trades) if supply_trades else _queries(text)
         unknown_item = unlisted_product(text) if not plan.primary and plan.kind == "product_store" else None
         if not plan.primary and not unknown_item:
             return NearbyResult(status="unsupported_query", kind=plan.kind)

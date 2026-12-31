@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, field_validator
 
 from app.as_analysis.targets import approved_targets
+from app.as_analysis.decision import Decision, decision_schema
 
 
 Hazard = Literal[
@@ -66,6 +67,7 @@ class RepairPermission(StructuredOutput):
 
 class AssessmentFields(StructuredOutput):
     """Internal judgments shared by the chat and specialist decoders, never API inputs."""
+    decision: Decision | None = None
     purpose: Literal["diagnose", "replace", "install", "clean", "maintain", "use", "recommend", "inquiry"] | None = None
     information: Literal["sufficient", "missing"] | None = None
     risk_level: Literal["low", "medium", "high", "unknown"] | None = None
@@ -76,12 +78,14 @@ class AssessmentFields(StructuredOutput):
         # Request independent judgments on new generations, still read older JSON without them.
         schema = cls.model_json_schema()
         for name in AssessmentFields.model_fields:
+            if name == "decision":
+                continue
             prop = schema["properties"][name]
             if "anyOf" in prop:
                 schema["properties"][name] = next(choice for choice in prop["anyOf"] if choice["type"] != "null")
             if name not in schema["required"]:
                 schema["required"].append(name)
-        return schema
+        return decision_schema(schema)
 
 
 class DiagnosisOutput(AssessmentFields):

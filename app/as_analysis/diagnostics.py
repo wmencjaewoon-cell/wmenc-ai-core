@@ -39,6 +39,7 @@ class AnalysisTrace(BaseModel):
     validation_failure_codes: list[str] = Field(default_factory=list)
     steps: list[ValidatedStep] = Field(default_factory=list, exclude=True)
     target_ids: list[str] = Field(default_factory=list)
+    product_names: dict[str, str] = Field(default_factory=dict, exclude=True)
     target_operations: dict[str, list[str]] = Field(default_factory=dict, exclude=True)
 
     @computed_field

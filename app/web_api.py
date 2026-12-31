@@ -19,6 +19,8 @@ from app.as_analysis.analyzer import MAX_IMAGES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTE
 from app.as_analysis.diagnostics import AnalysisTrace
 from app.as_analysis.market import MIME_EXTENSIONS, AnalysisSymptoms
 from app.as_analysis.visuals import RepairVisuals, build_visuals
+from app.as_analysis.resources import ReportResources, report_resources
+from app.user_schema import LocationInput
 from app.config import Settings
 from app.errors import ApiError
 from app.repair_followup import read_selection, sign_choices
@@ -70,6 +72,9 @@ class WebAnalysisRequest(AnalysisSymptoms):
 
     clarification_answer: ClarificationSelection | None = None
     include_images: bool = True
+    include_purchase_links: bool = True
+    location: LocationInput | None = None
+    home_id: UUID | None = None
 
 
 class WebChoice(BaseModel):
@@ -116,6 +121,7 @@ class WebAnalysisResult(RepairVisuals):
     status: Literal["completed", "needs_more_info", "limited", "emergency", "failed"]
     elapsed_seconds: float
     report: SpecialistReport | None = None
+    resources: ReportResources | None = None
     clarification: WebClarification | None = None
     diagnostics: AnalysisTrace
     error: ErrorDetail | None = None
@@ -132,9 +138,11 @@ _ANALYSIS_RESPONSES = {
 
 async def _analyze(
     payload: WebAnalysisRequest, photos: list[bytes], videos: list[bytes], response: Response,
-    analysis: api.SpecializedAnalysis, search: api.Search, session: SupabaseSession,
+    analysis: api.SpecializedAnalysis, search: api.Search, session: SupabaseSession, tools: api.Tools,
 ) -> WebAnalysisResult:
     test_id, started = uuid4(), monotonic()
+    if payload.location is not None and payload.home_id is not None:
+        raise ApiError(422, "as_location_conflict", "집과 검색 위치 중 하나만 선택해 주세요.")
     description = payload.analysis_description()
     context = ["web-specialist", str(session.user_id), description,
                *("photo:" + sha256(photo).hexdigest() for photo in photos),
@@ -155,6 +163,12 @@ async def _analyze(
 
     report = outcome.result
     visuals = await build_visuals(test_id, report, trace, analysis.guides, search, include_images=payload.include_images)
+    resources = await report_resources(
+        report, visuals, validated=trace.manual_status in {"reviewed_guide", "validated"},
+        include_images=payload.include_images,
+        online=payload.include_purchase_links and analysis.ollama.settings.product_search_enabled,
+        location=payload.location, home_id=payload.home_id, nearby=tools.nearby, session=session,
+    )
     card = None
     if report["clarification"]:
         question = report["clarification"]["question"]
@@ -178,15 +192,16 @@ async def _analyze(
     report["can_self_repair"] = None if card or unverified_diy else report["recommended_action"] == "self_repair"
     return WebAnalysisResult(test_id=test_id, status=status, elapsed_seconds=monotonic() - started,
                              report=SpecialistReport.model_validate(report), clarification=card,
-                             diagnostics=trace, **visuals.model_dump())
+                             diagnostics=trace, resources=resources, **visuals.model_dump())
 
 
 @router.post("/as/analyze", summary="텍스트 전문 A/S 테스트", response_model=WebAnalysisResult,
              responses=_ANALYSIS_RESPONSES)
 async def analyze_text(
     payload: WebAnalysisRequest, response: Response, analysis: api.SpecializedAnalysis, search: api.Search, session: WebUser,
+    tools: api.Tools,
 ) -> WebAnalysisResult:
-    return await _analyze(payload, [], [], response, analysis, search, session)
+    return await _analyze(payload, [], [], response, analysis, search, session, tools)
 
 
 async def _upload_stream(request: Request) -> AsyncGenerator[bytes, None]:
@@ -243,9 +258,10 @@ async def _read_media(request: Request) -> tuple[WebAnalysisRequest, list[bytes]
 )
 async def analyze_media_files(
     request: Request, response: Response, analysis: api.SpecializedAnalysis, search: api.Search, session: WebUser,
+    tools: api.Tools,
 ) -> WebAnalysisResult:
     payload, photos, videos = await _read_media(request)
-    return await _analyze(payload, photos, videos, response, analysis, search, session)
+    return await _analyze(payload, photos, videos, response, analysis, search, session, tools)
 
 
 class NearbyRequest(BaseModel):
